@@ -1,0 +1,28 @@
+# Ambientes virtuais e caches Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Artefatos de build e empacotamento
+build/
+dist/
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+
+# Logs, temporários e configs locais
+*.log
+*.tmp
+*.macker.json
+Architecture.md
+ROADMAP_*.md
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

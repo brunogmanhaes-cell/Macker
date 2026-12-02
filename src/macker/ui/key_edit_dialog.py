@@ -1,0 +1,206 @@
+"""Diálogo modal enxuto para editar ou adicionar ação de teclado com captura Win32."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from macker.core.hotkeys import GlobalHotkeyManager
+from macker.models import KeyboardAction
+from macker.native.win32_hooks import RawKeyboardEvent
+from macker.native.win32_types import get_key_name, is_extended_vk, vk_to_scan_code
+from macker.native.win32_window import apply_titlebar_theme
+from macker.ui.theme import ThemeName
+
+
+class KeyEditDialog(QDialog):
+    """Captura tecla real (incluindo L/R Shift/Ctrl/Alt via hook Win32) e edita tempos."""
+
+    _raw_key_captured = Signal(int, int, bool)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        action: KeyboardAction | None = None,
+        hotkey_manager: GlobalHotkeyManager | None = None,
+        use_hook_capture: bool = False,
+        theme: ThemeName = "dark",
+        on_capture_state_changed: Callable[[bool], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._hotkey_manager = hotkey_manager
+        self._use_hook_capture = bool(use_hook_capture and hotkey_manager is not None)
+        self._on_capture_state_changed = on_capture_state_changed
+        self._capturing = False
+
+        if action is not None:
+            self.setWindowTitle("Editar Tecla")
+            self._vk_code = action.vk_code
+            self._scan_code = action.scan_code
+            self._extended = action.extended
+            self._key_name = action.key_name
+            initial_start = action.start_ms
+            initial_duration = action.duration_ms
+        else:
+            self.setWindowTitle("Adicionar Tecla")
+            self._vk_code = 0x20  # Space
+            self._scan_code = vk_to_scan_code(0x20)
+            self._extended = False
+            self._key_name = get_key_name(0x20, self._scan_code, False)
+            initial_start = 0
+            initial_duration = 50
+
+        self.setModal(True)
+        self.setMinimumWidth(360)
+        self._raw_key_captured.connect(self._apply_captured_key)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 14)
+        root.setSpacing(14)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        key_row = QHBoxLayout()
+        key_row.setSpacing(8)
+        self._key_badge = QLabel(self._format_key_badge())
+        self._key_badge.setObjectName("keyBadge")
+        self._key_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._key_badge.setMinimumWidth(140)
+
+        self._capture_btn = QPushButton("Capturar")
+        self._capture_btn.setCheckable(True)
+        self._capture_btn.clicked.connect(self._toggle_capture)
+
+        key_row.addWidget(self._key_badge, 1)
+        key_row.addWidget(self._capture_btn)
+        form.addRow("Tecla:", key_row)
+
+        self._start_spin = QSpinBox()
+        self._start_spin.setRange(0, 3_600_000)
+        self._start_spin.setSingleStep(10)
+        self._start_spin.setSuffix(" ms")
+        self._start_spin.setValue(initial_start)
+        form.addRow("Início:", self._start_spin)
+
+        self._duration_spin = QSpinBox()
+        self._duration_spin.setRange(1, 3_600_000)
+        self._duration_spin.setSingleStep(10)
+        self._duration_spin.setSuffix(" ms")
+        self._duration_spin.setValue(initial_duration)
+        form.addRow("Duração:", self._duration_spin)
+
+        root.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Salvar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        apply_titlebar_theme(int(self.winId()), dark=(theme == "dark"))
+
+    def _format_key_badge(self) -> str:
+        return f"{self._key_name}"
+
+    def _set_capturing(self, active: bool) -> None:
+        if self._capturing == active:
+            return
+        self._capturing = active
+        self._capture_btn.setChecked(active)
+
+        if active:
+            self._capture_btn.setText("Pressione...")
+            self._key_badge.setText("Aguardando...")
+            if self._use_hook_capture and self._hotkey_manager is not None:
+                self._hotkey_manager.start_single_key_capture(self._on_hook_key)
+            else:
+                self.grabKeyboard()
+                if self._on_capture_state_changed is not None:
+                    self._on_capture_state_changed(True)
+        else:
+            if self._use_hook_capture and self._hotkey_manager is not None:
+                self._hotkey_manager.cancel_capture()
+            else:
+                self.releaseKeyboard()
+                if self._on_capture_state_changed is not None:
+                    self._on_capture_state_changed(False)
+            self._capture_btn.setText("Capturar")
+            self._key_badge.setText(self._format_key_badge())
+
+    def _on_hook_key(self, event: RawKeyboardEvent) -> None:
+        self._raw_key_captured.emit(event.vk_code, event.scan_code, event.extended)
+
+    def _apply_captured_key(self, vk: int, scan_code: int, extended: bool) -> None:
+        sc = scan_code or vk_to_scan_code(vk)
+        self._vk_code = vk
+        self._scan_code = sc
+        self._extended = extended
+        self._key_name = get_key_name(vk, sc, extended)
+        self._capturing = False
+        self._capture_btn.setChecked(False)
+        self._capture_btn.setText("Capturar")
+        self._key_badge.setText(self._format_key_badge())
+
+    def _toggle_capture(self, checked: bool) -> None:
+        self._set_capturing(checked)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not self._capturing:
+            super().keyPressEvent(event)
+            return
+
+        if self._use_hook_capture:
+            # Deixa o hook Win32 capturar o VK exato (L/R Shift/Ctrl/Alt) sem fechar o diálogo
+            event.accept()
+            return
+
+        if event.isAutoRepeat():
+            event.accept()
+            return
+
+        vk = int(event.nativeVirtualKey())
+        raw_sc = int(event.nativeScanCode())
+        if vk <= 0:
+            event.accept()
+            return
+
+        extended = (raw_sc > 0xFF) or is_extended_vk(vk)
+        scan_code = (raw_sc & 0xFF) or vk_to_scan_code(vk)
+        self._apply_captured_key(vk, scan_code, extended)
+        self.releaseKeyboard()
+        if self._on_capture_state_changed is not None:
+            self._on_capture_state_changed(False)
+        event.accept()
+
+    def done(self, result: int) -> None:
+        if self._capturing:
+            self._set_capturing(False)
+        super().done(result)
+
+    def get_values(self) -> dict[str, int | str | bool]:
+        return {
+            "vk_code": self._vk_code,
+            "scan_code": self._scan_code,
+            "extended": self._extended,
+            "key_name": self._key_name,
+            "start_ms": int(self._start_spin.value()),
+            "duration_ms": int(self._duration_spin.value()),
+        }

@@ -1,0 +1,1361 @@
+"""Janela principal do Macker v2.1: layout adaptativo, Modo PiP contextual, Pin, Biblioteca e Som."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QResizeEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QStatusBar,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from macker import __version__
+from macker.core import (
+    AutoClickerService,
+    ClickerState,
+    GlobalHotkeyManager,
+    LibraryMacroEntry,
+    MacroEditorService,
+    MacroPlayerService,
+    MacroRecorderService,
+    PlaybackState,
+    list_library_macros,
+    load_config,
+    load_macro,
+    load_macro_from_library,
+    play_feedback_tone,
+    save_config,
+    save_macro,
+    save_macro_to_library,
+)
+from macker.models import (
+    AppConfig,
+    HotkeyConfig,
+    MacroDocument,
+    PipMode,
+    TargetWindowConfig,
+)
+from macker.native import (
+    Win32HookManager,
+    Win32InputSimulator,
+    WindowInfo,
+    apply_titlebar_theme,
+    focus_target_window,
+    is_running_as_admin,
+    list_visible_windows,
+    restart_as_admin,
+)
+from macker.ui.autoclicker_tab import AutoClickerTab
+from macker.ui.flow_layout import FlowLayout
+from macker.ui.live_hud import LiveHudOverlay
+from macker.ui.macro_tab import MacroTab
+from macker.ui.mini_pip_window import MiniPipWindow
+from macker.ui.position_picker_overlay import PositionPickerOverlay
+from macker.ui.settings_tab import SettingsTab
+from macker.ui.theme import (
+    ThemeName,
+    build_stylesheet,
+    get_tokens,
+    load_app_icon,
+    make_icon,
+)
+
+
+def _repolish(widget: QWidget) -> None:
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+class _SignalBridge(QObject):
+    """Ponte thread-safe entre hooks/workers e a UI principal Qt."""
+
+    record_toggle_requested = Signal()
+    play_toggle_requested = Signal()
+    autoclicker_toggle_requested = Signal()
+    emergency_stop_requested = Signal()
+    player_state_changed = Signal(str)
+    autoclicker_state_changed = Signal(str)
+
+
+class MainWindow(QMainWindow):
+    """Janela principal responsiva do Macker v2.1 com Modo PiP contextual."""
+
+    PAGE_TITLES = ("Macro", "Auto Clicker", "Configurações")
+    _RAIL_COMPACT_BREAKPOINT = 960
+
+    def __init__(self, *, enable_hooks: bool = True) -> None:
+        super().__init__()
+        self._enable_hooks = enable_hooks
+        self._config: AppConfig = load_config()
+        self._theme: ThemeName = self._config.theme
+        self._current_macro_path: Path | None = None
+        self._force_quit = False
+
+        self._countdown_kind: str | None = None
+        self._countdown_left = 0
+        self._visible_windows: list[WindowInfo] = []
+        self._library_entries: list[LibraryMacroEntry] = []
+
+        self._rail_user_override: bool | None = None
+        self._rail_compact = False
+        self._pip_active = False
+        self._rec_pulse_on = False
+        self._current_pill_text = "PRONTO"
+        self._current_pill_state = "idle"
+
+        self._icon = load_app_icon()
+        self.setWindowIcon(self._icon)
+        self.resize(1040, 700)
+        self.setMinimumSize(680, 480)
+
+        # Camada nativa + Core
+        self._bridge = _SignalBridge()
+        self._input_simulator = Win32InputSimulator()
+        self._hook_manager = Win32HookManager()
+        self._editor = MacroEditorService(
+            MacroDocument(capture_filters=self._config.capture_filters)
+        )
+        self._recorder = MacroRecorderService(hook_manager=self._hook_manager)
+        self._player = MacroPlayerService(
+            input_backend=self._input_simulator,
+            on_state_changed=self._bridge.player_state_changed.emit,
+        )
+        self._autoclicker = AutoClickerService(
+            input_backend=self._input_simulator,
+            on_state_changed=self._bridge.autoclicker_state_changed.emit,
+        )
+        self._hotkeys = GlobalHotkeyManager(
+            hook_manager=self._hook_manager,
+            config=self._config.hotkeys,
+        )
+        self._hotkeys.set_callbacks(
+            on_record_toggle=self._bridge.record_toggle_requested.emit,
+            on_play_toggle=self._bridge.play_toggle_requested.emit,
+            on_autoclicker_toggle=self._bridge.autoclicker_toggle_requested.emit,
+            on_emergency_stop=self._bridge.emergency_stop_requested.emit,
+            is_operation_active=self._is_any_operation_active,
+        )
+
+        # Timers (debounce de config, polling leve, pulso REC e contagem regressiva)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(300)
+        self._save_timer.timeout.connect(self._flush_config_to_disk)
+
+        self._ui_poll_timer = QTimer(self)
+        self._ui_poll_timer.setInterval(70)
+        self._ui_poll_timer.timeout.connect(self._on_ui_poll_tick)
+
+        self._rec_pulse_timer = QTimer(self)
+        self._rec_pulse_timer.setInterval(480)
+        self._rec_pulse_timer.timeout.connect(self._on_rec_pulse_tick)
+
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._on_countdown_tick)
+
+        # Overlays e PiP contextual
+        self._hud = LiveHudOverlay()
+        self._pip = MiniPipWindow(theme=self._theme)
+        self._picker_overlay = PositionPickerOverlay()
+        self._picker_overlay.position_picked.connect(self._on_position_picked)
+        self._picker_overlay.cancelled.connect(self._on_position_pick_cancelled)
+
+        self._build_ui()
+        self._connect_signals()
+        self._apply_theme(self._theme)
+        self._apply_loaded_config()
+        self._refresh_target_windows(preserve_saved=True)
+        self._refresh_macro_library()
+        self._setup_tray()
+        self._update_window_title()
+        self._sync_pip_view()
+
+        if self._config.always_on_top:
+            self._apply_always_on_top(True)
+
+        if enable_hooks:
+            self._hook_manager.start()
+
+    def _is_any_operation_active(self) -> bool:
+        return (
+            self._recorder.is_recording
+            or self._player.is_playing
+            or self._autoclicker.is_running
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+        )
+
+    def _build_ui(self) -> None:
+        root_widget = QWidget()
+        root_widget.setObjectName("centralRoot")
+        root_layout = QHBoxLayout(root_widget)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # --- Rail lateral adaptativo ---
+        self._sidebar = QFrame()
+        self._sidebar.setObjectName("sidebar")
+        self._sidebar.setFixedWidth(176)
+        side_layout = QVBoxLayout(self._sidebar)
+        side_layout.setContentsMargins(10, 12, 10, 12)
+        side_layout.setSpacing(4)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(6)
+        self._brand_icon_lbl = QLabel()
+        self._brand_icon_lbl.setPixmap(self._icon.pixmap(22, 22))
+        self._brand_lbl = QLabel("MACKER")
+        self._brand_lbl.setObjectName("brandTitle")
+
+        self._rail_toggle_btn = QPushButton()
+        self._rail_toggle_btn.setObjectName("railToggleBtn")
+        self._rail_toggle_btn.setIconSize(QSize(14, 14))
+        self._rail_toggle_btn.setFixedSize(26, 26)
+        self._rail_toggle_btn.setToolTip("Recolher / expandir barra lateral")
+        self._rail_toggle_btn.clicked.connect(self._toggle_rail_manual)
+
+        brand_row.addWidget(self._brand_icon_lbl)
+        brand_row.addWidget(self._brand_lbl)
+        brand_row.addStretch(1)
+        brand_row.addWidget(self._rail_toggle_btn)
+        side_layout.addLayout(brand_row)
+        side_layout.addSpacing(12)
+
+        self._nav_buttons: list[QPushButton] = []
+        for idx, (label, icon_name) in enumerate(
+            (
+                ("Macro", "macro"),
+                ("Auto Clicker", "clicker"),
+                ("Configurações", "settings"),
+            )
+        ):
+            btn = QPushButton(f"  {label}")
+            btn.setObjectName("navBtn")
+            btn.setProperty("active", "true" if idx == 0 else "false")
+            btn.setProperty("compact", "false")
+            btn.setProperty("iconName", icon_name)
+            btn.setProperty("fullLabel", label)
+            btn.setToolTip(label)
+            btn.setIconSize(QSize(16, 16))
+            btn.clicked.connect(lambda _=False, page=idx: self._switch_page(page))
+            side_layout.addWidget(btn)
+            self._nav_buttons.append(btn)
+
+        side_layout.addStretch(1)
+
+        self._ver_lbl = QLabel(f"v{__version__}")
+        self._ver_lbl.setObjectName("mutedLabel")
+        self._ver_lbl.setContentsMargins(6, 0, 0, 0)
+        side_layout.addWidget(self._ver_lbl)
+
+        root_layout.addWidget(self._sidebar)
+
+        # --- Área principal direita ---
+        content_wrap = QWidget()
+        content_layout = QVBoxLayout(content_wrap)
+        content_layout.setContentsMargins(14, 10, 14, 8)
+        content_layout.setSpacing(10)
+
+        # Cabeçalho adaptativo (FlowLayout garante zero sobreposição em janelas estreitas)
+        header_host = QWidget()
+        header = FlowLayout(header_host, margin=0, h_spacing=8, v_spacing=6)
+
+        self._page_heading = QLabel(self.PAGE_TITLES[0])
+        self._page_heading.setObjectName("pageHeading")
+        self._page_heading.setMinimumWidth(110)
+
+        target_box = QWidget()
+        tb_lay = QHBoxLayout(target_box)
+        tb_lay.setContentsMargins(0, 0, 0, 0)
+        tb_lay.setSpacing(6)
+        target_lbl = QLabel("Alvo:")
+        target_lbl.setObjectName("mutedLabel")
+        target_lbl.setToolTip(
+            "Foco Seguro: pausa automaticamente se a janela alvo perder o foco."
+        )
+
+        self._target_combo = QComboBox()
+        self._target_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._target_combo.setMinimumContentsLength(12)
+        self._target_combo.setMinimumWidth(155)
+        self._target_combo.setMaximumWidth(235)
+        self._target_combo.setToolTip(
+            "Escolha uma janela específica para pausar automaticamente ao dar Alt+Tab."
+        )
+        self._target_combo.currentIndexChanged.connect(self._on_target_window_changed)
+
+        self._refresh_win_btn = QPushButton()
+        self._refresh_win_btn.setObjectName("iconToolBtn")
+        self._refresh_win_btn.setIconSize(QSize(14, 14))
+        self._refresh_win_btn.setFixedWidth(30)
+        self._refresh_win_btn.setToolTip("Atualizar lista de janelas abertas")
+        self._refresh_win_btn.clicked.connect(
+            lambda: self._refresh_target_windows(preserve_saved=True)
+        )
+        tb_lay.addWidget(target_lbl)
+        tb_lay.addWidget(self._target_combo)
+        tb_lay.addWidget(self._refresh_win_btn)
+
+        self._pin_btn = QPushButton()
+        self._pin_btn.setObjectName("pinBtn")
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setIconSize(QSize(14, 14))
+        self._pin_btn.setFixedWidth(32)
+        self._pin_btn.setToolTip("Sempre no topo (Pin)")
+        self._pin_btn.toggled.connect(self._on_pin_toggled)
+
+        self._pip_btn = QPushButton("PiP")
+        self._pip_btn.setObjectName("pipBtn")
+        self._pip_btn.setIconSize(QSize(14, 14))
+        self._pip_btn.setToolTip("Recolher para Modo Mínimo flutuante (Picture-in-Picture)")
+        self._pip_btn.clicked.connect(lambda: self.enter_pip_mode())
+
+        self._status_pill = QLabel("PRONTO")
+        self._status_pill.setObjectName("statusPill")
+        self._status_pill.setProperty("state", "idle")
+        self._status_pill.setProperty("pulse", "off")
+
+        for w in (
+            self._page_heading,
+            target_box,
+            self._pin_btn,
+            self._pip_btn,
+            self._status_pill,
+        ):
+            header.addWidget(w)
+
+        content_layout.addWidget(header_host)
+
+        # Páginas empilhadas
+        self._stack = QStackedWidget()
+        self._macro_tab = MacroTab(
+            self._editor,
+            hotkey_manager=self._hotkeys,
+            use_hook_capture=self._enable_hooks,
+            on_key_capture_state_changed=self._on_capture_pause_hotkeys,
+            theme=self._theme,
+        )
+        self._clicker_tab = AutoClickerTab(theme=self._theme)
+        self._settings_tab = SettingsTab(
+            hotkey_manager=self._hotkeys,
+            use_hook_capture=self._enable_hooks,
+            on_capture_state_changed=self._on_capture_pause_hotkeys,
+            theme=self._theme,
+        )
+
+        self._stack.addWidget(self._macro_tab)
+        self._stack.addWidget(self._clicker_tab)
+        self._stack.addWidget(self._settings_tab)
+        content_layout.addWidget(self._stack, 1)
+
+        root_layout.addWidget(content_wrap, 1)
+        self.setCentralWidget(root_widget)
+
+        # Barra de status
+        status_bar = QStatusBar()
+        self.setStatusBar(status_bar)
+        status_bar.showMessage("Pronto.")
+
+        if is_running_as_admin():
+            admin_lbl = QLabel("Admin")
+            admin_lbl.setStyleSheet("color: #22C55E; font-weight: 600; padding: 0 8px;")
+            status_bar.addPermanentWidget(admin_lbl)
+        else:
+            admin_btn = QPushButton("Elevar UAC")
+            admin_btn.setObjectName("ghostBtn")
+            admin_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+            admin_btn.clicked.connect(self._on_restart_as_admin)
+            status_bar.addPermanentWidget(admin_btn)
+
+    def _connect_signals(self) -> None:
+        self._bridge.record_toggle_requested.connect(self._toggle_recording)
+        self._bridge.play_toggle_requested.connect(self._toggle_playback)
+        self._bridge.autoclicker_toggle_requested.connect(self._toggle_autoclicker)
+        self._bridge.emergency_stop_requested.connect(self._emergency_stop_all)
+        self._bridge.player_state_changed.connect(self._on_player_state_changed)
+        self._bridge.autoclicker_state_changed.connect(self._on_autoclicker_state_changed)
+
+        # MacroTab
+        self._macro_tab.record_requested.connect(self._toggle_recording)
+        self._macro_tab.play_requested.connect(self._toggle_playback)
+        self._macro_tab.new_macro_requested.connect(self._on_new_macro)
+        self._macro_tab.open_macro_requested.connect(self._on_open_macro)
+        self._macro_tab.save_macro_requested.connect(self._on_save_macro)
+        self._macro_tab.save_to_library_requested.connect(self._on_save_to_library)
+        self._macro_tab.library_macro_selected.connect(self._on_load_from_library)
+        self._macro_tab.filters_changed.connect(self._schedule_config_save)
+        self._macro_tab.document_changed.connect(self._on_document_changed)
+        self._macro_tab.status_hint.connect(
+            lambda msg: self.statusBar().showMessage(msg, 4000)
+        )
+
+        # AutoClickerTab
+        self._clicker_tab.toggle_requested.connect(self._toggle_autoclicker)
+        self._clicker_tab.pick_location_requested.connect(self._start_pick_location)
+        self._clicker_tab.config_changed.connect(self._on_clicker_config_changed)
+        self._clicker_tab.presets_changed.connect(self._on_clicker_presets_changed)
+
+        # SettingsTab
+        self._settings_tab.hotkeys_changed.connect(self._on_hotkeys_changed)
+        self._settings_tab.theme_changed.connect(self._on_theme_changed)
+        self._settings_tab.options_changed.connect(self._on_settings_options_changed)
+        self._settings_tab.restart_admin_requested.connect(self._on_restart_as_admin)
+        self._settings_tab.status_hint.connect(
+            lambda msg: self.statusBar().showMessage(msg, 4000)
+        )
+
+        # MiniPipWindow
+        self._pip.expand_requested.connect(self.exit_pip_mode)
+        self._pip.mode_switched.connect(self._on_pip_mode_switched)
+        self._pip.record_requested.connect(self._toggle_recording)
+        self._pip.play_requested.connect(lambda: self._toggle_playback(from_pip=True))
+        self._pip.infinity_toggled.connect(self._macro_tab.set_infinite_repeat)
+        self._pip.library_macro_selected.connect(self._on_load_from_library)
+        self._pip.clicker_toggle_requested.connect(
+            lambda: self._toggle_autoclicker(from_pip=True)
+        )
+        self._pip.preset_selected.connect(self._on_pip_preset_selected)
+        self._pip.position_changed.connect(self._on_pip_position_changed)
+
+    # --- Navegação & Rail Adaptativo ---
+
+    def _toggle_rail_manual(self) -> None:
+        self._rail_user_override = not self._rail_compact
+        self._apply_rail_compact(self._rail_user_override)
+
+    def _apply_rail_compact(self, compact: bool) -> None:
+        if self._rail_compact == compact:
+            return
+        self._rail_compact = compact
+        self._sidebar.setFixedWidth(58 if compact else 176)
+        self._brand_lbl.setVisible(not compact)
+        self._brand_icon_lbl.setVisible(not compact)
+        self._ver_lbl.setVisible(not compact)
+
+        for btn in self._nav_buttons:
+            full_label = str(btn.property("fullLabel"))
+            btn.setText("" if compact else f"  {full_label}")
+            btn.setProperty("compact", "true" if compact else "false")
+            _repolish(btn)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self._rail_user_override is None:
+            self._apply_rail_compact(
+                event.size().width() < self._RAIL_COMPACT_BREAKPOINT
+            )
+
+    def _switch_page(self, index: int) -> None:
+        self._stack.setCurrentIndex(index)
+        self._page_heading.setText(self.PAGE_TITLES[index])
+        if index == 0:
+            self._config.pip_last_mode = "macro"
+        elif index == 1:
+            self._config.pip_last_mode = "autoclicker"
+
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setProperty("active", "true" if i == index else "false")
+            _repolish(btn)
+        self._update_nav_icons()
+
+    def _update_nav_icons(self) -> None:
+        t = get_tokens(self._theme)
+        for btn in self._nav_buttons:
+            active = btn.property("active") == "true"
+            color = t["text"] if active else t["text_muted"]
+            icon_name = str(btn.property("iconName"))
+            btn.setIcon(make_icon(icon_name, color, 16))
+
+    # --- Modo Mínimo Picture-in-Picture (PiP) Contextual ---
+
+    def _resolve_pip_mode_for_current_tab(self) -> PipMode:
+        idx = self._stack.currentIndex()
+        if idx == 0:
+            return "macro"
+        if idx == 1:
+            return "autoclicker"
+        return self._config.pip_last_mode
+
+    def enter_pip_mode(self, mode: PipMode | None = None) -> None:
+        chosen: PipMode = mode or self._resolve_pip_mode_for_current_tab()
+        self._config.pip_last_mode = chosen
+        self._pip.set_mode(chosen)
+        self._pip.set_opacity_config(
+            self._config.pip_opacity, self._config.pip_auto_fade
+        )
+        self._sync_pip_view()
+        self._pip.move_to_safe_position(self._config.pip_x, self._config.pip_y)
+        self._pip_active = True
+        self._hud.hide()
+        self.hide()
+        self._pip.show()
+        self._pip.raise_()
+
+    def exit_pip_mode(self, mode: str | None = None) -> None:
+        self._pip_active = False
+        self._pip.hide()
+        if mode == "macro":
+            self._switch_page(0)
+        elif mode == "autoclicker":
+            self._switch_page(1)
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+
+    def _on_pip_mode_switched(self, mode: str) -> None:
+        self._config.pip_last_mode = "autoclicker" if mode == "autoclicker" else "macro"
+        self._sync_pip_view()
+        self._schedule_config_save()
+
+    def _on_pip_position_changed(self, x: int, y: int) -> None:
+        self._config.pip_x = int(x)
+        self._config.pip_y = int(y)
+        self._schedule_config_save()
+
+    def _on_pip_preset_selected(self, name: str) -> None:
+        self._clicker_tab.apply_preset_by_name(name)
+        self._sync_pip_view()
+
+    def _sync_pip_view(self) -> None:
+        doc = self._editor.document
+        target_lbl = self._config.target_window.display_label()
+        self._pip.set_status_pill(
+            self._current_pill_text,
+            self._current_pill_state,
+            pulse_on=self._rec_pulse_on,
+        )
+        self._pip.set_macro_library(
+            self._library_entries,
+            current_name=doc.name,
+            current_path=str(self._current_macro_path)
+            if self._current_macro_path
+            else None,
+        )
+        self._pip.set_macro_state(
+            recording=self._recorder.is_recording,
+            playback_state=self._player.state,
+            infinite_repeat=doc.infinite_repeat,
+            has_events=not doc.is_empty,
+            countdown_kind=self._countdown_kind,
+            countdown_left=self._countdown_left,
+        )
+        if not self._recorder.is_recording and not self._player.is_playing:
+            self._pip.set_macro_telemetry(
+                f"Alvo: {target_lbl}  •  {len(doc.keyboard_actions)} teclas"
+            )
+        self._pip.set_clicker_presets(
+            self._config.autoclicker_presets,
+            active_name=str(self._clicker_tab._preset_combo.currentData() or ""),
+        )
+        self._pip.set_clicker_state(
+            state=self._autoclicker.state,
+            config=self._clicker_tab.get_config(),
+            clicks=self._autoclicker.clicks_performed,
+            target_label=target_lbl,
+        )
+
+    # --- Pin Sempre no Topo [V2] ---
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        self._config.always_on_top = bool(checked)
+        self._apply_always_on_top(bool(checked))
+        self._schedule_config_save()
+
+    def _apply_always_on_top(self, enabled: bool) -> None:
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        if was_visible:
+            self.show()
+        apply_titlebar_theme(int(self.winId()), dark=(self._theme == "dark"))
+        self._update_header_icons()
+
+    # --- Tema & Ícones ---
+
+    def _update_header_icons(self) -> None:
+        t = get_tokens(self._theme)
+        self._refresh_win_btn.setIcon(make_icon("refresh", t["text_muted"], 14))
+        self._rail_toggle_btn.setIcon(make_icon("sidebar", t["text_muted"], 14))
+        self._pip_btn.setIcon(make_icon("pip", t["text"], 14))
+        pin_color = t["accent"] if self._pin_btn.isChecked() else t["text_muted"]
+        self._pin_btn.setIcon(make_icon("pin", pin_color, 14))
+
+    def _apply_theme(self, theme: ThemeName) -> None:
+        self._theme = theme
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(theme))
+        apply_titlebar_theme(int(self.winId()), dark=(theme == "dark"))
+
+        self._update_header_icons()
+        self._update_nav_icons()
+        self._macro_tab.apply_theme(theme)
+        self._clicker_tab.apply_theme(theme)
+        self._settings_tab.apply_theme(theme)
+        self._pip.apply_theme(theme)
+
+    def _apply_loaded_config(self) -> None:
+        self._macro_tab.set_capture_filters(self._config.capture_filters)
+        self._macro_tab.set_keyboard_only_filter(
+            self._config.show_keyboard_only_in_editor
+        )
+        self._macro_tab.set_hotkey_labels(self._config.hotkeys)
+
+        self._clicker_tab.set_config(self._config.autoclicker)
+        self._clicker_tab.set_presets(self._config.autoclicker_presets)
+        self._clicker_tab.set_hotkey_labels(self._config.hotkeys)
+
+        self._settings_tab.load_from_config(self._config)
+        self._pin_btn.blockSignals(True)
+        self._pin_btn.setChecked(self._config.always_on_top)
+        self._pin_btn.blockSignals(False)
+        self._pip.set_opacity_config(
+            self._config.pip_opacity, self._config.pip_auto_fade
+        )
+        self._update_header_icons()
+
+    def _update_window_title(self) -> None:
+        name = self._editor.document.name
+        dirty_mark = " *" if self._editor.is_dirty else ""
+        self.setWindowTitle(f"Macker — {name}{dirty_mark}")
+
+    def _on_document_changed(self) -> None:
+        self._update_window_title()
+        self._sync_pip_view()
+
+    def _on_clicker_config_changed(self) -> None:
+        self._schedule_config_save()
+        self._sync_pip_view()
+
+    def _on_clicker_presets_changed(self) -> None:
+        self._config.autoclicker_presets = self._clicker_tab.get_presets()
+        self._schedule_config_save()
+        self._sync_pip_view()
+        self.statusBar().showMessage("Presets do Auto Clicker atualizados.", 3000)
+
+    # --- Biblioteca Rápida de Macros [F1] ---
+
+    def _refresh_macro_library(self) -> None:
+        self._library_entries = list_library_macros()
+        cur_path = str(self._current_macro_path) if self._current_macro_path else None
+        self._macro_tab.set_library_entries(
+            self._library_entries, current_path=cur_path
+        )
+        self._sync_pip_view()
+
+    def _on_save_to_library(self) -> None:
+        doc = self._editor.document
+        try:
+            saved = save_macro_to_library(doc)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao salvar na biblioteca", str(exc))
+            return
+        self._current_macro_path = saved
+        self._editor.mark_saved()
+        self._update_window_title()
+        self._refresh_macro_library()
+        self.statusBar().showMessage(
+            f"Macro '{doc.name}' salva na biblioteca rápida.", 4000
+        )
+
+    def _on_load_from_library(self, path_str: str) -> None:
+        if self._is_any_operation_active():
+            return
+        if not self._confirm_discard_unsaved():
+            self._refresh_macro_library()
+            return
+        try:
+            doc = load_macro_from_library(path_str)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao abrir da biblioteca", str(exc))
+            return
+        self._current_macro_path = Path(path_str)
+        self._macro_tab.set_capture_filters(doc.capture_filters)
+        self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._update_window_title()
+        self._refresh_macro_library()
+        self.statusBar().showMessage(f"Macro carregada: {doc.name}", 4000)
+
+    # --- Seletor de Janela Alvo (Foco Seguro) ---
+
+    def _refresh_target_windows(self, *, preserve_saved: bool = True) -> None:
+        saved = self._config.target_window
+        self._visible_windows = list_visible_windows(exclude_pid=os.getpid())
+
+        self._target_combo.blockSignals(True)
+        self._target_combo.clear()
+        self._target_combo.addItem("Qualquer janela", TargetWindowConfig(mode="any"))
+
+        selected_idx = 0
+        for win in self._visible_windows:
+            cfg = TargetWindowConfig(
+                mode="window",
+                hwnd=win.hwnd,
+                process_name=win.process_name,
+                window_title=win.title,
+                resume_delay_ms=saved.resume_delay_ms,
+            )
+            self._target_combo.addItem(win.display_label(), cfg)
+            if preserve_saved and saved.is_window_targeted:
+                same_hwnd = saved.hwnd > 0 and win.hwnd == saved.hwnd
+                same_proc = (
+                    saved.process_name
+                    and win.process_name
+                    and saved.process_name.lower() == win.process_name.lower()
+                )
+                if same_hwnd or same_proc:
+                    selected_idx = self._target_combo.count() - 1
+
+        if preserve_saved and saved.is_window_targeted and selected_idx == 0:
+            self._target_combo.addItem(f"{saved.display_label()} (fechada)", saved)
+            selected_idx = self._target_combo.count() - 1
+
+        self._target_combo.setCurrentIndex(selected_idx)
+        self._target_combo.blockSignals(False)
+
+    def _on_target_window_changed(self) -> None:
+        data = self._target_combo.currentData()
+        if isinstance(data, TargetWindowConfig):
+            self._config.target_window = TargetWindowConfig.from_dict(data.to_dict())
+            self._schedule_config_save()
+            self._sync_pip_view()
+
+    # --- Persistência com Debounce ---
+
+    def _schedule_config_save(self) -> None:
+        self._config.capture_filters = self._macro_tab.get_capture_filters()
+        self._config.show_keyboard_only_in_editor = (
+            self._macro_tab.is_keyboard_only_filter()
+        )
+        self._config.autoclicker = self._clicker_tab.get_config()
+        self._config.autoclicker_presets = self._clicker_tab.get_presets()
+        self._save_timer.start()
+
+    def _flush_config_to_disk(self) -> None:
+        self._save_timer.stop()
+        self._config.capture_filters = self._macro_tab.get_capture_filters()
+        self._config.show_keyboard_only_in_editor = (
+            self._macro_tab.is_keyboard_only_filter()
+        )
+        self._config.autoclicker = self._clicker_tab.get_config()
+        self._config.autoclicker_presets = self._clicker_tab.get_presets()
+        save_config(self._config)
+
+    # --- Status Pill, Pulso REC [V3], Polling Leve e HUD ---
+
+    def _set_status_pill(self, text: str, state: str) -> None:
+        self._current_pill_text = text
+        self._current_pill_state = state
+        if state != "recording":
+            self._rec_pulse_on = False
+            self._rec_pulse_timer.stop()
+        elif not self._rec_pulse_timer.isActive():
+            self._rec_pulse_timer.start()
+
+        self._status_pill.setText(text)
+        self._status_pill.setProperty("state", state)
+        self._status_pill.setProperty("pulse", "on" if self._rec_pulse_on else "off")
+        _repolish(self._status_pill)
+        self._pip.set_status_pill(text, state, pulse_on=self._rec_pulse_on)
+
+    def _on_rec_pulse_tick(self) -> None:
+        if not self._recorder.is_recording:
+            self._rec_pulse_timer.stop()
+            return
+        self._rec_pulse_on = not self._rec_pulse_on
+        self._status_pill.setProperty("pulse", "on" if self._rec_pulse_on else "off")
+        _repolish(self._status_pill)
+        self._pip.set_status_pill(
+            self._current_pill_text,
+            self._current_pill_state,
+            pulse_on=self._rec_pulse_on,
+        )
+
+    def _sync_polling_timer(self) -> None:
+        should_poll = (
+            self._recorder.is_recording
+            or self._player.is_playing
+            or self._autoclicker.is_running
+        )
+        if should_poll and not self._ui_poll_timer.isActive():
+            self._ui_poll_timer.start()
+        elif not should_poll and self._ui_poll_timer.isActive():
+            self._ui_poll_timer.stop()
+
+        if (not should_poll and self._countdown_kind is None) or self._pip_active:
+            self._hud.hide()
+
+    def _on_ui_poll_tick(self) -> None:
+        target_lbl = self._config.target_window.display_label()
+
+        if self._recorder.is_recording:
+            snap = self._recorder.get_live_snapshot()
+            self._macro_tab.update_live_snapshot(snap)
+            sec = snap.elapsed_ms // 1000
+            total_ev = (
+                len(snap.keyboard_actions)
+                + len(snap.active_keys)
+                + len(snap.mouse_events)
+            )
+            self._pip.set_macro_telemetry(
+                f"REC {sec // 60:02d}:{sec % 60:02d}  •  {total_ev} eventos"
+            )
+            if self._config.show_hud and not self._pip_active:
+                self._hud.show_status(
+                    f"REC  {sec // 60:02d}:{sec % 60:02d}  •  {total_ev}", "recording"
+                )
+            return
+
+        if self._player.is_playing:
+            st = self._player.state
+            cyc = self._player.current_cycle
+            tot = self._player.total_cycles
+            tot_txt = "∞" if tot == 0 else str(tot)
+            if st == "paused_focus":
+                self.statusBar().showMessage(
+                    f"Pausado — aguardando foco em {target_lbl}"
+                )
+                self._pip.set_macro_telemetry(f"Aguardando foco: {target_lbl}")
+                if self._config.show_hud and not self._pip_active:
+                    self._hud.show_status("PAUSADO  •  Foco", "paused_focus")
+            else:
+                self.statusBar().showMessage(f"Reproduzindo — ciclo {cyc}/{tot_txt}")
+                self._pip.set_macro_telemetry(
+                    f"Alvo: {target_lbl}  •  Ciclo {cyc}/{tot_txt}"
+                )
+                if self._config.show_hud and not self._pip_active:
+                    self._hud.show_status(f"PLAY  {cyc}/{tot_txt}", "playing")
+            return
+
+        if self._autoclicker.is_running:
+            clicks = self._autoclicker.clicks_performed
+            self._clicker_tab.set_click_count(clicks)
+            self._pip.set_clicker_clicks(clicks)
+            if self._autoclicker.state == "paused_focus":
+                self.statusBar().showMessage(
+                    f"Pausado — aguardando foco em {target_lbl}"
+                )
+                if self._config.show_hud and not self._pip_active:
+                    self._hud.show_status("PAUSADO  •  Foco", "paused_focus")
+            elif self._config.show_hud and not self._pip_active:
+                self._hud.show_status(f"CLICKER  •  {clicks}", "running")
+
+    # --- Contagem Regressiva ---
+
+    def _start_countdown(self, kind: str) -> None:
+        self._countdown_kind = kind
+        self._countdown_left = self._config.countdown_s
+        self._macro_tab.set_runtime_state(
+            recording=False,
+            playback_state="idle",
+            countdown_kind=kind,
+            countdown_left=self._countdown_left,
+        )
+        self._set_status_pill(f"EM {self._countdown_left}s", "countdown")
+        self._sync_pip_view()
+        if self._config.show_hud and not self._pip_active:
+            self._hud.show_status(f"INICIANDO EM {self._countdown_left}s", "countdown")
+        self._countdown_timer.start()
+
+    def _cancel_countdown(self) -> None:
+        if self._countdown_kind is None:
+            return
+        self._countdown_timer.stop()
+        self._countdown_kind = None
+        self._countdown_left = 0
+        self._macro_tab.set_runtime_state(
+            recording=self._recorder.is_recording,
+            playback_state=self._player.state,
+        )
+        self._set_status_pill("PRONTO", "idle")
+        self._sync_pip_view()
+        self._hud.hide()
+        self.statusBar().showMessage("Contagem cancelada.", 3000)
+
+    def _on_countdown_tick(self) -> None:
+        self._countdown_left -= 1
+        if self._countdown_left > 0:
+            self._macro_tab.set_runtime_state(
+                recording=False,
+                playback_state="idle",
+                countdown_kind=self._countdown_kind,
+                countdown_left=self._countdown_left,
+            )
+            self._set_status_pill(f"EM {self._countdown_left}s", "countdown")
+            self._sync_pip_view()
+            if self._config.show_hud and not self._pip_active:
+                self._hud.show_status(
+                    f"INICIANDO EM {self._countdown_left}s", "countdown"
+                )
+            return
+
+        kind = self._countdown_kind
+        self._countdown_timer.stop()
+        self._countdown_kind = None
+        self._countdown_left = 0
+        if kind == "record":
+            self._begin_recording_now()
+        elif kind == "play":
+            self._begin_playback_now()
+
+    # --- Fluxo Macro Recorder ---
+
+    def _toggle_recording(self) -> None:
+        if self._countdown_kind == "record":
+            self._cancel_countdown()
+            return
+        if self._recorder.is_recording:
+            self._stop_recording()
+            return
+        if (
+            self._player.is_playing
+            or self._autoclicker.is_running
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+        ):
+            self.statusBar().showMessage("Pare a operação atual antes de gravar.", 3000)
+            return
+
+        filters = self._macro_tab.get_capture_filters()
+        if (
+            not filters.record_keyboard
+            and not filters.record_mouse_buttons
+            and not filters.record_mouse_movement
+        ):
+            QMessageBox.warning(
+                self,
+                "Nenhum filtro ativo",
+                "Ative pelo menos uma opção de captura (Teclado, Cliques ou Movimento).",
+            )
+            return
+
+        if self._config.countdown_s > 0:
+            self._start_countdown("record")
+        else:
+            self._begin_recording_now()
+
+    def _begin_recording_now(self) -> None:
+        filters = self._macro_tab.get_capture_filters()
+        current_doc = self._editor.document
+        ignore_pid = os.getpid() if self._config.ignore_macker_window_on_record else 0
+
+        self._recorder.start(
+            filters,
+            ignored_bindings=self._config.hotkeys.all_bindings(),
+            ignore_pid=ignore_pid,
+            name=current_doc.name,
+        )
+        play_feedback_tone("record_start", enabled=self._config.beep_feedback)
+        self._macro_tab.set_runtime_state(recording=True, playback_state="idle")
+        self._set_status_pill("GRAVANDO", "recording")
+        self._sync_pip_view()
+        self.statusBar().showMessage("Gravando...")
+        self._sync_polling_timer()
+
+    def _stop_recording(self) -> None:
+        if not self._recorder.is_recording:
+            return
+        prev = self._editor.document
+        doc = self._recorder.stop()
+        doc.playback_repeat = prev.playback_repeat
+        doc.infinite_repeat = prev.infinite_repeat
+        doc.playback_speed = prev.playback_speed
+        doc.cycle_delay_ms = prev.cycle_delay_ms
+
+        play_feedback_tone("record_stop", enabled=self._config.beep_feedback)
+        self._macro_tab.load_document_into_ui(doc, dirty=not doc.is_empty)
+        self._macro_tab.set_runtime_state(recording=False, playback_state="idle")
+        self._set_status_pill("PRONTO", "idle")
+        self._update_window_title()
+        self._sync_pip_view()
+        self._sync_polling_timer()
+        self.statusBar().showMessage(
+            f"Gravação concluída: {len(doc.keyboard_actions)} teclas, {len(doc.mouse_events)} mouse.",
+            5000,
+        )
+
+    def _toggle_playback(self, *, from_pip: bool = False) -> None:
+        if self._countdown_kind == "play":
+            self._cancel_countdown()
+            return
+        if self._player.is_playing:
+            self._player.stop(wait=False)
+            return
+        if (
+            self._recorder.is_recording
+            or self._autoclicker.is_running
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+        ):
+            self.statusBar().showMessage("Pare a operação atual antes de reproduzir.", 3000)
+            return
+
+        if self._editor.document.is_empty:
+            self.statusBar().showMessage("A macro atual está vazia.", 3000)
+            return
+
+        if (
+            from_pip
+            and self._config.pip_focus_target_on_start
+            and self._config.target_window.is_window_targeted
+        ):
+            focus_target_window(self._config.target_window)
+
+        if self._config.countdown_s > 0:
+            self._start_countdown("play")
+        else:
+            self._begin_playback_now()
+
+    def _begin_playback_now(self) -> None:
+        doc = self._editor.document
+        self._player.play(doc, target_window=self._config.target_window)
+        self._sync_polling_timer()
+
+    def _on_player_state_changed(self, state_str: str) -> None:
+        state: PlaybackState = state_str  # type: ignore[assignment]
+        self._macro_tab.set_runtime_state(
+            recording=self._recorder.is_recording,
+            playback_state=state,
+        )
+        if state == "running":
+            play_feedback_tone("play_start", enabled=self._config.beep_feedback)
+            self._set_status_pill("REPRODUZINDO", "playing")
+            self.statusBar().showMessage("Reproduzindo macro...")
+        elif state == "paused_focus":
+            play_feedback_tone("pause_focus", enabled=self._config.beep_feedback)
+            self._set_status_pill("PAUSADO: FOCO", "paused_focus")
+            self.statusBar().showMessage(
+                f"Pausado — aguardando foco em {self._config.target_window.display_label()}"
+            )
+        elif not self._recorder.is_recording and not self._autoclicker.is_running:
+            play_feedback_tone("play_stop", enabled=self._config.beep_feedback)
+            self._set_status_pill("PRONTO", "idle")
+            self.statusBar().showMessage("Reprodução finalizada.", 4000)
+        self._sync_pip_view()
+        self._sync_polling_timer()
+
+    # --- Fluxo Auto Clicker ---
+
+    def _toggle_autoclicker(self, *, from_pip: bool = False) -> None:
+        if self._autoclicker.is_running:
+            self._autoclicker.stop(wait=False)
+            return
+        if (
+            self._recorder.is_recording
+            or self._player.is_playing
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+        ):
+            self.statusBar().showMessage("Pare a operação atual antes de iniciar.", 3000)
+            return
+
+        if (
+            from_pip
+            and self._config.pip_focus_target_on_start
+            and self._config.target_window.is_window_targeted
+        ):
+            focus_target_window(self._config.target_window)
+
+        cfg = self._clicker_tab.get_config()
+        self._schedule_config_save()
+        self._clicker_tab.set_click_count(0)
+        self._autoclicker.start(cfg, target_window=self._config.target_window)
+        self._sync_polling_timer()
+
+    def _on_autoclicker_state_changed(self, state_str: str) -> None:
+        state: ClickerState = state_str  # type: ignore[assignment]
+        self._clicker_tab.set_runtime_state(state)
+        self._clicker_tab.set_click_count(self._autoclicker.clicks_performed)
+        if state == "running":
+            play_feedback_tone("play_start", enabled=self._config.beep_feedback)
+            self._set_status_pill("AUTO CLICKER", "running")
+            self.statusBar().showMessage("Auto Clicker ativo.")
+        elif state == "paused_focus":
+            play_feedback_tone("pause_focus", enabled=self._config.beep_feedback)
+            self._set_status_pill("PAUSADO: FOCO", "paused_focus")
+            self.statusBar().showMessage(
+                f"Pausado — aguardando foco em {self._config.target_window.display_label()}"
+            )
+        elif not self._recorder.is_recording and not self._player.is_playing:
+            play_feedback_tone("play_stop", enabled=self._config.beep_feedback)
+            self._set_status_pill("PRONTO", "idle")
+            self.statusBar().showMessage("Auto Clicker parado.", 4000)
+        self._sync_pip_view()
+        self._sync_polling_timer()
+
+    def _start_pick_location(self) -> None:
+        if self._is_any_operation_active():
+            return
+        self._hotkeys.pause()
+        self._picker_overlay.open_fullscreen()
+
+    def _on_position_picked(self, x: int, y: int) -> None:
+        self._hotkeys.resume()
+        self._clicker_tab.set_picked_position(x, y)
+        self._schedule_config_save()
+        self._sync_pip_view()
+        self.statusBar().showMessage(f"Coordenada capturada: X={x}, Y={y}.", 4000)
+
+    def _on_position_pick_cancelled(self) -> None:
+        self._hotkeys.resume()
+        self.statusBar().showMessage("Captura cancelada.", 3000)
+
+    # --- Kill-Switch ---
+
+    def _emergency_stop_all(self) -> None:
+        if self._picker_overlay.isVisible():
+            self._picker_overlay._finish_close()
+            self._hotkeys.resume()
+        if self._countdown_kind is not None:
+            self._cancel_countdown()
+        if self._recorder.is_recording:
+            self._stop_recording()
+        if self._player.is_playing:
+            self._player.stop(wait=False)
+        if self._autoclicker.is_running:
+            self._autoclicker.stop(wait=False)
+        self._set_status_pill("PRONTO", "idle")
+        self._sync_pip_view()
+        self._sync_polling_timer()
+        self.statusBar().showMessage("Operação interrompida.", 4000)
+
+    # --- Arquivos de Macro ---
+
+    def _confirm_discard_unsaved(self) -> bool:
+        if not self._editor.is_dirty:
+            return True
+        ans = QMessageBox.question(
+            self,
+            "Alterações não salvas",
+            "Existem alterações não salvas na macro atual. Deseja descartar?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _on_new_macro(self) -> None:
+        if not self._confirm_discard_unsaved():
+            return
+        self._current_macro_path = None
+        doc = MacroDocument(capture_filters=self._macro_tab.get_capture_filters())
+        self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._update_window_title()
+        self._refresh_macro_library()
+        self.statusBar().showMessage("Nova macro.", 3000)
+
+    def _on_open_macro(self) -> None:
+        if not self._confirm_discard_unsaved():
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Abrir Macro",
+            "",
+            "Macros do Macker (*.macker.json *.json);;Todos os arquivos (*.*)",
+        )
+        if not file_path:
+            return
+        try:
+            doc = load_macro(file_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao abrir", str(exc))
+            return
+
+        self._current_macro_path = Path(file_path)
+        self._macro_tab.set_capture_filters(doc.capture_filters)
+        self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._update_window_title()
+        self._refresh_macro_library()
+        self.statusBar().showMessage(f"Aberta: {self._current_macro_path.name}", 4000)
+
+    def _on_save_macro(self) -> None:
+        doc = self._editor.document
+        default_name = (
+            str(self._current_macro_path)
+            if self._current_macro_path is not None
+            else f"{doc.name.replace(' ', '_')}.macker.json"
+        )
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar Macro",
+            default_name,
+            "Macros do Macker (*.macker.json);;JSON (*.json)",
+        )
+        if not file_path:
+            return
+        if not file_path.endswith(".json"):
+            file_path += ".macker.json"
+        try:
+            saved = save_macro(doc, file_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao salvar", str(exc))
+            return
+
+        self._current_macro_path = saved
+        self._editor.mark_saved()
+        self._update_window_title()
+        self._refresh_macro_library()
+        self.statusBar().showMessage(f"Salva em {saved.name}", 4000)
+
+    # --- Configurações, Tema e UAC ---
+
+    def _on_capture_pause_hotkeys(self, capturing: bool) -> None:
+        if capturing:
+            self._hotkeys.pause()
+        else:
+            self._hotkeys.resume()
+
+    def _on_hotkeys_changed(self, hotkeys: HotkeyConfig) -> None:
+        self._config.hotkeys = hotkeys
+        self._hotkeys.set_config(hotkeys)
+        self._macro_tab.set_hotkey_labels(hotkeys)
+        self._clicker_tab.set_hotkey_labels(hotkeys)
+        self._schedule_config_save()
+
+    def _on_theme_changed(self, theme_str: str) -> None:
+        theme: ThemeName = "light" if theme_str == "light" else "dark"
+        self._config.theme = theme
+        self._apply_theme(theme)
+
+    def _on_settings_options_changed(self) -> None:
+        opts = self._settings_tab.get_options()
+        self._config.pip_opacity = int(opts["pip_opacity"])  # type: ignore[arg-type]
+        self._config.pip_auto_fade = bool(opts["pip_auto_fade"])
+        self._config.pip_focus_target_on_start = bool(opts["pip_focus_target_on_start"])
+        self._config.beep_feedback = bool(opts["beep_feedback"])
+        self._config.show_hud = bool(opts["show_hud"])
+        self._config.minimize_to_tray = bool(opts["minimize_to_tray"])
+        self._config.countdown_s = int(opts["countdown_s"])  # type: ignore[arg-type]
+        self._config.ignore_macker_window_on_record = bool(
+            opts["ignore_macker_window_on_record"]
+        )
+        self._pip.set_opacity_config(
+            self._config.pip_opacity, self._config.pip_auto_fade
+        )
+        if not self._config.show_hud:
+            self._hud.hide()
+        self._schedule_config_save()
+
+    def _on_restart_as_admin(self) -> None:
+        self._flush_config_to_disk()
+        if restart_as_admin():
+            self._quit_application()
+        else:
+            self.statusBar().showMessage("Elevação UAC cancelada.", 3000)
+
+    # --- Bandeja & Encerramento ---
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray: QSystemTrayIcon | None = None
+            return
+
+        self._tray = QSystemTrayIcon(self._icon, self)
+        self._tray.setToolTip("Macker")
+
+        menu = QMenu(self)
+        show_action = QAction("Abrir Macker", self)
+        show_action.triggered.connect(self._restore_from_tray)
+        pip_macro_action = QAction("Modo PiP — Macro", self)
+        pip_macro_action.triggered.connect(lambda: self.enter_pip_mode("macro"))
+        pip_clicker_action = QAction("Modo PiP — Auto Clicker", self)
+        pip_clicker_action.triggered.connect(lambda: self.enter_pip_mode("autoclicker"))
+        stop_action = QAction("Parar Tudo", self)
+        stop_action.triggered.connect(self._emergency_stop_all)
+        quit_action = QAction("Sair", self)
+        quit_action.triggered.connect(self._quit_application)
+
+        menu.addAction(show_action)
+        menu.addAction(pip_macro_action)
+        menu.addAction(pip_clicker_action)
+        menu.addSeparator()
+        menu.addAction(stop_action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
+
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.show()
+
+    def _restore_from_tray(self) -> None:
+        if self._pip_active:
+            self.exit_pip_mode()
+            return
+        self.showNormal()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_from_tray()
+
+    def _quit_application(self) -> None:
+        self._force_quit = True
+        if self._pip_active:
+            self._pip.hide()
+            self._pip_active = False
+        self.close()
+
+    def shutdown(self) -> None:
+        """Encerra com segurança todos os serviços, hooks, timers e overlays."""
+        self._ui_poll_timer.stop()
+        self._rec_pulse_timer.stop()
+        self._countdown_timer.stop()
+        self._hud.hide()
+        self._pip.hide()
+        self._pip_active = False
+        if self._picker_overlay.isVisible():
+            self._picker_overlay._finish_close()
+        if self._recorder.is_recording:
+            self._recorder.stop()
+        self._player.stop(wait=True)
+        self._autoclicker.stop(wait=True)
+        self._hotkeys.close()
+        self._hook_manager.stop()
+        if self._tray is not None:
+            self._tray.hide()
+        self._flush_config_to_disk()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if (
+            not self._force_quit
+            and self._config.minimize_to_tray
+            and self._tray is not None
+        ):
+            self.hide()
+            self._tray.showMessage(
+                "Macker",
+                "Continuando em segundo plano na bandeja.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2000,
+            )
+            event.ignore()
+            return
+
+        if not self._force_quit and not self._confirm_discard_unsaved():
+            event.ignore()
+            return
+
+        self.shutdown()
+        event.accept()
+        QApplication.quit()

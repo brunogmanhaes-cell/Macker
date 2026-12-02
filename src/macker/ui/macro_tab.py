@@ -1,0 +1,976 @@
+"""Aba Macro Recorder v2.1: layout adaptativo, Biblioteca rápida [F1], edição em lote [F3] e Live Feed."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import QItemSelectionModel, QSize, Qt, Signal
+from PySide6.QtGui import QKeySequence, QResizeEvent, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QTableView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from macker.core.editor import MacroEditorService, ReadOnlyEventError, TimelineItem
+from macker.core.hotkeys import GlobalHotkeyManager
+from macker.core.library import LibraryMacroEntry
+from macker.core.player import PlaybackState
+from macker.core.recorder import LiveRecordingSnapshot
+from macker.models import CaptureFilters, HotkeyConfig, MacroDocument
+from macker.ui.flow_layout import FlowLayout
+from macker.ui.key_edit_dialog import KeyEditDialog
+from macker.ui.theme import ThemeName, get_tokens, make_icon
+from macker.ui.timeline_model import TimelineBarDelegate, TimelineTableModel
+
+
+def _repolish(widget: QWidget) -> None:
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
+    """Agrupa rótulo + controle para quebrarem juntos no FlowLayout."""
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    for w in widgets:
+        lay.addWidget(w)
+    box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    return box
+
+
+class MacroTab(QWidget):
+    """Interface responsiva da aba Macro com Live Feed incremental e edição só de teclado."""
+
+    record_requested = Signal()
+    play_requested = Signal()
+    new_macro_requested = Signal()
+    open_macro_requested = Signal()
+    save_macro_requested = Signal()
+    save_to_library_requested = Signal()
+    library_macro_selected = Signal(str)
+    filters_changed = Signal()
+    document_changed = Signal()
+    status_hint = Signal(str)
+
+    _STACK_CARDS_BREAKPOINT = 760
+
+    def __init__(
+        self,
+        editor: MacroEditorService,
+        *,
+        hotkey_manager: GlobalHotkeyManager | None = None,
+        use_hook_capture: bool = False,
+        on_key_capture_state_changed: Callable[[bool], None] | None = None,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._editor = editor
+        self._hotkey_manager = hotkey_manager
+        self._use_hook_capture = use_hook_capture
+        self._on_key_capture_state_changed = on_key_capture_state_changed
+        self._theme: ThemeName = theme
+
+        self._hotkeys = HotkeyConfig()
+        self._recording = False
+        self._countdown_kind: str | None = None
+        self._countdown_left = 0
+        self._playback_state: PlaybackState = "idle"
+        self._is_busy = False
+        self._cards_stacked: bool | None = None
+        self._compact_buttons = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        # --- 1. Barra superior adaptativa (FlowLayout: nunca quebra bordas) ---
+        top_bar_host = QWidget()
+        top_bar = FlowLayout(top_bar_host, margin=0, h_spacing=8, v_spacing=6)
+
+        self._record_btn = QPushButton("Gravar")
+        self._record_btn.setObjectName("recordBtn")
+        self._record_btn.setProperty("state", "idle")
+        self._record_btn.setIconSize(QSize(14, 14))
+        self._record_btn.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        self._record_btn.clicked.connect(self.record_requested.emit)
+
+        self._play_btn = QPushButton("Reproduzir")
+        self._play_btn.setObjectName("playBtn")
+        self._play_btn.setProperty("state", "idle")
+        self._play_btn.setIconSize(QSize(14, 14))
+        self._play_btn.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        self._play_btn.clicked.connect(self.play_requested.emit)
+
+        # Seletor rápido da Biblioteca [F1]
+        self._library_combo = QComboBox()
+        self._library_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._library_combo.setMinimumContentsLength(10)
+        self._library_combo.setMinimumWidth(140)
+        self._library_combo.setMaximumWidth(210)
+        self._library_combo.setToolTip("Biblioteca rápida de macros salvas")
+        self._library_combo.addItem("Biblioteca...", "")
+        self._library_combo.activated.connect(self._on_library_combo_activated)
+
+        self._save_lib_btn = QPushButton("Biblioteca")
+        self._save_lib_btn.setObjectName("ghostBtn")
+        self._save_lib_btn.setIconSize(QSize(15, 15))
+        self._save_lib_btn.setToolTip("Salvar macro atual na biblioteca rápida")
+        self._save_lib_btn.clicked.connect(self.save_to_library_requested.emit)
+
+        self._new_btn = QPushButton("Nova")
+        self._new_btn.setObjectName("ghostBtn")
+        self._new_btn.setIconSize(QSize(15, 15))
+        self._new_btn.clicked.connect(self.new_macro_requested.emit)
+
+        self._open_btn = QPushButton("Abrir")
+        self._open_btn.setObjectName("ghostBtn")
+        self._open_btn.setIconSize(QSize(15, 15))
+        self._open_btn.clicked.connect(self.open_macro_requested.emit)
+
+        self._save_btn = QPushButton("Salvar")
+        self._save_btn.setObjectName("ghostBtn")
+        self._save_btn.setIconSize(QSize(15, 15))
+        self._save_btn.clicked.connect(self.save_macro_requested.emit)
+
+        for w in (
+            self._record_btn,
+            self._play_btn,
+            self._library_combo,
+            self._save_lib_btn,
+            self._new_btn,
+            self._open_btn,
+            self._save_btn,
+        ):
+            top_bar.addWidget(w)
+
+        root.addWidget(top_bar_host)
+
+        # --- 2. Cards adaptativos (2 colunas >= 760 px, empilhados < 760 px) ---
+        self._cards_grid = QGridLayout()
+        self._cards_grid.setContentsMargins(0, 0, 0, 0)
+        self._cards_grid.setHorizontalSpacing(10)
+        self._cards_grid.setVerticalSpacing(8)
+
+        self._capture_card = QFrame()
+        self._capture_card.setObjectName("card")
+        cap_layout = QVBoxLayout(self._capture_card)
+        cap_layout.setContentsMargins(12, 10, 12, 10)
+        cap_layout.setSpacing(8)
+
+        cap_title = QLabel("CAPTURAR")
+        cap_title.setObjectName("sectionTitle")
+        cap_layout.addWidget(cap_title)
+
+        checks_host = QWidget()
+        checks_flow = FlowLayout(checks_host, margin=0, h_spacing=12, v_spacing=6)
+
+        self._cb_keyboard = QCheckBox("Teclado")
+        self._cb_keyboard.setChecked(True)
+        self._cb_keyboard.setToolTip("Registra teclas pressionadas, mantidas e simultâneas.")
+
+        self._cb_mouse_buttons = QCheckBox("Cliques")
+        self._cb_mouse_buttons.setChecked(True)
+        self._cb_mouse_buttons.setToolTip("Registra botões e scroll do mouse.")
+
+        self._cb_mouse_move = QCheckBox("Movimento")
+        self._cb_mouse_move.setChecked(True)
+        self._cb_mouse_move.setToolTip("Registra trajetórias do cursor.")
+
+        for cb in (self._cb_keyboard, self._cb_mouse_buttons, self._cb_mouse_move):
+            cb.stateChanged.connect(self._on_filter_ui_changed)
+            checks_flow.addWidget(cb)
+        cap_layout.addWidget(checks_host)
+
+        throttle_lbl = QLabel("Amostragem:")
+        throttle_lbl.setObjectName("mutedLabel")
+        self._throttle_spin = QSpinBox()
+        self._throttle_spin.setRange(0, 500)
+        self._throttle_spin.setValue(10)
+        self._throttle_spin.setSuffix(" ms")
+        self._throttle_spin.setToolTip("Intervalo mínimo entre pontos de movimento do mouse.")
+        self._throttle_spin.valueChanged.connect(self._on_filter_ui_changed)
+        cap_layout.addWidget(_inline_pair(throttle_lbl, self._throttle_spin))
+
+        self._playback_card = QFrame()
+        self._playback_card.setObjectName("card")
+        play_layout = QVBoxLayout(self._playback_card)
+        play_layout.setContentsMargins(12, 10, 12, 10)
+        play_layout.setSpacing(8)
+
+        play_title = QLabel("REPRODUÇÃO")
+        play_title.setObjectName("sectionTitle")
+        play_layout.addWidget(play_title)
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_lbl = QLabel("Nome:")
+        name_lbl.setObjectName("mutedLabel")
+        self._name_edit = QLineEdit("Nova Macro")
+        self._name_edit.textChanged.connect(self._on_macro_meta_changed)
+        name_row.addWidget(name_lbl)
+        name_row.addWidget(self._name_edit, 1)
+        play_layout.addLayout(name_row)
+
+        params_host = QWidget()
+        params_flow = FlowLayout(params_host, margin=0, h_spacing=10, v_spacing=6)
+
+        spd_lbl = QLabel("Vel:")
+        spd_lbl.setObjectName("mutedLabel")
+        self._speed_spin = QDoubleSpinBox()
+        self._speed_spin.setRange(0.1, 10.0)
+        self._speed_spin.setSingleStep(0.25)
+        self._speed_spin.setDecimals(2)
+        self._speed_spin.setValue(1.0)
+        self._speed_spin.setSuffix("x")
+        self._speed_spin.setMinimumWidth(72)
+        self._speed_spin.valueChanged.connect(self._on_macro_meta_changed)
+
+        rep_lbl = QLabel("Rep:")
+        rep_lbl.setObjectName("mutedLabel")
+        self._repeat_spin = QSpinBox()
+        self._repeat_spin.setRange(1, 100_000)
+        self._repeat_spin.setValue(1)
+        self._repeat_spin.setMinimumWidth(68)
+        self._repeat_spin.valueChanged.connect(self._on_macro_meta_changed)
+
+        self._infinity_btn = QPushButton()
+        self._infinity_btn.setObjectName("infinityBtn")
+        self._infinity_btn.setCheckable(True)
+        self._infinity_btn.setIconSize(QSize(16, 16))
+        self._infinity_btn.setToolTip("Repetição infinita")
+        self._infinity_btn.toggled.connect(self._on_infinity_toggled)
+
+        delay_lbl = QLabel("Pausa:")
+        delay_lbl.setObjectName("mutedLabel")
+        self._cycle_delay_spin = QSpinBox()
+        self._cycle_delay_spin.setRange(0, 600_000)
+        self._cycle_delay_spin.setSingleStep(50)
+        self._cycle_delay_spin.setSuffix(" ms")
+        self._cycle_delay_spin.setMinimumWidth(82)
+        self._cycle_delay_spin.setToolTip("Espera entre repetições da macro.")
+        self._cycle_delay_spin.valueChanged.connect(self._on_macro_meta_changed)
+
+        params_flow.addWidget(_inline_pair(spd_lbl, self._speed_spin))
+        params_flow.addWidget(_inline_pair(rep_lbl, self._repeat_spin, self._infinity_btn))
+        params_flow.addWidget(_inline_pair(delay_lbl, self._cycle_delay_spin))
+        play_layout.addWidget(params_host)
+
+        self._apply_cards_layout(stacked=False)
+        root.addLayout(self._cards_grid)
+
+        # --- 3. Card da Timeline Virtualizada (FlowLayout na toolbar + edição em lote [F3]) ---
+        timeline_card = QFrame()
+        timeline_card.setObjectName("card")
+        tl_layout = QVBoxLayout(timeline_card)
+        tl_layout.setContentsMargins(12, 10, 12, 10)
+        tl_layout.setSpacing(8)
+
+        toolbar_host = QWidget()
+        toolbar = FlowLayout(toolbar_host, margin=0, h_spacing=6, v_spacing=6)
+
+        self._add_key_btn = QPushButton("Tecla")
+        self._add_key_btn.setObjectName("iconToolBtn")
+        self._add_key_btn.setToolTip("Adicionar ação de teclado")
+        self._add_key_btn.clicked.connect(self._on_add_key)
+
+        self._edit_key_btn = QPushButton("Editar")
+        self._edit_key_btn.setObjectName("iconToolBtn")
+        self._edit_key_btn.setToolTip("Editar tecla, início e duração")
+        self._edit_key_btn.clicked.connect(self._on_edit_selected)
+
+        self._up_btn = QPushButton()
+        self._up_btn.setObjectName("iconToolBtn")
+        self._up_btn.setToolTip("Subir tecla")
+        self._up_btn.clicked.connect(self._on_move_up)
+
+        self._down_btn = QPushButton()
+        self._down_btn.setObjectName("iconToolBtn")
+        self._down_btn.setToolTip("Descer tecla")
+        self._down_btn.clicked.connect(self._on_move_down)
+
+        self._undo_btn = QPushButton()
+        self._undo_btn.setObjectName("iconToolBtn")
+        self._undo_btn.setToolTip("Desfazer (Ctrl+Z)")
+        self._undo_btn.clicked.connect(self._on_undo)
+
+        self._redo_btn = QPushButton()
+        self._redo_btn.setObjectName("iconToolBtn")
+        self._redo_btn.setToolTip("Refazer (Ctrl+Y)")
+        self._redo_btn.clicked.connect(self._on_redo)
+
+        self._trim_btn = QPushButton("Aparar")
+        self._trim_btn.setObjectName("iconToolBtn")
+        self._trim_btn.setToolTip("Remover tempo morto antes do primeiro evento")
+        self._trim_btn.clicked.connect(self._on_trim_silence)
+
+        self._shift_btn = QPushButton("±ms")
+        self._shift_btn.setObjectName("iconToolBtn")
+        self._shift_btn.setToolTip("Deslocar início (±ms) das teclas selecionadas")
+        self._shift_btn.clicked.connect(self._on_shift_selected)
+
+        self._remove_all_key_btn = QPushButton("Limpar tecla")
+        self._remove_all_key_btn.setObjectName("iconToolBtn")
+        self._remove_all_key_btn.setToolTip(
+            "Remover todas as ocorrências da tecla selecionada"
+        )
+        self._remove_all_key_btn.clicked.connect(self._on_delete_all_of_selected_key)
+
+        self._delete_btn = QPushButton("Excluir")
+        self._delete_btn.setObjectName("iconToolBtn")
+        self._delete_btn.setToolTip("Excluir teclas selecionadas (Delete)")
+        self._delete_btn.clicked.connect(self._on_delete_selected)
+
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("Filtrar tecla...")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.setFixedWidth(132)
+        self._search_edit.textChanged.connect(self._on_search_changed)
+
+        self._cb_keyboard_only = QCheckBox("Só teclado")
+        self._cb_keyboard_only.stateChanged.connect(self._on_keyboard_only_toggled)
+
+        for btn in (
+            self._add_key_btn,
+            self._edit_key_btn,
+            self._up_btn,
+            self._down_btn,
+            self._undo_btn,
+            self._redo_btn,
+            self._trim_btn,
+            self._shift_btn,
+            self._remove_all_key_btn,
+            self._delete_btn,
+        ):
+            btn.setIconSize(QSize(14, 14))
+            toolbar.addWidget(btn)
+
+        toolbar.addWidget(self._search_edit)
+        toolbar.addWidget(self._cb_keyboard_only)
+        tl_layout.addWidget(toolbar_host)
+
+        self._model = TimelineTableModel(theme=theme, parent=self)
+        self._bar_delegate = TimelineBarDelegate(theme=theme, parent=self)
+
+        self._table = QTableView()
+        self._table.setModel(self._model)
+        self._table.setItemDelegateForColumn(5, self._bar_delegate)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(28)
+        self._table.setAlternatingRowColors(True)
+        self._table.setShowGrid(False)
+
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(2, 190)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+
+        self._table.selectionModel().selectionChanged.connect(self._update_edit_buttons)
+        self._table.doubleClicked.connect(self._on_row_double_clicked)
+        tl_layout.addWidget(self._table, 1)
+
+        self._summary_label = QLabel("Teclado: 0  •  Mouse: 0  •  Duração: 0 ms")
+        self._summary_label.setObjectName("mutedLabel")
+        tl_layout.addWidget(self._summary_label)
+
+        root.addWidget(timeline_card, 1)
+
+        # Atalhos locais do editor
+        QShortcut(QKeySequence.StandardKey.Undo, self, activated=self._on_undo)
+        QShortcut(QKeySequence.StandardKey.Redo, self, activated=self._on_redo)
+        QShortcut(QKeySequence("Delete"), self._table, activated=self._on_delete_selected)
+
+        self.apply_theme(theme)
+        self._refresh_action_buttons()
+        self._update_edit_buttons()
+
+    # --- Layout Responsivo ---
+
+    def _apply_cards_layout(self, *, stacked: bool) -> None:
+        if self._cards_stacked == stacked:
+            return
+        self._cards_stacked = stacked
+        self._cards_grid.removeWidget(self._capture_card)
+        self._cards_grid.removeWidget(self._playback_card)
+        if stacked:
+            self._cards_grid.addWidget(self._capture_card, 0, 0)
+            self._cards_grid.addWidget(self._playback_card, 1, 0)
+            self._cards_grid.setColumnStretch(0, 1)
+            self._cards_grid.setColumnStretch(1, 0)
+        else:
+            self._cards_grid.addWidget(self._capture_card, 0, 0)
+            self._cards_grid.addWidget(self._playback_card, 0, 1)
+            self._cards_grid.setColumnStretch(0, 5)
+            self._cards_grid.setColumnStretch(1, 6)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        w = event.size().width()
+        self._apply_cards_layout(stacked=(w < self._STACK_CARDS_BREAKPOINT))
+        compact_btns = w < 620
+        if compact_btns != self._compact_buttons:
+            self._compact_buttons = compact_btns
+            self._refresh_action_buttons()
+
+    # --- Tema & Ícones ---
+
+    def apply_theme(self, theme: ThemeName) -> None:
+        self._theme = theme
+        t = get_tokens(theme)
+        fg = t["text"]
+        self._model.set_theme(theme)
+        self._bar_delegate.set_theme(theme)
+
+        self._save_lib_btn.setIcon(make_icon("library", fg, 15))
+        self._new_btn.setIcon(make_icon("file_new", fg, 15))
+        self._open_btn.setIcon(make_icon("folder", fg, 15))
+        self._save_btn.setIcon(make_icon("save", fg, 15))
+        self._add_key_btn.setIcon(make_icon("plus", fg, 14))
+        self._edit_key_btn.setIcon(make_icon("edit", fg, 14))
+        self._up_btn.setIcon(make_icon("up", fg, 14))
+        self._down_btn.setIcon(make_icon("down", fg, 14))
+        self._undo_btn.setIcon(make_icon("undo", fg, 14))
+        self._redo_btn.setIcon(make_icon("redo", fg, 14))
+        self._trim_btn.setIcon(make_icon("trim", fg, 14))
+        self._shift_btn.setIcon(make_icon("shift_time", fg, 14))
+        self._remove_all_key_btn.setIcon(make_icon("clear", fg, 14))
+        self._delete_btn.setIcon(make_icon("trash", fg, 14))
+        self._update_infinity_icon()
+        self._refresh_action_buttons()
+
+    def _update_infinity_icon(self) -> None:
+        t = get_tokens(self._theme)
+        color = "#FFFFFF" if self._infinity_btn.isChecked() else t["text_muted"]
+        self._infinity_btn.setIcon(make_icon("infinity", color, 16))
+
+    # --- Biblioteca Rápida [F1] ---
+
+    def set_library_entries(
+        self, entries: list[LibraryMacroEntry], *, current_path: str | None = None
+    ) -> None:
+        self._library_combo.blockSignals(True)
+        self._library_combo.clear()
+        self._library_combo.addItem("Biblioteca...", "")
+        selected_idx = 0
+        for entry in entries:
+            pstr = str(entry.path)
+            self._library_combo.addItem(entry.name, pstr)
+            if current_path and pstr == current_path:
+                selected_idx = self._library_combo.count() - 1
+        self._library_combo.setCurrentIndex(selected_idx)
+        self._library_combo.blockSignals(False)
+
+    def _on_library_combo_activated(self, index: int) -> None:
+        path_str = str(self._library_combo.itemData(index) or "")
+        if path_str:
+            self.library_macro_selected.emit(path_str)
+
+    # --- Sincronização com MainWindow ---
+
+    def set_hotkey_labels(self, hotkeys: HotkeyConfig) -> None:
+        self._hotkeys = HotkeyConfig.from_dict(hotkeys.to_dict())
+        self._refresh_action_buttons()
+
+    def _format_btn_text(self, base: str, binding) -> tuple[str, str]:
+        if binding is None:
+            return base, base
+        hk = binding.format_label()
+        if self._compact_buttons:
+            return base, f"{base} ({hk})"
+        return f"{base} ({hk})", f"{base} ({hk})"
+
+    def _refresh_action_buttons(self) -> None:
+        t = get_tokens(self._theme)
+
+        # Botão unificado Gravar / Parar
+        if self._countdown_kind == "record":
+            self._record_btn.setProperty("state", "countdown")
+            self._record_btn.setText(f"Cancelar ({self._countdown_left}s)")
+            self._record_btn.setToolTip("Cancelar contagem regressiva")
+            self._record_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._recording:
+            self._record_btn.setProperty("state", "recording")
+            txt, tip = self._format_btn_text("Parar", self._hotkeys.record_toggle)
+            self._record_btn.setText(txt)
+            self._record_btn.setToolTip(tip)
+            self._record_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        else:
+            self._record_btn.setProperty("state", "idle")
+            txt, tip = self._format_btn_text("Gravar", self._hotkeys.record_toggle)
+            self._record_btn.setText(txt)
+            self._record_btn.setToolTip(tip)
+            self._record_btn.setIcon(make_icon("record", t["danger"], 14))
+        _repolish(self._record_btn)
+
+        # Botão unificado Reproduzir / Parar
+        if self._countdown_kind == "play":
+            self._play_btn.setProperty("state", "playing")
+            self._play_btn.setText(f"Cancelar ({self._countdown_left}s)")
+            self._play_btn.setToolTip("Cancelar contagem regressiva")
+            self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._playback_state == "running":
+            self._play_btn.setProperty("state", "playing")
+            txt, tip = self._format_btn_text("Parar", self._hotkeys.play_toggle)
+            self._play_btn.setText(txt)
+            self._play_btn.setToolTip(tip)
+            self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._playback_state == "paused_focus":
+            self._play_btn.setProperty("state", "paused_focus")
+            self._play_btn.setText("Parar (Foco)")
+            self._play_btn.setToolTip("Pausado aguardando foco na janela alvo — clique para parar")
+            self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        else:
+            self._play_btn.setProperty("state", "idle")
+            txt, tip = self._format_btn_text("Reproduzir", self._hotkeys.play_toggle)
+            self._play_btn.setText(txt)
+            self._play_btn.setToolTip(tip)
+            self._play_btn.setIcon(make_icon("play", "#FFFFFF", 14))
+        _repolish(self._play_btn)
+
+    def get_capture_filters(self) -> CaptureFilters:
+        return CaptureFilters(
+            record_keyboard=self._cb_keyboard.isChecked(),
+            record_mouse_buttons=self._cb_mouse_buttons.isChecked(),
+            record_mouse_movement=self._cb_mouse_move.isChecked(),
+            mouse_move_throttle_ms=int(self._throttle_spin.value()),
+        )
+
+    def set_capture_filters(self, filters: CaptureFilters) -> None:
+        widgets = (
+            self._cb_keyboard,
+            self._cb_mouse_buttons,
+            self._cb_mouse_move,
+            self._throttle_spin,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        self._cb_keyboard.setChecked(filters.record_keyboard)
+        self._cb_mouse_buttons.setChecked(filters.record_mouse_buttons)
+        self._cb_mouse_move.setChecked(filters.record_mouse_movement)
+        self._throttle_spin.setValue(filters.mouse_move_throttle_ms)
+        self._throttle_spin.setEnabled(filters.record_mouse_movement)
+        for w in widgets:
+            w.blockSignals(False)
+
+    def set_keyboard_only_filter(self, keyboard_only: bool) -> None:
+        self._cb_keyboard_only.blockSignals(True)
+        self._cb_keyboard_only.setChecked(bool(keyboard_only))
+        self._cb_keyboard_only.blockSignals(False)
+        self.refresh_timeline()
+
+    def is_keyboard_only_filter(self) -> bool:
+        return self._cb_keyboard_only.isChecked()
+
+    def set_infinite_repeat(self, enabled: bool) -> None:
+        self._infinity_btn.setChecked(bool(enabled))
+
+    def load_document_into_ui(
+        self, document: MacroDocument, *, dirty: bool = False
+    ) -> None:
+        self._editor.set_document(document, dirty=dirty)
+        for w in (
+            self._name_edit,
+            self._speed_spin,
+            self._repeat_spin,
+            self._infinity_btn,
+            self._cycle_delay_spin,
+        ):
+            w.blockSignals(True)
+
+        self._name_edit.setText(document.name)
+        self._speed_spin.setValue(document.playback_speed)
+        self._repeat_spin.setValue(max(1, document.playback_repeat))
+        self._infinity_btn.setChecked(document.infinite_repeat)
+        self._repeat_spin.setEnabled(not self._is_busy and not document.infinite_repeat)
+        self._cycle_delay_spin.setValue(document.cycle_delay_ms)
+
+        for w in (
+            self._name_edit,
+            self._speed_spin,
+            self._repeat_spin,
+            self._infinity_btn,
+            self._cycle_delay_spin,
+        ):
+            w.blockSignals(False)
+
+        self._update_infinity_icon()
+        self.refresh_timeline()
+
+    def set_runtime_state(
+        self,
+        *,
+        recording: bool,
+        playback_state: PlaybackState,
+        countdown_kind: str | None = None,
+        countdown_left: int = 0,
+    ) -> None:
+        self._recording = recording
+        self._playback_state = playback_state
+        self._countdown_kind = countdown_kind
+        self._countdown_left = countdown_left
+
+        playing_active = playback_state != "idle"
+        counting = countdown_kind is not None
+        busy = recording or playing_active or counting
+        self._is_busy = busy
+
+        self._record_btn.setEnabled(
+            (not playing_active) and (countdown_kind in (None, "record"))
+        )
+        self._play_btn.setEnabled(
+            (not recording)
+            and (countdown_kind in (None, "play"))
+            and (playing_active or counting or not self._editor.document.is_empty)
+        )
+
+        for widget in (
+            self._library_combo,
+            self._save_lib_btn,
+            self._new_btn,
+            self._open_btn,
+            self._save_btn,
+            self._cb_keyboard,
+            self._cb_mouse_buttons,
+            self._cb_mouse_move,
+            self._throttle_spin,
+            self._name_edit,
+            self._speed_spin,
+            self._repeat_spin,
+            self._infinity_btn,
+            self._cycle_delay_spin,
+            self._add_key_btn,
+            self._trim_btn,
+            self._search_edit,
+        ):
+            widget.setEnabled(not busy)
+
+        self._throttle_spin.setEnabled(not busy and self._cb_mouse_move.isChecked())
+        self._repeat_spin.setEnabled(not busy and not self._infinity_btn.isChecked())
+        self._refresh_action_buttons()
+        self._update_edit_buttons()
+
+    def update_live_snapshot(self, snapshot: LiveRecordingSnapshot) -> None:
+        """Alimenta a timeline incrementalmente durante a gravação com auto-scroll."""
+        self._model.set_live_snapshot(
+            snapshot, keyboard_only=self._cb_keyboard_only.isChecked()
+        )
+        if self._model.rowCount() > 0:
+            self._table.scrollToBottom()
+
+        kb_total = len(snapshot.keyboard_actions) + len(snapshot.active_keys)
+        self._summary_label.setText(
+            f"Gravando ao vivo  •  Teclado: {kb_total}  •  "
+            f"Mouse: {len(snapshot.mouse_events)}  •  Tempo: {snapshot.elapsed_ms} ms"
+        )
+
+    def refresh_timeline(self, select_item_id: str | None = None) -> None:
+        items = self._editor.get_timeline(
+            keyboard_only=self._cb_keyboard_only.isChecked(),
+            search_query=self._search_edit.text(),
+        )
+        doc = self._editor.document
+        self._model.set_items(items, total_duration_ms=max(1, doc.total_duration_ms))
+
+        filter_suffix = (
+            f"  •  Exibindo: {len(items)}" if self._search_edit.text().strip() else ""
+        )
+        self._summary_label.setText(
+            f"Teclado: {len(doc.keyboard_actions)}  •  "
+            f"Mouse: {len(doc.mouse_events)} (somente leitura)  •  "
+            f"Duração: {doc.total_duration_ms} ms{filter_suffix}"
+        )
+        self._play_btn.setEnabled(
+            (not self._recording)
+            and (self._countdown_kind in (None, "play"))
+            and (self._playback_state != "idle" or not doc.is_empty)
+        )
+
+        if select_item_id is not None:
+            row = self._model.find_row_by_id(select_item_id)
+            if row is not None:
+                idx = self._model.index(row, 0)
+                self._table.selectionModel().select(
+                    idx,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+                self._table.setCurrentIndex(idx)
+                self._table.scrollTo(idx)
+
+        self._update_edit_buttons()
+
+    # --- Seleção & Botões do Editor ---
+
+    def _selected_items(self) -> list[TimelineItem]:
+        sel = self._table.selectionModel()
+        if sel is None:
+            return []
+        rows = sorted({idx.row() for idx in sel.selectedRows()})
+        result: list[TimelineItem] = []
+        for r in rows:
+            item = self._model.item_at(r)
+            if item is not None:
+                result.append(item)
+        return result
+
+    def _update_edit_buttons(self) -> None:
+        selected = self._selected_items()
+        editable_selected = [item for item in selected if item.editable]
+        all_kb_selected = bool(editable_selected) and len(editable_selected) == len(selected)
+        single_kb = editable_selected[0] if len(selected) == 1 and all_kb_selected else None
+
+        self._edit_key_btn.setEnabled((not self._is_busy) and (single_kb is not None))
+        self._delete_btn.setEnabled((not self._is_busy) and all_kb_selected)
+        self._shift_btn.setEnabled((not self._is_busy) and all_kb_selected)
+        self._remove_all_key_btn.setEnabled(
+            (not self._is_busy) and (single_kb is not None)
+        )
+        self._undo_btn.setEnabled((not self._is_busy) and self._editor.can_undo)
+        self._redo_btn.setEnabled((not self._is_busy) and self._editor.can_redo)
+        self._trim_btn.setEnabled(
+            (not self._is_busy) and (not self._editor.document.is_empty)
+        )
+
+        if (not self._is_busy) and single_kb is not None:
+            kb_ids = [a.id for a in self._editor.document.keyboard_actions]
+            idx = kb_ids.index(single_kb.item_id) if single_kb.item_id in kb_ids else -1
+            self._up_btn.setEnabled(idx > 0)
+            self._down_btn.setEnabled(0 <= idx < len(kb_ids) - 1)
+        else:
+            self._up_btn.setEnabled(False)
+            self._down_btn.setEnabled(False)
+
+    # --- Handlers internos ---
+
+    def _on_filter_ui_changed(self) -> None:
+        self._throttle_spin.setEnabled(
+            (not self._is_busy) and self._cb_mouse_move.isChecked()
+        )
+        self.filters_changed.emit()
+
+    def _on_keyboard_only_toggled(self) -> None:
+        if not self._recording:
+            self.refresh_timeline()
+        self.filters_changed.emit()
+
+    def _on_search_changed(self) -> None:
+        if not self._recording:
+            self.refresh_timeline()
+
+    def _on_infinity_toggled(self, checked: bool) -> None:
+        self._repeat_spin.setEnabled(not self._is_busy and not checked)
+        self._update_infinity_icon()
+        self._on_macro_meta_changed()
+
+    def _on_macro_meta_changed(self) -> None:
+        doc = self._editor.document
+        doc.name = self._name_edit.text().strip() or "Nova Macro"
+        doc.playback_speed = float(self._speed_spin.value())
+        doc.playback_repeat = int(self._repeat_spin.value())
+        doc.infinite_repeat = self._infinity_btn.isChecked()
+        doc.cycle_delay_ms = int(self._cycle_delay_spin.value())
+        self._editor.mark_dirty()
+        self.document_changed.emit()
+
+    def _on_row_double_clicked(self, index) -> None:
+        if self._is_busy or not index.isValid():
+            return
+        item = self._model.item_at(index.row())
+        if item is None:
+            return
+        if not item.editable:
+            self.status_hint.emit("Eventos de mouse são somente leitura.")
+            return
+        self._on_edit_selected()
+
+    def _on_add_key(self) -> None:
+        if self._is_busy:
+            return
+        dlg = KeyEditDialog(
+            self,
+            action=None,
+            hotkey_manager=self._hotkey_manager,
+            use_hook_capture=self._use_hook_capture,
+            theme=self._theme,
+            on_capture_state_changed=self._on_key_capture_state_changed,
+        )
+        if dlg.exec() == KeyEditDialog.DialogCode.Accepted:
+            vals = dlg.get_values()
+            action = self._editor.add_keyboard_action(
+                vk_code=int(vals["vk_code"]),
+                scan_code=int(vals["scan_code"]),
+                extended=bool(vals["extended"]),
+                key_name=str(vals["key_name"]),
+                start_ms=int(vals["start_ms"]),
+                duration_ms=int(vals["duration_ms"]),
+            )
+            self.refresh_timeline(select_item_id=action.id)
+            self.document_changed.emit()
+
+    def _on_edit_selected(self) -> None:
+        selected = self._selected_items()
+        if self._is_busy or len(selected) != 1:
+            return
+        item = selected[0]
+        if not item.editable or item.keyboard_action is None:
+            return
+        dlg = KeyEditDialog(
+            self,
+            action=item.keyboard_action,
+            hotkey_manager=self._hotkey_manager,
+            use_hook_capture=self._use_hook_capture,
+            theme=self._theme,
+            on_capture_state_changed=self._on_key_capture_state_changed,
+        )
+        if dlg.exec() == KeyEditDialog.DialogCode.Accepted:
+            vals = dlg.get_values()
+            try:
+                self._editor.update_keyboard_action(
+                    item.item_id,
+                    vk_code=int(vals["vk_code"]),
+                    scan_code=int(vals["scan_code"]),
+                    extended=bool(vals["extended"]),
+                    key_name=str(vals["key_name"]),
+                    start_ms=int(vals["start_ms"]),
+                    duration_ms=int(vals["duration_ms"]),
+                )
+            except ReadOnlyEventError as exc:
+                self.status_hint.emit(str(exc))
+                return
+            self.refresh_timeline(select_item_id=item.item_id)
+            self.document_changed.emit()
+
+    def _on_move_up(self) -> None:
+        selected = self._selected_items()
+        if self._is_busy or len(selected) != 1 or not selected[0].editable:
+            return
+        if self._editor.move_action_up(selected[0].item_id):
+            self.refresh_timeline(select_item_id=selected[0].item_id)
+            self.document_changed.emit()
+
+    def _on_move_down(self) -> None:
+        selected = self._selected_items()
+        if self._is_busy or len(selected) != 1 or not selected[0].editable:
+            return
+        if self._editor.move_action_down(selected[0].item_id):
+            self.refresh_timeline(select_item_id=selected[0].item_id)
+            self.document_changed.emit()
+
+    def _on_delete_selected(self) -> None:
+        selected = self._selected_items()
+        if self._is_busy or not selected:
+            return
+        if any(not item.editable for item in selected):
+            self.status_hint.emit("Eventos de mouse são somente leitura.")
+            return
+        try:
+            self._editor.delete_actions([item.item_id for item in selected])
+        except ReadOnlyEventError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline()
+        self.document_changed.emit()
+
+    def _on_delete_all_of_selected_key(self) -> None:
+        selected = self._selected_items()
+        if (
+            self._is_busy
+            or len(selected) != 1
+            or not selected[0].editable
+            or selected[0].keyboard_action is None
+        ):
+            return
+        action = selected[0].keyboard_action
+        ans = QMessageBox.question(
+            self,
+            "Remover todas as ocorrências",
+            f"Remover todas as ações da tecla '{action.key_name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        removed = self._editor.delete_actions_by_vk(action.vk_code)
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(
+            f"Removidas {len(removed)} ocorrências de '{action.key_name}'."
+        )
+
+    def _on_shift_selected(self) -> None:
+        selected = self._selected_items()
+        if self._is_busy or not selected:
+            return
+        if any(not item.editable for item in selected):
+            self.status_hint.emit("Eventos de mouse são somente leitura.")
+            return
+        delta, ok = QInputDialog.getInt(
+            self,
+            "Deslocar tempo",
+            "Deslocamento em ms (positivo atrasa, negativo adianta):",
+            100,
+            -600_000,
+            600_000,
+            10,
+        )
+        if not ok or delta == 0:
+            return
+        count = self._editor.shift_actions_timing(
+            [item.item_id for item in selected], delta
+        )
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(f"{count} teclas deslocadas em {delta:+d} ms.")
+
+    def _on_undo(self) -> None:
+        if not self._is_busy and self._editor.undo():
+            self.refresh_timeline()
+            self.document_changed.emit()
+
+    def _on_redo(self) -> None:
+        if not self._is_busy and self._editor.redo():
+            self.refresh_timeline()
+            self.document_changed.emit()
+
+    def _on_trim_silence(self) -> None:
+        if self._is_busy:
+            return
+        trimmed = self._editor.trim_leading_silence()
+        if trimmed > 0:
+            self.refresh_timeline()
+            self.document_changed.emit()
+            self.status_hint.emit(f"Espera inicial aparada ({trimmed} ms).")
+        else:
+            self.status_hint.emit("Macro já inicia em 0 ms.")

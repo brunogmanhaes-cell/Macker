@@ -1,0 +1,78 @@
+# Macker
+
+**Macker** é um **Macro Recorder** e **Auto Clicker** desktop nativo para Windows 10/11 escrito em Python (`PySide6` + API Win32 via `ctypes`), projetado para automação de tarefas repetitivas e jogos de farm com precisão sub-milissegundo, segurança contra teclas presas e interface adaptativa.
+
+---
+
+## Principais Recursos
+
+- **Macro Recorder com Teclas Simultâneas (`W` + `Space`)**
+  - Registra transições reais (`KeyDown`/`KeyUp`) usando **Hardware Scan Codes** (`SendInput`), deduplicando auto-repeat do Windows e indexando por tecla física `(scan_code, extended)`.
+  - **Filtros na origem:** habilite ou desabilite independentemente **Teclado**, **Cliques/Scroll** e **Movimentos do Mouse** (categorias desmarcadas não são gravadas).
+  - **Registro ao vivo (Live Feed incremental):** acompanhe teclas seguradas (`segurando`) e eventos capturados em tempo real na timeline virtualizada (`QTableView`) com barra visual de simultaneidade.
+  - **Edição completa restrita ao teclado:** troque a tecla, ajuste início/duração (`ms`), adicione, reordene, desloque em lote (`±ms`), remova todas as ocorrências de uma tecla, apare a espera inicial e use `Ctrl+Z` / `Ctrl+Y`. Eventos de mouse permanecem estritamente **somente leitura**.
+  - **Biblioteca rápida de macros** para alternar entre macros salvas em 1 clique.
+
+- **Auto Clicker Completo**
+  - Botões **`Left`**, **`Middle`** e **`Right`** nos modos **`Simples`**, **`Duplo`** e **`Segurar (Hold)`**.
+  - Intervalo em Horas, Minutos, Segundos e Milissegundos + **Jitter (`± ms`)**, **Duração do clique (`click_hold_ms`)** e **Jitter de posição (`± px`)**.
+  - **Overlay fullscreen com mira** para capturar coordenadas `(X, Y)` sem clicar na janela de baixo.
+  - **Presets rápidos** configuráveis e salvos automaticamente.
+
+- **Modo Mínimo Picture-in-Picture (PiP) Contextual**
+  - Recolhe a janela principal para um mini painel flutuante `Always-on-Top` arrastável adaptado à ferramenta escolhida (**Macro** ou **Auto Clicker**), com switch rápido `Macro | Clicker`, opacidade configurável com auto-fade, foco automático opcional na janela alvo e sincronização total de estados.
+
+- **Modo Foco Seguro + Safety Release**
+  - Escolha uma janela alvo (ex.: `Roblox`) para pausar automaticamente com **Safety Release imediato** (soltando todas as teclas/botões) sempre que a janela perder o foco (`Alt+Tab`), retomando ao voltar para ela.
+  - **Atalhos globais compostos** (`Ctrl+F1`, `Shift+Esc`, etc.), começando em branco para configuração livre.
+  - Temas **Grafite Escuro** (padrão) e **Claro** com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
+
+---
+
+## Requisitos
+
+- Windows 10 ou Windows 11 (64 bits)
+- Python `3.11+` (apenas para rodar do código-fonte; o executável `Macker.exe` é autocontido)
+
+---
+
+## Executar pelo Código-Fonte
+
+```powershell
+# 1. Criar ambiente virtual
+python -m venv .venv
+
+# 2. Instalar dependências
+.\.venv\Scripts\pip.exe install -e ".[dev]"
+
+# 3. Executar o Macker
+.\.venv\Scripts\python.exe -m macker.main
+```
+
+## Rodar Testes
+
+```powershell
+.\.venv\Scripts\pytest.exe -v
+```
+
+## Gerar Executável (`Macker.exe`) e Pacote Release (`.zip`)
+
+```powershell
+# Build portátil em dist\Macker\Macker.exe
+.\build_exe.ps1
+
+# Build + pacote ZIP e SHA-256 para GitHub Releases
+.\build_exe.ps1 -Zip
+
+# Build arquivo único
+.\build_exe.ps1 -OneFile
+
+# Build otimizado com Nuitka (requer pip install nuitka)
+.\build_exe.ps1 -Mode nuitka
+```
+
+---
+
+## Uso Responsável
+
+O Macker opera exclusivamente em **user-mode** por meio da API legítima `SendInput` do Windows — não injeta DLLs nem lê/modifica memória de outros processos. Ainda assim, respeite sempre os Termos de Serviço e regras de cada aplicativo ou jogo em que for utilizá-lo.

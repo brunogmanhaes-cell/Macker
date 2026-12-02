@@ -1,0 +1,497 @@
+"""Modo Mínimo Picture-in-Picture (PiP) flutuante contextual para Macro e Auto Clicker."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtGui import QGuiApplication, QMouseEvent
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from macker.core.autoclicker import ClickerState
+from macker.core.library import LibraryMacroEntry
+from macker.core.player import PlaybackState
+from macker.models import AutoClickerConfig, AutoClickerPreset, PipMode
+from macker.ui.theme import ThemeName, get_tokens, load_app_icon, make_icon
+
+
+def _repolish(widget: QWidget) -> None:
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+class MiniPipWindow(QWidget):
+    """Mini janela Always-on-Top arrastável que se adapta ao contexto (Macro ou Auto Clicker)."""
+
+    expand_requested = Signal(str)  # "macro" | "autoclicker"
+    mode_switched = Signal(str)     # "macro" | "autoclicker"
+    record_requested = Signal()
+    play_requested = Signal()
+    infinity_toggled = Signal(bool)
+    library_macro_selected = Signal(str)
+    clicker_toggle_requested = Signal()
+    preset_selected = Signal(str)
+    position_changed = Signal(int, int)
+
+    def __init__(self, theme: ThemeName = "dark", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme: ThemeName = theme
+        self._mode: PipMode = "macro"
+        self._opacity_pct = 85
+        self._auto_fade = True
+        self._hovered = False
+        self._drag_offset: QPoint | None = None
+
+        self._recording = False
+        self._playback_state: PlaybackState = "idle"
+        self._clicker_state: ClickerState = "idle"
+        self._countdown_kind: str | None = None
+        self._countdown_left = 0
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setWindowTitle("Macker — PiP")
+        self.setWindowIcon(load_app_icon())
+        self.setMinimumWidth(320)
+        self.setMaximumWidth(372)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self._frame = QFrame()
+        self._frame.setObjectName("pipFrame")
+        frame_layout = QVBoxLayout(self._frame)
+        frame_layout.setContentsMargins(10, 8, 10, 9)
+        frame_layout.setSpacing(7)
+        outer.addWidget(self._frame)
+
+        # --- Cabeçalho compacto e arrastável ---
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+
+        self._icon_lbl = QLabel()
+        self._icon_lbl.setPixmap(load_app_icon().pixmap(16, 16))
+        top_row.addWidget(self._icon_lbl)
+
+        self._btn_mode_macro = QPushButton("Macro")
+        self._btn_mode_macro.setObjectName("pipSwitchBtn")
+        self._btn_mode_macro.setProperty("active", "true")
+        self._btn_mode_macro.clicked.connect(lambda: self._switch_mode("macro", emit=True))
+
+        self._btn_mode_clicker = QPushButton("Clicker")
+        self._btn_mode_clicker.setObjectName("pipSwitchBtn")
+        self._btn_mode_clicker.setProperty("active", "false")
+        self._btn_mode_clicker.clicked.connect(
+            lambda: self._switch_mode("autoclicker", emit=True)
+        )
+
+        self._status_pill = QLabel("PRONTO")
+        self._status_pill.setObjectName("statusPill")
+        self._status_pill.setProperty("state", "idle")
+        self._status_pill.setProperty("pulse", "off")
+
+        self._expand_btn = QPushButton()
+        self._expand_btn.setObjectName("pipIconBtn")
+        self._expand_btn.setIconSize(QSize(14, 14))
+        self._expand_btn.setFixedSize(24, 24)
+        self._expand_btn.setToolTip("Voltar para a janela completa")
+        self._expand_btn.clicked.connect(
+            lambda: self.expand_requested.emit(self._mode)
+        )
+
+        top_row.addWidget(self._btn_mode_macro)
+        top_row.addWidget(self._btn_mode_clicker)
+        top_row.addStretch(1)
+        top_row.addWidget(self._status_pill)
+        top_row.addWidget(self._expand_btn)
+        frame_layout.addLayout(top_row)
+
+        # --- Conteúdo Contextual (Macro vs. Auto Clicker) ---
+        self._stack = QStackedWidget()
+        frame_layout.addWidget(self._stack)
+
+        # Página 0: PiP do Macro
+        macro_page = QWidget()
+        m_lay = QVBoxLayout(macro_page)
+        m_lay.setContentsMargins(0, 0, 0, 0)
+        m_lay.setSpacing(6)
+
+        self._macro_lib_combo = QComboBox()
+        self._macro_lib_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._macro_lib_combo.setMinimumContentsLength(14)
+        self._macro_lib_combo.setToolTip("Trocar rapidamente entre macros salvas")
+        self._macro_lib_combo.addItem("Nova Macro", "")
+        self._macro_lib_combo.activated.connect(self._on_library_activated)
+        m_lay.addWidget(self._macro_lib_combo)
+
+        m_btns = QHBoxLayout()
+        m_btns.setSpacing(6)
+
+        self._rec_btn = QPushButton("Gravar")
+        self._rec_btn.setObjectName("recordBtn")
+        self._rec_btn.setProperty("state", "idle")
+        self._rec_btn.setIconSize(QSize(13, 13))
+        self._rec_btn.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._rec_btn.clicked.connect(self.record_requested.emit)
+
+        self._play_btn = QPushButton("Reproduzir")
+        self._play_btn.setObjectName("playBtn")
+        self._play_btn.setProperty("state", "idle")
+        self._play_btn.setIconSize(QSize(13, 13))
+        self._play_btn.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._play_btn.clicked.connect(self.play_requested.emit)
+
+        self._inf_btn = QPushButton()
+        self._inf_btn.setObjectName("infinityBtn")
+        self._inf_btn.setCheckable(True)
+        self._inf_btn.setIconSize(QSize(15, 15))
+        self._inf_btn.setToolTip("Repetição infinita")
+        self._inf_btn.toggled.connect(self._on_inf_toggled)
+
+        m_btns.addWidget(self._rec_btn, 1)
+        m_btns.addWidget(self._play_btn, 1)
+        m_btns.addWidget(self._inf_btn)
+        m_lay.addLayout(m_btns)
+
+        self._macro_meta = QLabel("Alvo: Qualquer janela")
+        self._macro_meta.setObjectName("pipMeta")
+        m_lay.addWidget(self._macro_meta)
+        self._stack.addWidget(macro_page)
+
+        # Página 1: PiP do Auto Clicker
+        clicker_page = QWidget()
+        c_lay = QVBoxLayout(clicker_page)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(6)
+
+        c_top = QHBoxLayout()
+        c_top.setSpacing(6)
+        self._preset_combo = QComboBox()
+        self._preset_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._preset_combo.setMinimumContentsLength(10)
+        self._preset_combo.addItem("Personalizado", "")
+        self._preset_combo.activated.connect(self._on_preset_activated)
+
+        self._clicker_summary = QLabel("Left • 100 ms")
+        self._clicker_summary.setObjectName("pipMeta")
+        c_top.addWidget(self._preset_combo, 1)
+        c_top.addWidget(self._clicker_summary)
+        c_lay.addLayout(c_top)
+
+        c_btns = QHBoxLayout()
+        c_btns.setSpacing(8)
+        self._clicker_btn = QPushButton("Iniciar")
+        self._clicker_btn.setObjectName("clickerToggleBtn")
+        self._clicker_btn.setProperty("state", "idle")
+        self._clicker_btn.setIconSize(QSize(14, 14))
+        self._clicker_btn.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._clicker_btn.clicked.connect(self.clicker_toggle_requested.emit)
+
+        self._clicks_badge = QLabel("0")
+        self._clicks_badge.setObjectName("counterBadge")
+        self._clicks_badge.setToolTip("Cliques executados")
+        self._clicks_badge.setMinimumWidth(52)
+        self._clicks_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        c_btns.addWidget(self._clicker_btn, 1)
+        c_btns.addWidget(self._clicks_badge)
+        c_lay.addLayout(c_btns)
+
+        self._clicker_meta = QLabel("Alvo: Qualquer janela  •  Cursor")
+        self._clicker_meta.setObjectName("pipMeta")
+        c_lay.addWidget(self._clicker_meta)
+        self._stack.addWidget(clicker_page)
+
+        self.apply_theme(theme)
+        self._apply_opacity()
+        self.adjustSize()
+
+    @property
+    def mode(self) -> PipMode:
+        return self._mode
+
+    def set_mode(self, mode: PipMode) -> None:
+        self._switch_mode(mode, emit=False)
+
+    def _switch_mode(self, mode: PipMode, *, emit: bool) -> None:
+        self._mode = "autoclicker" if mode == "autoclicker" else "macro"
+        is_macro = self._mode == "macro"
+        self._stack.setCurrentIndex(0 if is_macro else 1)
+        self._btn_mode_macro.setProperty("active", "true" if is_macro else "false")
+        self._btn_mode_clicker.setProperty("active", "false" if is_macro else "true")
+        _repolish(self._btn_mode_macro)
+        _repolish(self._btn_mode_clicker)
+        self.adjustSize()
+        if emit:
+            self.mode_switched.emit(self._mode)
+
+    def apply_theme(self, theme: ThemeName) -> None:
+        self._theme = theme
+        t = get_tokens(theme)
+        self._expand_btn.setIcon(make_icon("expand", t["text_muted"], 14))
+        self._refresh_buttons()
+
+    def set_opacity_config(self, opacity_pct: int, auto_fade: bool) -> None:
+        self._opacity_pct = max(55, min(100, int(opacity_pct)))
+        self._auto_fade = bool(auto_fade)
+        self._apply_opacity()
+
+    def _apply_opacity(self) -> None:
+        if self._auto_fade and self._hovered:
+            self.setWindowOpacity(1.0)
+        else:
+            self.setWindowOpacity(self._opacity_pct / 100.0)
+
+    def move_to_safe_position(self, x: int | None, y: int | None) -> None:
+        self.adjustSize()
+        w = max(320, self.width())
+        h = max(120, self.height())
+
+        if x is not None and y is not None:
+            for screen in QGuiApplication.screens():
+                geo = screen.availableGeometry()
+                if geo.contains(QPoint(x + 20, y + 20)):
+                    clamped_x = max(geo.left(), min(x, geo.right() - w))
+                    clamped_y = max(geo.top(), min(y, geo.bottom() - h))
+                    self.move(clamped_x, clamped_y)
+                    return
+
+        primary = QGuiApplication.primaryScreen()
+        if primary is not None:
+            geo = primary.availableGeometry()
+            self.move(geo.right() - w - 20, geo.top() + 20)
+        else:
+            self.move(40, 40)
+
+    # --- Sincronização de dados & estado ---
+
+    def set_status_pill(
+        self, text: str, state: str, *, pulse_on: bool = False
+    ) -> None:
+        self._status_pill.setText(text)
+        self._status_pill.setProperty("state", state)
+        self._status_pill.setProperty("pulse", "on" if pulse_on else "off")
+        _repolish(self._status_pill)
+
+    def set_macro_library(
+        self,
+        entries: list[LibraryMacroEntry],
+        *,
+        current_name: str,
+        current_path: str | None = None,
+    ) -> None:
+        self._macro_lib_combo.blockSignals(True)
+        self._macro_lib_combo.clear()
+        self._macro_lib_combo.addItem(current_name or "Nova Macro", "")
+        sel_idx = 0
+        for entry in entries:
+            pstr = str(entry.path)
+            self._macro_lib_combo.addItem(entry.name, pstr)
+            if current_path and pstr == current_path:
+                sel_idx = self._macro_lib_combo.count() - 1
+        self._macro_lib_combo.setCurrentIndex(sel_idx)
+        self._macro_lib_combo.blockSignals(False)
+
+    def set_macro_state(
+        self,
+        *,
+        recording: bool,
+        playback_state: PlaybackState,
+        infinite_repeat: bool,
+        has_events: bool,
+        countdown_kind: str | None = None,
+        countdown_left: int = 0,
+    ) -> None:
+        self._recording = recording
+        self._playback_state = playback_state
+        self._countdown_kind = countdown_kind
+        self._countdown_left = countdown_left
+
+        playing_active = playback_state != "idle"
+        busy = recording or playing_active or (countdown_kind is not None)
+
+        self._rec_btn.setEnabled(
+            (not playing_active) and (countdown_kind in (None, "record"))
+        )
+        self._play_btn.setEnabled(
+            (not recording)
+            and (countdown_kind in (None, "play"))
+            and (playing_active or countdown_kind == "play" or has_events)
+        )
+        self._macro_lib_combo.setEnabled(not busy)
+
+        self._inf_btn.blockSignals(True)
+        self._inf_btn.setChecked(bool(infinite_repeat))
+        self._inf_btn.setEnabled(not busy)
+        self._inf_btn.blockSignals(False)
+
+        self._refresh_buttons()
+
+    def set_macro_telemetry(self, text: str) -> None:
+        self._macro_meta.setText(text)
+
+    def set_clicker_presets(
+        self, presets: list[AutoClickerPreset], *, active_name: str = ""
+    ) -> None:
+        self._preset_combo.blockSignals(True)
+        self._preset_combo.clear()
+        self._preset_combo.addItem("Personalizado", "")
+        sel = 0
+        for p in presets:
+            self._preset_combo.addItem(p.name, p.name)
+            if active_name and p.name == active_name:
+                sel = self._preset_combo.count() - 1
+        self._preset_combo.setCurrentIndex(sel)
+        self._preset_combo.blockSignals(False)
+
+    def set_clicker_state(
+        self,
+        *,
+        state: ClickerState,
+        config: AutoClickerConfig,
+        clicks: int,
+        target_label: str,
+    ) -> None:
+        self._clicker_state = state
+        self._preset_combo.setEnabled(state == "idle")
+        self._clicker_summary.setText(config.summary_label())
+        self._clicks_badge.setText(str(clicks))
+        pos_txt = (
+            f"{config.fixed_x}, {config.fixed_y}"
+            if config.position_mode == "fixed"
+            else "Cursor"
+        )
+        self._clicker_meta.setText(f"Alvo: {target_label}  •  {pos_txt}")
+        self._refresh_buttons()
+
+    def set_clicker_clicks(self, clicks: int) -> None:
+        self._clicks_badge.setText(str(clicks))
+
+    def _refresh_buttons(self) -> None:
+        t = get_tokens(self._theme)
+
+        if self._countdown_kind == "record":
+            self._rec_btn.setProperty("state", "countdown")
+            self._rec_btn.setText(f"Cancelar ({self._countdown_left}s)")
+            self._rec_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
+        elif self._recording:
+            self._rec_btn.setProperty("state", "recording")
+            self._rec_btn.setText("Parar")
+            self._rec_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
+        else:
+            self._rec_btn.setProperty("state", "idle")
+            self._rec_btn.setText("Gravar")
+            self._rec_btn.setIcon(make_icon("record", t["danger"], 13))
+        _repolish(self._rec_btn)
+
+        if self._countdown_kind == "play":
+            self._play_btn.setProperty("state", "playing")
+            self._play_btn.setText(f"Cancelar ({self._countdown_left}s)")
+            self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
+        elif self._playback_state == "running":
+            self._play_btn.setProperty("state", "playing")
+            self._play_btn.setText("Parar")
+            self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
+        elif self._playback_state == "paused_focus":
+            self._play_btn.setProperty("state", "paused_focus")
+            self._play_btn.setText("Parar (Foco)")
+            self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
+        else:
+            self._play_btn.setProperty("state", "idle")
+            self._play_btn.setText("Reproduzir")
+            self._play_btn.setIcon(make_icon("play", "#FFFFFF", 13))
+        _repolish(self._play_btn)
+
+        inf_color = "#FFFFFF" if self._inf_btn.isChecked() else t["text_muted"]
+        self._inf_btn.setIcon(make_icon("infinity", inf_color, 15))
+
+        if self._clicker_state == "running":
+            self._clicker_btn.setProperty("state", "running")
+            self._clicker_btn.setText("Parar")
+            self._clicker_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._clicker_state == "paused_focus":
+            self._clicker_btn.setProperty("state", "paused_focus")
+            self._clicker_btn.setText("Parar (Foco)")
+            self._clicker_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        else:
+            self._clicker_btn.setProperty("state", "idle")
+            self._clicker_btn.setText("Iniciar")
+            self._clicker_btn.setIcon(make_icon("play", "#FFFFFF", 14))
+        _repolish(self._clicker_btn)
+
+    # --- Handlers internos & Drag / Auto-fade ---
+
+    def _on_inf_toggled(self, checked: bool) -> None:
+        self._refresh_buttons()
+        self.infinity_toggled.emit(checked)
+
+    def _on_library_activated(self, index: int) -> None:
+        path = str(self._macro_lib_combo.itemData(index) or "")
+        if path:
+            self.library_macro_selected.emit(path)
+
+    def _on_preset_activated(self, index: int) -> None:
+        name = str(self._preset_combo.itemData(index) or "")
+        if name:
+            self.preset_selected.emit(name)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._apply_opacity()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._apply_opacity()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and (
+            event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            target_pos = event.globalPosition().toPoint() - self._drag_offset
+            self.move(target_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            pos = self.pos()
+            self.position_changed.emit(pos.x(), pos.y())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)

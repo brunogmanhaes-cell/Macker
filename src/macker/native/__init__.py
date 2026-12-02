@@ -1,0 +1,66 @@
+"""Camada nativa Win32 via ctypes (hooks globais, SendInput, janelas, timer e DPI)."""
+
+from .high_res_timer import HighResolutionTimer, precise_sleep, wait_until
+from .win32_hooks import RawKeyboardEvent, RawMouseEvent, Win32HookManager
+from .win32_input import InputBackend, Win32InputSimulator
+from .win32_types import (
+    ALT_VKS,
+    CTRL_VKS,
+    MACKER_EXTRA_INFO,
+    MODIFIER_VKS,
+    SHIFT_VKS,
+    enable_dpi_awareness,
+    get_cursor_pos,
+    get_key_name,
+    is_extended_vk,
+    is_modifier_vk,
+    is_running_as_admin,
+    restart_as_admin,
+    vk_to_scan_code,
+)
+from .win32_window import (
+    WindowInfo,
+    apply_titlebar_theme,
+    find_target_hwnd,
+    focus_target_window,
+    get_foreground_window_info,
+    is_point_in_pid,
+    is_window_valid,
+    list_visible_windows,
+    matches_target_window,
+    set_app_user_model_id,
+)
+
+__all__ = [
+    "ALT_VKS",
+    "CTRL_VKS",
+    "HighResolutionTimer",
+    "InputBackend",
+    "MACKER_EXTRA_INFO",
+    "MODIFIER_VKS",
+    "RawKeyboardEvent",
+    "RawMouseEvent",
+    "SHIFT_VKS",
+    "Win32HookManager",
+    "Win32InputSimulator",
+    "WindowInfo",
+    "apply_titlebar_theme",
+    "enable_dpi_awareness",
+    "find_target_hwnd",
+    "focus_target_window",
+    "get_cursor_pos",
+    "get_foreground_window_info",
+    "get_key_name",
+    "is_extended_vk",
+    "is_modifier_vk",
+    "is_point_in_pid",
+    "is_running_as_admin",
+    "is_window_valid",
+    "list_visible_windows",
+    "matches_target_window",
+    "precise_sleep",
+    "restart_as_admin",
+    "set_app_user_model_id",
+    "vk_to_scan_code",
+    "wait_until",
+]
