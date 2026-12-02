@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 
 ThemeName = Literal["dark", "light"]
 
@@ -74,12 +83,109 @@ LIGHT_TOKENS: dict[str, str] = {
 }
 
 
+_QSS_ICON_CACHE: dict[tuple[str, str], str] = {}
+
+
 def get_tokens(theme: ThemeName) -> dict[str, str]:
     return LIGHT_TOKENS if theme == "light" else DARK_TOKENS
 
 
+def _ensure_qss_indicator_icons(theme: ThemeName) -> dict[str, str]:
+    """Gera PNGs leves em cache temporário para checkmark e seta de QComboBox (sem QtSvg)."""
+    if QGuiApplication.instance() is None:
+        return {}
+
+    t = get_tokens(theme)
+    cache_dir = Path(tempfile.gettempdir()) / "macker_qss_icons"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return {}
+
+    specs = (
+        ("check", "#FFFFFF"),
+        ("chevron", t["text_muted"]),
+        ("chevron_disabled", t["text_disabled"]),
+        ("chevron_up", t["text_muted"]),
+        ("chevron_up_disabled", t["text_disabled"]),
+    )
+    paths: dict[str, str] = {}
+    for kind, color in specs:
+        key = (kind, color)
+        cached = _QSS_ICON_CACHE.get(key)
+        if cached and Path(cached).exists():
+            paths[kind] = cached
+            continue
+
+        slug = color.lstrip("#").lower()
+        target = cache_dir / f"macker_{kind}_{slug}.png"
+        pm = QPixmap(24, 24)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if kind == "check":
+            pen = QPen(
+                QColor(color),
+                3.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            p.setPen(pen)
+            p.drawLine(QPointF(5.5, 12.5), QPointF(10.0, 17.0))
+            p.drawLine(QPointF(10.0, 17.0), QPointF(18.5, 7.2))
+        elif kind.startswith("chevron_up"):
+            pen = QPen(
+                QColor(color),
+                2.4,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            p.setPen(pen)
+            p.drawLine(QPointF(6.5, 15.0), QPointF(12.0, 9.5))
+            p.drawLine(QPointF(12.0, 9.5), QPointF(17.5, 15.0))
+        else:
+            pen = QPen(
+                QColor(color),
+                2.4,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            p.setPen(pen)
+            p.drawLine(QPointF(6.5, 9.5), QPointF(12.0, 15.0))
+            p.drawLine(QPointF(12.0, 15.0), QPointF(17.5, 9.5))
+        p.end()
+
+        if pm.save(str(target), "PNG"):
+            posix = target.as_posix()
+            _QSS_ICON_CACHE[key] = posix
+            paths[kind] = posix
+
+    return paths
+
+
 def build_stylesheet(theme: ThemeName = "dark") -> str:
     t = get_tokens(theme)
+    icons = _ensure_qss_indicator_icons(theme)
+    check_rule = f'image: url("{icons["check"]}");' if "check" in icons else ""
+    chevron_rule = (
+        f'image: url("{icons["chevron"]}");' if "chevron" in icons else ""
+    )
+    chevron_disabled_rule = (
+        f'image: url("{icons["chevron_disabled"]}");'
+        if "chevron_disabled" in icons
+        else ""
+    )
+    chevron_up_rule = (
+        f'image: url("{icons["chevron_up"]}");' if "chevron_up" in icons else ""
+    )
+    chevron_up_disabled_rule = (
+        f'image: url("{icons["chevron_up_disabled"]}");'
+        if "chevron_up_disabled" in icons
+        else ""
+    )
     return f"""
 QMainWindow, QDialog, QMessageBox {{
     background-color: {t["bg_app"]};
@@ -367,9 +473,39 @@ QSpinBox::up-button:hover, QSpinBox::down-button:hover,
 QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
     background-color: {t["bg_hover"]};
 }}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    {chevron_up_rule}
+    width: 9px;
+    height: 9px;
+}}
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {{
+    {chevron_up_disabled_rule}
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    {chevron_rule}
+    width: 9px;
+    height: 9px;
+}}
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {{
+    {chevron_disabled_rule}
+}}
+QComboBox {{
+    padding: 5px 28px 5px 8px;
+}}
 QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     border: none;
+    background: transparent;
     width: 24px;
+}}
+QComboBox::down-arrow {{
+    {chevron_rule}
+    width: 12px;
+    height: 12px;
+}}
+QComboBox::down-arrow:disabled {{
+    {chevron_disabled_rule}
 }}
 QComboBox QAbstractItemView {{
     background-color: {t["bg_surface"]};
@@ -399,6 +535,7 @@ QCheckBox::indicator:hover {{
 QCheckBox::indicator:checked {{
     background-color: {t["accent"]};
     border-color: {t["accent"]};
+    {check_rule}
 }}
 QCheckBox::indicator:disabled {{
     background-color: {t["bg_elevated"]};
@@ -827,6 +964,22 @@ def make_icon(name: str, color: str, size: int = 16) -> QIcon:
         p.drawLine(QPointF(s * 0.34, s * 0.36), QPointF(s * 0.66, s * 0.36))
         p.drawLine(QPointF(s * 0.34, s * 0.52), QPointF(s * 0.66, s * 0.52))
         p.drawLine(QPointF(s * 0.34, s * 0.68), QPointF(s * 0.56, s * 0.68))
+    elif name == "chevron_up":
+        p.drawLine(QPointF(s * 0.24, s * 0.62), QPointF(s * 0.50, s * 0.36))
+        p.drawLine(QPointF(s * 0.50, s * 0.36), QPointF(s * 0.76, s * 0.62))
+    elif name == "chevron_down":
+        p.drawLine(QPointF(s * 0.24, s * 0.38), QPointF(s * 0.50, s * 0.64))
+        p.drawLine(QPointF(s * 0.50, s * 0.64), QPointF(s * 0.76, s * 0.38))
+    elif name == "folder_open":
+        p.drawLine(QPointF(s * 0.14, s * 0.30), QPointF(s * 0.14, s * 0.76))
+        p.drawLine(QPointF(s * 0.14, s * 0.30), QPointF(s * 0.42, s * 0.30))
+        p.drawLine(QPointF(s * 0.42, s * 0.30), QPointF(s * 0.50, s * 0.38))
+        p.drawLine(QPointF(s * 0.50, s * 0.38), QPointF(s * 0.78, s * 0.38))
+        p.drawLine(QPointF(s * 0.78, s * 0.38), QPointF(s * 0.78, s * 0.48))
+        p.drawLine(QPointF(s * 0.14, s * 0.76), QPointF(s * 0.28, s * 0.50))
+        p.drawLine(QPointF(s * 0.28, s * 0.50), QPointF(s * 0.88, s * 0.50))
+        p.drawLine(QPointF(s * 0.88, s * 0.50), QPointF(s * 0.74, s * 0.76))
+        p.drawLine(QPointF(s * 0.14, s * 0.76), QPointF(s * 0.74, s * 0.76))
 
     p.end()
     return QIcon(pm)

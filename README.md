@@ -11,7 +11,7 @@
   - **Filtros na origem:** habilite ou desabilite independentemente **Teclado**, **Cliques/Scroll** e **Movimentos do Mouse** (categorias desmarcadas não são gravadas).
   - **Registro ao vivo (Live Feed incremental):** acompanhe teclas seguradas (`segurando`) e eventos capturados em tempo real na timeline virtualizada (`QTableView`) com barra visual de simultaneidade.
   - **Edição completa restrita ao teclado:** troque a tecla, ajuste início/duração (`ms`), adicione, reordene, desloque em lote (`±ms`), remova todas as ocorrências de uma tecla, apare a espera inicial e use `Ctrl+Z` / `Ctrl+Y`. Eventos de mouse permanecem estritamente **somente leitura**.
-  - **Biblioteca rápida de macros** para alternar entre macros salvas em 1 clique.
+  - **Pasta dedicada `macros/` com leitura automática:** clique em **Salvar** para gravar diretamente em `macros/<Nome>.macker.json` (usando o nome do card *Reprodução*), alterne entre macros em 1 clique na aba Macro ou no PiP, monitore alterações pelo Windows Explorer em tempo real, renomeie/exclua direto na barra superior e reabra a última macro automaticamente ao iniciar.
 
 - **Auto Clicker Completo**
   - Botões **`Left`**, **`Middle`** e **`Right`** nos modos **`Simples`**, **`Duplo`** e **`Segurar (Hold)`**.

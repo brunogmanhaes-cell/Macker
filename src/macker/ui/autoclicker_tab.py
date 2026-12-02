@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from macker.core.autoclicker import ClickerState
 from macker.models import AutoClickerConfig, AutoClickerPreset, HotkeyConfig
-from macker.ui.flow_layout import FlowLayout
+from macker.ui.flow_layout import FlowContainer
 from macker.ui.theme import ThemeName, get_tokens, make_icon
 
 
@@ -39,7 +39,7 @@ def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(spacing)
     for w in widgets:
-        lay.addWidget(w)
+        lay.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
     box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return box
 
@@ -79,8 +79,7 @@ class AutoClickerTab(QWidget):
         scroll.setWidget(body)
 
         # --- 0. Barra de Presets [F4] ---
-        preset_host = QWidget()
-        preset_flow = FlowLayout(preset_host, margin=0, h_spacing=8, v_spacing=6)
+        preset_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
 
         preset_lbl = QLabel("Preset:")
         preset_lbl.setObjectName("mutedLabel")
@@ -105,9 +104,9 @@ class AutoClickerTab(QWidget):
         self._del_preset_btn.setEnabled(False)
         self._del_preset_btn.clicked.connect(self._on_delete_preset)
 
-        preset_flow.addWidget(_inline_pair(preset_lbl, self._preset_combo))
-        preset_flow.addWidget(self._save_preset_btn)
-        preset_flow.addWidget(self._del_preset_btn)
+        preset_host.addWidget(_inline_pair(preset_lbl, self._preset_combo))
+        preset_host.addWidget(self._save_preset_btn)
+        preset_host.addWidget(self._del_preset_btn)
         root.addWidget(preset_host)
 
         # --- 1. Card de Intervalo (responsivo 4 -> 2 colunas + FlowLayout) ---
@@ -160,8 +159,7 @@ class AutoClickerTab(QWidget):
         self._time_grid.setVerticalSpacing(8)
         int_layout.addLayout(self._time_grid)
 
-        extras_host = QWidget()
-        extras_flow = FlowLayout(extras_host, margin=0, h_spacing=12, v_spacing=6)
+        extras_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
 
         self._jitter_spin = QSpinBox()
         self._jitter_spin.setRange(0, 5000)
@@ -185,9 +183,9 @@ class AutoClickerTab(QWidget):
         self._effective_label = QLabel("100 ms  •  ~10.0/s")
         self._effective_label.setObjectName("mutedLabel")
 
-        extras_flow.addWidget(_inline_pair(jlbl, self._jitter_spin))
-        extras_flow.addWidget(_inline_pair(hlbl, self._hold_ms_spin))
-        extras_flow.addWidget(self._effective_label)
+        extras_host.addWidget(_inline_pair(jlbl, self._jitter_spin))
+        extras_host.addWidget(_inline_pair(hlbl, self._hold_ms_spin))
+        extras_host.addWidget(self._effective_label)
         int_layout.addWidget(extras_host)
         root.addWidget(interval_card)
 
@@ -246,21 +244,20 @@ class AutoClickerTab(QWidget):
         self._repeat_group.addButton(self._rb_infinite)
         rep_layout.addWidget(self._rb_infinite)
 
-        count_host = QWidget()
-        count_flow = FlowLayout(count_host, margin=0, h_spacing=8, v_spacing=6)
+        count_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
         self._rb_count = QRadioButton("Quantidade")
         self._repeat_group.addButton(self._rb_count)
         self._repeat_count_spin = QSpinBox()
         self._repeat_count_spin.setRange(1, 10_000_000)
         self._repeat_count_spin.setValue(100)
         self._repeat_count_spin.setEnabled(False)
-        count_flow.addWidget(self._rb_count)
-        count_flow.addWidget(self._repeat_count_spin)
+        count_host.addWidget(self._rb_count)
+        count_host.addWidget(self._repeat_count_spin)
         rep_layout.addWidget(count_host)
 
         root.addLayout(self._mid_grid)
 
-        # --- 3. Card Posição (FlowLayout na linha Fixa) ---
+        # --- 3. Card Posição (FlowContainer na linha Fixa) ---
         pos_card = QFrame()
         pos_card.setObjectName("card")
         pos_layout = QVBoxLayout(pos_card)
@@ -277,8 +274,7 @@ class AutoClickerTab(QWidget):
         self._pos_group.addButton(self._rb_current_pos)
         pos_layout.addWidget(self._rb_current_pos)
 
-        fixed_host = QWidget()
-        fixed_flow = FlowLayout(fixed_host, margin=0, h_spacing=8, v_spacing=6)
+        fixed_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
         self._rb_fixed_pos = QRadioButton("Fixa")
         self._pos_group.addButton(self._rb_fixed_pos)
 
@@ -311,7 +307,7 @@ class AutoClickerTab(QWidget):
             self._pos_jitter_spin,
             self._pick_btn,
         ):
-            fixed_flow.addWidget(w)
+            fixed_host.addWidget(w)
         pos_layout.addWidget(fixed_host)
         root.addWidget(pos_card)
 

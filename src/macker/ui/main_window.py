@@ -1,18 +1,20 @@
-"""Janela principal do Macker v2.1: layout adaptativo, Modo PiP contextual, Pin, Biblioteca e Som."""
+"""Janela principal do Macker v2.2: layout mínimo blindado, pasta macros/, PiP contextual e Pin."""
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QResizeEvent
+from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMenu,
@@ -35,13 +37,16 @@ from macker.core import (
     MacroPlayerService,
     MacroRecorderService,
     PlaybackState,
+    delete_library_macro,
+    ensure_macros_dir,
     list_library_macros,
     load_config,
     load_macro,
     load_macro_from_library,
+    migrate_legacy_macros,
     play_feedback_tone,
+    rename_library_macro,
     save_config,
-    save_macro,
     save_macro_to_library,
 )
 from macker.models import (
@@ -62,7 +67,7 @@ from macker.native import (
     restart_as_admin,
 )
 from macker.ui.autoclicker_tab import AutoClickerTab
-from macker.ui.flow_layout import FlowLayout
+from macker.ui.flow_layout import FlowContainer
 from macker.ui.live_hud import LiveHudOverlay
 from macker.ui.macro_tab import MacroTab
 from macker.ui.mini_pip_window import MiniPipWindow
@@ -75,6 +80,8 @@ from macker.ui.theme import (
     load_app_icon,
     make_icon,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def _repolish(widget: QWidget) -> None:
@@ -171,6 +178,13 @@ class MainWindow(QMainWindow):
         self._countdown_timer.setInterval(1000)
         self._countdown_timer.timeout.connect(self._on_countdown_tick)
 
+        self._macros_watcher = QFileSystemWatcher(self)
+        self._macros_watcher.directoryChanged.connect(self._on_macros_dir_changed)
+        self._macros_watch_debounce = QTimer(self)
+        self._macros_watch_debounce.setSingleShot(True)
+        self._macros_watch_debounce.setInterval(150)
+        self._macros_watch_debounce.timeout.connect(self._refresh_macro_library)
+
         # Overlays e PiP contextual
         self._hud = LiveHudOverlay()
         self._pip = MiniPipWindow(theme=self._theme)
@@ -183,7 +197,7 @@ class MainWindow(QMainWindow):
         self._apply_theme(self._theme)
         self._apply_loaded_config()
         self._refresh_target_windows(preserve_saved=True)
-        self._refresh_macro_library()
+        self._init_macros_folder_and_watcher()
         self._setup_tray()
         self._update_window_title()
         self._sync_pip_view()
@@ -274,9 +288,8 @@ class MainWindow(QMainWindow):
         content_layout.setContentsMargins(14, 10, 14, 8)
         content_layout.setSpacing(10)
 
-        # Cabeçalho adaptativo (FlowLayout garante zero sobreposição em janelas estreitas)
-        header_host = QWidget()
-        header = FlowLayout(header_host, margin=0, h_spacing=8, v_spacing=6)
+        # Cabeçalho adaptativo (FlowContainer garante zero sobreposição em janelas estreitas)
+        self._header_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
 
         self._page_heading = QLabel(self.PAGE_TITLES[0])
         self._page_heading.setObjectName("pageHeading")
@@ -299,6 +312,7 @@ class MainWindow(QMainWindow):
         self._target_combo.setMinimumContentsLength(12)
         self._target_combo.setMinimumWidth(155)
         self._target_combo.setMaximumWidth(235)
+        self._target_combo.setMinimumHeight(28)
         self._target_combo.setToolTip(
             "Escolha uma janela específica para pausar automaticamente ao dar Alt+Tab."
         )
@@ -342,9 +356,9 @@ class MainWindow(QMainWindow):
             self._pip_btn,
             self._status_pill,
         ):
-            header.addWidget(w)
+            self._header_host.addWidget(w)
 
-        content_layout.addWidget(header_host)
+        content_layout.addWidget(self._header_host)
 
         # Páginas empilhadas
         self._stack = QStackedWidget()
@@ -401,8 +415,11 @@ class MainWindow(QMainWindow):
         self._macro_tab.new_macro_requested.connect(self._on_new_macro)
         self._macro_tab.open_macro_requested.connect(self._on_open_macro)
         self._macro_tab.save_macro_requested.connect(self._on_save_macro)
-        self._macro_tab.save_to_library_requested.connect(self._on_save_to_library)
         self._macro_tab.library_macro_selected.connect(self._on_load_from_library)
+        self._macro_tab.rename_macro_requested.connect(self._on_rename_library_macro)
+        self._macro_tab.delete_macro_requested.connect(self._on_delete_library_macro)
+        self._macro_tab.open_macros_folder_requested.connect(self._on_open_macros_folder)
+        self._macro_tab.cards_collapsed_changed.connect(self._on_cards_collapsed_changed)
         self._macro_tab.filters_changed.connect(self._schedule_config_save)
         self._macro_tab.document_changed.connect(self._on_document_changed)
         self._macro_tab.status_hint.connect(
@@ -464,6 +481,7 @@ class MainWindow(QMainWindow):
             self._apply_rail_compact(
                 event.size().width() < self._RAIL_COMPACT_BREAKPOINT
             )
+        self._header_host.sync_height()
 
     def _switch_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
@@ -618,6 +636,9 @@ class MainWindow(QMainWindow):
         self._macro_tab.set_keyboard_only_filter(
             self._config.show_keyboard_only_in_editor
         )
+        self._macro_tab.set_cards_collapsed(
+            self._config.macro_cards_collapsed, emit=False
+        )
         self._macro_tab.set_hotkey_labels(self._config.hotkeys)
 
         self._clicker_tab.set_config(self._config.autoclicker)
@@ -632,6 +653,10 @@ class MainWindow(QMainWindow):
             self._config.pip_opacity, self._config.pip_auto_fade
         )
         self._update_header_icons()
+
+    def _on_cards_collapsed_changed(self, collapsed: bool) -> None:
+        self._config.macro_cards_collapsed = bool(collapsed)
+        self._schedule_config_save()
 
     def _update_window_title(self) -> None:
         name = self._editor.document.name
@@ -652,7 +677,53 @@ class MainWindow(QMainWindow):
         self._sync_pip_view()
         self.statusBar().showMessage("Presets do Auto Clicker atualizados.", 3000)
 
-    # --- Biblioteca Rápida de Macros [F1] ---
+    # --- Pasta dedicada macros/, Watcher [S2], Gestão [S3] e Última Macro [S4] ---
+
+    def _init_macros_folder_and_watcher(self) -> None:
+        macros_dir = ensure_macros_dir()
+        migrated = migrate_legacy_macros(target_dir=macros_dir)
+        watched = self._macros_watcher.directories()
+        if watched:
+            self._macros_watcher.removePaths(watched)
+        self._macros_watcher.addPath(str(macros_dir))
+
+        self._refresh_macro_library()
+        reopened = self._reopen_last_macro(macros_dir)
+        if migrated and not reopened:
+            self.statusBar().showMessage(
+                f"{len(migrated)} macro(s) migrada(s) para a pasta macros/.", 5000
+            )
+
+    def _on_macros_dir_changed(self, _path: str) -> None:
+        self._macros_watch_debounce.start()
+
+    def _reopen_last_macro(self, macros_dir: Path) -> bool:
+        saved_path = (self._config.last_macro_path or "").strip()
+        if not saved_path:
+            return False
+        candidate = Path(saved_path)
+        if not candidate.exists():
+            alt = macros_dir / candidate.name
+            if alt.exists() and alt.is_file():
+                candidate = alt
+            else:
+                self._config.last_macro_path = ""
+                return False
+        if not candidate.is_file():
+            return False
+        try:
+            doc = load_macro(candidate)
+        except Exception as exc:
+            _logger.warning("Falha ao reabrir última macro %s: %s", candidate, exc)
+            self._config.last_macro_path = ""
+            return False
+
+        self._current_macro_path = candidate
+        self._config.last_macro_path = str(candidate)
+        self._macro_tab.set_capture_filters(doc.capture_filters)
+        self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._refresh_macro_library()
+        return True
 
     def _refresh_macro_library(self) -> None:
         self._library_entries = list_library_macros()
@@ -662,20 +733,9 @@ class MainWindow(QMainWindow):
         )
         self._sync_pip_view()
 
-    def _on_save_to_library(self) -> None:
-        doc = self._editor.document
-        try:
-            saved = save_macro_to_library(doc)
-        except Exception as exc:
-            QMessageBox.critical(self, "Erro ao salvar na biblioteca", str(exc))
-            return
-        self._current_macro_path = saved
-        self._editor.mark_saved()
-        self._update_window_title()
-        self._refresh_macro_library()
-        self.statusBar().showMessage(
-            f"Macro '{doc.name}' salva na biblioteca rápida.", 4000
-        )
+    def _on_open_macros_folder(self) -> None:
+        folder = ensure_macros_dir()
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _on_load_from_library(self, path_str: str) -> None:
         if self._is_any_operation_active():
@@ -686,14 +746,101 @@ class MainWindow(QMainWindow):
         try:
             doc = load_macro_from_library(path_str)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao abrir da biblioteca", str(exc))
+            QMessageBox.critical(self, "Erro ao abrir macro", str(exc))
             return
         self._current_macro_path = Path(path_str)
+        self._config.last_macro_path = str(self._current_macro_path)
         self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
         self._update_window_title()
         self._refresh_macro_library()
+        self._schedule_config_save()
         self.statusBar().showMessage(f"Macro carregada: {doc.name}", 4000)
+
+    def _on_rename_library_macro(self, path_str: str) -> None:
+        if self._is_any_operation_active():
+            return
+        old_path = Path(path_str)
+        if not old_path.exists():
+            self._refresh_macro_library()
+            return
+        current_label = old_path.name
+        if current_label.lower().endswith(".macker.json"):
+            current_label = current_label[: -len(".macker.json")]
+        else:
+            current_label = old_path.stem
+
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Renomear macro",
+            "Novo nome da macro:",
+            text=current_label,
+        )
+        if not ok:
+            return
+        cleaned = new_name.strip()
+        if not cleaned or cleaned == current_label:
+            return
+        try:
+            new_path = rename_library_macro(old_path, cleaned)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao renomear macro", str(exc))
+            return
+
+        if (
+            self._current_macro_path is not None
+            and str(self._current_macro_path).lower() == str(old_path).lower()
+        ):
+            self._current_macro_path = new_path
+            self._config.last_macro_path = str(new_path)
+            self._editor.document.name = cleaned
+            self._macro_tab._name_edit.blockSignals(True)
+            self._macro_tab._name_edit.setText(cleaned)
+            self._macro_tab._name_edit.blockSignals(False)
+            self._update_window_title()
+            self._schedule_config_save()
+
+        self._refresh_macro_library()
+        self.statusBar().showMessage(f"Macro renomeada para '{cleaned}'.", 4000)
+
+    def _on_delete_library_macro(self, path_str: str) -> None:
+        if self._is_any_operation_active():
+            return
+        target = Path(path_str)
+        if not target.exists():
+            self._refresh_macro_library()
+            return
+        ans = QMessageBox.question(
+            self,
+            "Excluir macro",
+            f"Excluir permanentemente '{target.name}' da pasta macros/?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            delete_library_macro(target)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao excluir macro", str(exc))
+            return
+
+        if (
+            self._current_macro_path is not None
+            and str(self._current_macro_path).lower() == str(target).lower()
+        ):
+            self._current_macro_path = None
+            self._config.last_macro_path = ""
+            if not self._editor.is_dirty:
+                fresh = MacroDocument(
+                    capture_filters=self._macro_tab.get_capture_filters()
+                )
+                self._macro_tab.load_document_into_ui(fresh, dirty=False)
+            self._update_window_title()
+            self._schedule_config_save()
+
+        self._refresh_macro_library()
+        self.statusBar().showMessage(f"Macro excluída: {target.name}", 4000)
 
     # --- Seletor de Janela Alvo (Foco Seguro) ---
 
@@ -730,10 +877,12 @@ class MainWindow(QMainWindow):
             selected_idx = self._target_combo.count() - 1
 
         self._target_combo.setCurrentIndex(selected_idx)
+        self._target_combo.setToolTip(self._target_combo.currentText())
         self._target_combo.blockSignals(False)
 
     def _on_target_window_changed(self) -> None:
         data = self._target_combo.currentData()
+        self._target_combo.setToolTip(self._target_combo.currentText())
         if isinstance(data, TargetWindowConfig):
             self._config.target_window = TargetWindowConfig.from_dict(data.to_dict())
             self._schedule_config_save()
@@ -746,6 +895,10 @@ class MainWindow(QMainWindow):
         self._config.show_keyboard_only_in_editor = (
             self._macro_tab.is_keyboard_only_filter()
         )
+        self._config.macro_cards_collapsed = self._macro_tab.is_cards_collapsed()
+        self._config.last_macro_path = (
+            str(self._current_macro_path) if self._current_macro_path else ""
+        )
         self._config.autoclicker = self._clicker_tab.get_config()
         self._config.autoclicker_presets = self._clicker_tab.get_presets()
         self._save_timer.start()
@@ -755,6 +908,10 @@ class MainWindow(QMainWindow):
         self._config.capture_filters = self._macro_tab.get_capture_filters()
         self._config.show_keyboard_only_in_editor = (
             self._macro_tab.is_keyboard_only_filter()
+        )
+        self._config.macro_cards_collapsed = self._macro_tab.is_cards_collapsed()
+        self._config.last_macro_path = (
+            str(self._current_macro_path) if self._current_macro_path else ""
         )
         self._config.autoclicker = self._clicker_tab.get_config()
         self._config.autoclicker_presets = self._clicker_tab.get_presets()
@@ -1156,19 +1313,22 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard_unsaved():
             return
         self._current_macro_path = None
+        self._config.last_macro_path = ""
         doc = MacroDocument(capture_filters=self._macro_tab.get_capture_filters())
         self._macro_tab.load_document_into_ui(doc, dirty=False)
         self._update_window_title()
         self._refresh_macro_library()
+        self._schedule_config_save()
         self.statusBar().showMessage("Nova macro.", 3000)
 
     def _on_open_macro(self) -> None:
         if not self._confirm_discard_unsaved():
             return
+        default_dir = str(ensure_macros_dir())
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Abrir Macro",
-            "",
+            default_dir,
             "Macros do Macker (*.macker.json *.json);;Todos os arquivos (*.*)",
         )
         if not file_path:
@@ -1180,40 +1340,30 @@ class MainWindow(QMainWindow):
             return
 
         self._current_macro_path = Path(file_path)
+        self._config.last_macro_path = str(self._current_macro_path)
         self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
         self._update_window_title()
         self._refresh_macro_library()
+        self._schedule_config_save()
         self.statusBar().showMessage(f"Aberta: {self._current_macro_path.name}", 4000)
 
     def _on_save_macro(self) -> None:
         doc = self._editor.document
-        default_name = (
-            str(self._current_macro_path)
-            if self._current_macro_path is not None
-            else f"{doc.name.replace(' ', '_')}.macker.json"
-        )
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Salvar Macro",
-            default_name,
-            "Macros do Macker (*.macker.json);;JSON (*.json)",
-        )
-        if not file_path:
-            return
-        if not file_path.endswith(".json"):
-            file_path += ".macker.json"
+        doc.name = self._macro_tab.get_macro_name()
         try:
-            saved = save_macro(doc, file_path)
+            saved = save_macro_to_library(doc)
         except Exception as exc:
             QMessageBox.critical(self, "Erro ao salvar", str(exc))
             return
 
         self._current_macro_path = saved
+        self._config.last_macro_path = str(saved)
         self._editor.mark_saved()
         self._update_window_title()
         self._refresh_macro_library()
-        self.statusBar().showMessage(f"Salva em {saved.name}", 4000)
+        self._schedule_config_save()
+        self.statusBar().showMessage(f"Salva em macros/{saved.name}", 4000)
 
     # --- Configurações, Tema e UAC ---
 
@@ -1321,6 +1471,10 @@ class MainWindow(QMainWindow):
         self._ui_poll_timer.stop()
         self._rec_pulse_timer.stop()
         self._countdown_timer.stop()
+        self._macros_watch_debounce.stop()
+        watched = self._macros_watcher.directories()
+        if watched:
+            self._macros_watcher.removePaths(watched)
         self._hud.hide()
         self._pip.hide()
         self._pip_active = False

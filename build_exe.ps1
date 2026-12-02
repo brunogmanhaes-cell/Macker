@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Compila o executável Macker.exe v2.1.0 com ícone próprio, metadados Windows e pacote opcional para GitHub Releases.
+    Compila o executável Macker.exe v2.2.0 com ícone próprio, metadados Windows, proteção da pasta macros/ e pacote opcional para GitHub Releases.
 
 .EXAMPLE
     .\build_exe.ps1
@@ -26,9 +26,10 @@ if (-not (Test-Path $Python)) {
 }
 
 Push-Location $ProjectRoot
+$MacrosBackup = $null
 try {
     $Version = (& $Python -c "import sys; sys.path.insert(0, 'src'); import macker; print(macker.__version__)").Trim()
-    if (-not $Version) { $Version = "2.1.0" }
+    if (-not $Version) { $Version = "2.2.0" }
 
     if (-not (Test-Path $IconPath)) {
         Write-Host "Gerando assets\macker.ico..." -ForegroundColor Cyan
@@ -39,6 +40,17 @@ try {
     }
 
     if ($Mode -eq "pyinstaller") {
+        $DistMacrosDir = Join-Path $ProjectRoot "dist\Macker\macros"
+        if (-not $OneFile -and (Test-Path $DistMacrosDir)) {
+            $existingMacros = Get-ChildItem -Path $DistMacrosDir -File -ErrorAction SilentlyContinue
+            if ($existingMacros) {
+                $MacrosBackup = Join-Path $env:TEMP ("macker_macros_backup_" + [guid]::NewGuid().ToString("N"))
+                New-Item -ItemType Directory -Path $MacrosBackup -Force | Out-Null
+                Copy-Item -Path (Join-Path $DistMacrosDir "*") -Destination $MacrosBackup -Recurse -Force
+                Write-Host "Backup temporário criado para dist\Macker\macros ($($existingMacros.Count) arquivo(s))." -ForegroundColor DarkCyan
+            }
+        }
+
         Write-Host "Gerando Macker.exe v$Version com PyInstaller (ícone próprio, metadados Windows, sem UPX)..." -ForegroundColor Cyan
 
         $args = @(
@@ -106,6 +118,8 @@ try {
                     Remove-Item $d -Force -ErrorAction SilentlyContinue
                 }
             }
+            $DistMacrosDir = Join-Path $ProjectRoot "dist\Macker\macros"
+            New-Item -ItemType Directory -Path $DistMacrosDir -Force | Out-Null
             Write-Host "Build concluída: dist\Macker\Macker.exe" -ForegroundColor Green
 
             if ($Zip) {
@@ -116,7 +130,21 @@ try {
                 Compress-Archive -Path (Join-Path $ProjectRoot "dist\Macker\*") -DestinationPath $zipPath -CompressionLevel Optimal
                 $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
                 "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
-                Write-Host "Pacote Release gerado: dist\$zipName (SHA-256 salvo)" -ForegroundColor Green
+                Write-Host "Pacote Release gerado: dist\$zipName (SHA-256 salvo, sem macros pessoais)" -ForegroundColor Green
+            }
+
+            if ($MacrosBackup -and (Test-Path $MacrosBackup)) {
+                Copy-Item -Path (Join-Path $MacrosBackup "*") -Destination $DistMacrosDir -Recurse -Force
+                Write-Host "Macros restauradas em dist\Macker\macros." -ForegroundColor DarkCyan
+            }
+            $ProjectMacrosDir = Join-Path $ProjectRoot "macros"
+            if (Test-Path $ProjectMacrosDir) {
+                Get-ChildItem -Path $ProjectMacrosDir -Filter "*.json" -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    $destFile = Join-Path $DistMacrosDir $_.Name
+                    if (-not (Test-Path $destFile)) {
+                        Copy-Item -Path $_.FullName -Destination $destFile -Force
+                    }
+                }
             }
         } else {
             Write-Host "Build concluída: dist\Macker.exe" -ForegroundColor Green
@@ -161,5 +189,8 @@ try {
     }
 }
 finally {
+    if ($MacrosBackup -and (Test-Path $MacrosBackup)) {
+        Remove-Item -Path $MacrosBackup -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }

@@ -321,7 +321,7 @@ class AutoClickerPreset:
 
 @dataclass
 class AppConfig:
-    """Configurações persistentes da aplicação Macker v2.1."""
+    """Configurações persistentes da aplicação Macker v2.2."""
 
     config_version: int = 2
     theme: ThemeMode = "dark"
@@ -343,6 +343,8 @@ class AppConfig:
     pip_opacity: int = 85
     pip_auto_fade: bool = True
     pip_focus_target_on_start: bool = True
+    last_macro_path: str = ""
+    macro_cards_collapsed: bool = False
 
     def __post_init__(self) -> None:
         if self.theme not in ("dark", "light"):
@@ -353,6 +355,8 @@ class AppConfig:
         self.pip_opacity = max(55, min(100, int(self.pip_opacity)))
         self.pip_x = int(self.pip_x) if self.pip_x is not None else None
         self.pip_y = int(self.pip_y) if self.pip_y is not None else None
+        self.last_macro_path = str(self.last_macro_path or "")
+        self.macro_cards_collapsed = bool(self.macro_cards_collapsed)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -378,6 +382,8 @@ class AppConfig:
             "pip_opacity": int(self.pip_opacity),
             "pip_auto_fade": bool(self.pip_auto_fade),
             "pip_focus_target_on_start": bool(self.pip_focus_target_on_start),
+            "last_macro_path": self.last_macro_path,
+            "macro_cards_collapsed": bool(self.macro_cards_collapsed),
         }
 
     @classmethod
@@ -415,4 +421,6 @@ class AppConfig:
             pip_focus_target_on_start=bool(
                 data.get("pip_focus_target_on_start", True)
             ),
+            last_macro_path=str(data.get("last_macro_path", "") or ""),
+            macro_cards_collapsed=bool(data.get("macro_cards_collapsed", False)),
         )

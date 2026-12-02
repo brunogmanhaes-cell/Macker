@@ -1,13 +1,18 @@
-"""Testes da Biblioteca Rápida de Macros [F1], Presets de Auto Clicker [F4] e Config v2.1."""
+"""Testes da pasta macros/, migração legada, Presets de Auto Clicker e Config v2.2."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from macker.core.library import (
     delete_library_macro,
+    get_default_macros_dir,
     list_library_macros,
     load_macro_from_library,
+    migrate_legacy_macros,
+    rename_library_macro,
     sanitize_macro_filename,
     save_macro_to_library,
 )
@@ -21,7 +26,7 @@ from macker.models import (
 )
 
 
-def test_macro_library_save_list_load_and_delete(tmp_path: Path) -> None:
+def test_macro_library_save_list_load_rename_and_delete(tmp_path: Path) -> None:
     assert sanitize_macro_filename('Farm: W/Space * "v1"') == "Farm_ W_Space _ _v1"
     assert sanitize_macro_filename("   ") == "Nova_Macro"
 
@@ -45,11 +50,46 @@ def test_macro_library_save_list_load_and_delete(tmp_path: Path) -> None:
     assert loaded.name == "Farm Roblox"
     assert len(loaded.keyboard_actions) == 1
 
+    # Renomeação atualiza nome do arquivo e nome interno sem permitir colisão
+    with pytest.raises(FileExistsError):
+        rename_library_macro(p1, "Coleta Rapida")
+
+    renamed_path = rename_library_macro(p1, "Farm VIP")
+    assert renamed_path.name == "Farm VIP.macker.json"
+    assert not p1.exists()
+    assert load_macro_from_library(renamed_path).name == "Farm VIP"
+
     assert delete_library_macro(p2) is True
-    assert [e.name for e in list_library_macros(directory=tmp_path)] == ["Farm Roblox"]
+    assert [e.name for e in list_library_macros(directory=tmp_path)] == ["Farm VIP"]
 
 
-def test_config_v2_1_presets_pip_and_flags_roundtrip(tmp_path: Path) -> None:
+def test_default_macros_dir_and_legacy_migration(tmp_path: Path) -> None:
+    # Em desenvolvimento aponta para <raiz do projeto>/macros
+    default_dir = get_default_macros_dir()
+    assert default_dir.name == "macros"
+
+    legacy_dir = tmp_path / "legacy_appdata_macros"
+    target_dir = tmp_path / "app_macros"
+    legacy_dir.mkdir()
+    target_dir.mkdir()
+
+    legacy_doc = MacroDocument(name="JogarComidaClubex")
+    save_macro_to_library(legacy_doc, directory=legacy_dir)
+    (legacy_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    # Já existe uma macro com mesmo nome na pasta destino -> não deve sobrescrever
+    existing = target_dir / "JaExiste.macker.json"
+    existing.write_text('{"marker": "destino"}', encoding="utf-8")
+    (legacy_dir / "JaExiste.macker.json").write_text('{"marker": "legado"}', encoding="utf-8")
+
+    migrated = migrate_legacy_macros(target_dir=target_dir, legacy_dir=legacy_dir)
+    assert [p.name for p in migrated] == ["JogarComidaClubex.macker.json"]
+    assert (target_dir / "JogarComidaClubex.macker.json").exists()
+    assert not (target_dir / "config.json").exists()
+    assert existing.read_text(encoding="utf-8") == '{"marker": "destino"}'
+
+
+def test_config_v2_2_presets_pip_and_flags_roundtrip(tmp_path: Path) -> None:
     cfg = AppConfig(
         theme="dark",
         always_on_top=True,
@@ -60,6 +100,8 @@ def test_config_v2_1_presets_pip_and_flags_roundtrip(tmp_path: Path) -> None:
         pip_opacity=75,
         pip_auto_fade=False,
         pip_focus_target_on_start=True,
+        last_macro_path=str(tmp_path / "macros" / "Farm.macker.json"),
+        macro_cards_collapsed=True,
         autoclicker_presets=[
             AutoClickerPreset(
                 name="Farm 50ms",
@@ -82,6 +124,8 @@ def test_config_v2_1_presets_pip_and_flags_roundtrip(tmp_path: Path) -> None:
     assert loaded.pip_opacity == 75
     assert loaded.pip_auto_fade is False
     assert loaded.pip_focus_target_on_start is True
+    assert loaded.last_macro_path == str(tmp_path / "macros" / "Farm.macker.json")
+    assert loaded.macro_cards_collapsed is True
     assert [(p.name, p.config.button, p.config.click_type) for p in loaded.autoclicker_presets] == [
         ("Farm 50ms", "left", "single"),
         ("Segurar Direito", "right", "hold"),

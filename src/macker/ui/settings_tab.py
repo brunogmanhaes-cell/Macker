@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.models import AppConfig, HotkeyBinding, HotkeyConfig
 from macker.native.win32_types import is_modifier_vk, is_running_as_admin
-from macker.ui.flow_layout import FlowLayout
+from macker.ui.flow_layout import FlowContainer
 from macker.ui.theme import ThemeName, get_tokens, make_icon
 
 
@@ -185,8 +185,7 @@ class SettingsTab(QWidget):
         look_title.setObjectName("sectionTitle")
         look_layout.addWidget(look_title)
 
-        theme_host = QWidget()
-        theme_flow = FlowLayout(theme_host, margin=0, h_spacing=12, v_spacing=8)
+        theme_host = FlowContainer(margin=0, h_spacing=12, v_spacing=8)
 
         theme_box = QWidget()
         tb_lay = QHBoxLayout(theme_box)
@@ -200,7 +199,7 @@ class SettingsTab(QWidget):
         self._theme_combo.currentIndexChanged.connect(self._on_theme_selected)
         tb_lay.addWidget(tlbl)
         tb_lay.addWidget(self._theme_combo)
-        theme_flow.addWidget(theme_box)
+        theme_host.addWidget(theme_box)
 
         # Opacidade PiP [V1]
         op_box = QWidget()
@@ -220,11 +219,10 @@ class SettingsTab(QWidget):
         op_lay.addWidget(olbl)
         op_lay.addWidget(self._pip_opacity_slider)
         op_lay.addWidget(self._pip_opacity_lbl)
-        theme_flow.addWidget(op_box)
+        theme_host.addWidget(op_box)
         look_layout.addWidget(theme_host)
 
-        flags_host = QWidget()
-        flags_flow = FlowLayout(flags_host, margin=0, h_spacing=16, v_spacing=8)
+        flags_host = FlowContainer(margin=0, h_spacing=16, v_spacing=8)
 
         self._cb_pip_fade = QCheckBox("Auto-fade no PiP")
         self._cb_pip_fade.setChecked(True)
@@ -253,7 +251,7 @@ class SettingsTab(QWidget):
             self._cb_tray,
         ):
             cb.toggled.connect(self.options_changed.emit)
-            flags_flow.addWidget(cb)
+            flags_host.addWidget(cb)
         look_layout.addWidget(flags_host)
         root.addWidget(look_card)
 
@@ -334,8 +332,7 @@ class SettingsTab(QWidget):
         sys_title.setObjectName("sectionTitle")
         sys_layout.addWidget(sys_title)
 
-        rec_host = QWidget()
-        rec_flow = FlowLayout(rec_host, margin=0, h_spacing=14, v_spacing=8)
+        rec_host = FlowContainer(margin=0, h_spacing=14, v_spacing=8)
 
         cnt_box = QWidget()
         cnt_lay = QHBoxLayout(cnt_box)
@@ -355,12 +352,11 @@ class SettingsTab(QWidget):
         self._cb_ignore_self.setChecked(True)
         self._cb_ignore_self.toggled.connect(self.options_changed.emit)
 
-        rec_flow.addWidget(cnt_box)
-        rec_flow.addWidget(self._cb_ignore_self)
+        rec_host.addWidget(cnt_box)
+        rec_host.addWidget(self._cb_ignore_self)
         sys_layout.addWidget(rec_host)
 
-        uac_host = QWidget()
-        uac_flow = FlowLayout(uac_host, margin=0, h_spacing=10, v_spacing=6)
+        uac_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
         is_admin = is_running_as_admin()
         uac_lbl = QLabel("Privilégio:")
         uac_lbl.setObjectName("mutedLabel")
@@ -368,12 +364,12 @@ class SettingsTab(QWidget):
         uac_val.setToolTip(
             "Necessário modo Administrador apenas para enviar inputs a janelas elevadas."
         )
-        uac_flow.addWidget(uac_lbl)
-        uac_flow.addWidget(uac_val)
+        uac_host.addWidget(uac_lbl)
+        uac_host.addWidget(uac_val)
         if not is_admin:
             admin_btn = QPushButton("Reiniciar como Admin")
             admin_btn.clicked.connect(self.restart_admin_requested.emit)
-            uac_flow.addWidget(admin_btn)
+            uac_host.addWidget(admin_btn)
         sys_layout.addWidget(uac_host)
 
         root.addWidget(sys_card)

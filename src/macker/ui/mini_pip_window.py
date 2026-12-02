@@ -307,10 +307,11 @@ class MiniPipWindow(QWidget):
         self._macro_lib_combo.clear()
         self._macro_lib_combo.addItem(current_name or "Nova Macro", "")
         sel_idx = 0
+        norm_current = current_path.lower() if current_path else ""
         for entry in entries:
             pstr = str(entry.path)
             self._macro_lib_combo.addItem(entry.name, pstr)
-            if current_path and pstr == current_path:
+            if norm_current and pstr.lower() == norm_current:
                 sel_idx = self._macro_lib_combo.count() - 1
         self._macro_lib_combo.setCurrentIndex(sel_idx)
         self._macro_lib_combo.blockSignals(False)

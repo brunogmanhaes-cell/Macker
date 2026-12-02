@@ -1,4 +1,4 @@
-"""Aba Macro Recorder v2.1: layout adaptativo, Biblioteca rápida [F1], edição em lote [F3] e Live Feed."""
+"""Aba Macro Recorder v2.2: layout mínimo blindado em QScrollArea, FlowContainer, pasta macros/ e Live Feed."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QTableView,
@@ -33,7 +34,7 @@ from macker.core.library import LibraryMacroEntry
 from macker.core.player import PlaybackState
 from macker.core.recorder import LiveRecordingSnapshot
 from macker.models import CaptureFilters, HotkeyConfig, MacroDocument
-from macker.ui.flow_layout import FlowLayout
+from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
 from macker.ui.theme import ThemeName, get_tokens, make_icon
 from macker.ui.timeline_model import TimelineBarDelegate, TimelineTableModel
@@ -52,7 +53,7 @@ def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(spacing)
     for w in widgets:
-        lay.addWidget(w)
+        lay.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
     box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return box
 
@@ -65,8 +66,11 @@ class MacroTab(QWidget):
     new_macro_requested = Signal()
     open_macro_requested = Signal()
     save_macro_requested = Signal()
-    save_to_library_requested = Signal()
     library_macro_selected = Signal(str)
+    rename_macro_requested = Signal(str)
+    delete_macro_requested = Signal(str)
+    open_macros_folder_requested = Signal()
+    cards_collapsed_changed = Signal(bool)
     filters_changed = Signal()
     document_changed = Signal()
     status_hint = Signal(str)
@@ -97,20 +101,33 @@ class MacroTab(QWidget):
         self._playback_state: PlaybackState = "idle"
         self._is_busy = False
         self._cards_stacked: bool | None = None
+        self._cards_collapsed = False
         self._compact_buttons = False
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # --- 1. Barra superior adaptativa (FlowLayout: nunca quebra bordas) ---
-        top_bar_host = QWidget()
-        top_bar = FlowLayout(top_bar_host, margin=0, h_spacing=8, v_spacing=6)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._scroll)
+
+        body = QWidget()
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 4, 4)
+        root.setSpacing(10)
+        self._scroll.setWidget(body)
+
+        # --- 1. Barra superior adaptativa (FlowContainer: altura real por largura) ---
+        self._top_bar_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
 
         self._record_btn = QPushButton("Gravar")
         self._record_btn.setObjectName("recordBtn")
         self._record_btn.setProperty("state", "idle")
         self._record_btn.setIconSize(QSize(14, 14))
+        self._record_btn.setMinimumHeight(30)
         self._record_btn.setSizePolicy(
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
         )
@@ -120,59 +137,104 @@ class MacroTab(QWidget):
         self._play_btn.setObjectName("playBtn")
         self._play_btn.setProperty("state", "idle")
         self._play_btn.setIconSize(QSize(14, 14))
+        self._play_btn.setMinimumHeight(30)
         self._play_btn.setSizePolicy(
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
         )
         self._play_btn.clicked.connect(self.play_requested.emit)
 
-        # Seletor rápido da Biblioteca [F1]
+        # Seletor da pasta macros/ + gestão rápida [S2]/[S3]
         self._library_combo = QComboBox()
         self._library_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self._library_combo.setMinimumContentsLength(10)
-        self._library_combo.setMinimumWidth(140)
+        self._library_combo.setMinimumWidth(145)
         self._library_combo.setMaximumWidth(210)
-        self._library_combo.setToolTip("Biblioteca rápida de macros salvas")
-        self._library_combo.addItem("Biblioteca...", "")
+        self._library_combo.setMinimumHeight(28)
+        self._library_combo.setToolTip("Macros salvas na pasta macros/ do Macker")
+        self._library_combo.addItem("Macros salvas...", "")
         self._library_combo.activated.connect(self._on_library_combo_activated)
 
-        self._save_lib_btn = QPushButton("Biblioteca")
-        self._save_lib_btn.setObjectName("ghostBtn")
-        self._save_lib_btn.setIconSize(QSize(15, 15))
-        self._save_lib_btn.setToolTip("Salvar macro atual na biblioteca rápida")
-        self._save_lib_btn.clicked.connect(self.save_to_library_requested.emit)
+        self._rename_macro_btn = QPushButton()
+        self._rename_macro_btn.setObjectName("iconToolBtn")
+        self._rename_macro_btn.setIconSize(QSize(14, 14))
+        self._rename_macro_btn.setFixedSize(30, 30)
+        self._rename_macro_btn.setToolTip("Renomear macro selecionada na pasta macros/")
+        self._rename_macro_btn.setEnabled(False)
+        self._rename_macro_btn.clicked.connect(self._on_rename_macro_clicked)
+
+        self._delete_macro_btn = QPushButton()
+        self._delete_macro_btn.setObjectName("iconToolBtn")
+        self._delete_macro_btn.setIconSize(QSize(14, 14))
+        self._delete_macro_btn.setFixedSize(30, 30)
+        self._delete_macro_btn.setToolTip("Excluir macro selecionada da pasta macros/")
+        self._delete_macro_btn.setEnabled(False)
+        self._delete_macro_btn.clicked.connect(self._on_delete_macro_clicked)
+
+        self._open_folder_btn = QPushButton()
+        self._open_folder_btn.setObjectName("iconToolBtn")
+        self._open_folder_btn.setIconSize(QSize(14, 14))
+        self._open_folder_btn.setFixedSize(30, 30)
+        self._open_folder_btn.setToolTip("Abrir pasta macros/ no Explorer")
+        self._open_folder_btn.clicked.connect(self.open_macros_folder_requested.emit)
+
+        library_group = _inline_pair(
+            self._library_combo,
+            self._rename_macro_btn,
+            self._delete_macro_btn,
+            self._open_folder_btn,
+            spacing=4,
+        )
 
         self._new_btn = QPushButton("Nova")
         self._new_btn.setObjectName("ghostBtn")
         self._new_btn.setIconSize(QSize(15, 15))
+        self._new_btn.setMinimumHeight(28)
         self._new_btn.clicked.connect(self.new_macro_requested.emit)
 
         self._open_btn = QPushButton("Abrir")
         self._open_btn.setObjectName("ghostBtn")
         self._open_btn.setIconSize(QSize(15, 15))
+        self._open_btn.setMinimumHeight(28)
+        self._open_btn.setToolTip("Abrir ou importar macro da pasta macros/")
         self._open_btn.clicked.connect(self.open_macro_requested.emit)
 
         self._save_btn = QPushButton("Salvar")
         self._save_btn.setObjectName("ghostBtn")
         self._save_btn.setIconSize(QSize(15, 15))
+        self._save_btn.setMinimumHeight(28)
+        self._save_btn.setToolTip(
+            "Salvar direto na pasta macros/ usando o nome do card Reprodução"
+        )
         self._save_btn.clicked.connect(self.save_macro_requested.emit)
+
+        self._toggle_cards_btn = QPushButton("Ocultar cards")
+        self._toggle_cards_btn.setObjectName("ghostBtn")
+        self._toggle_cards_btn.setCheckable(True)
+        self._toggle_cards_btn.setIconSize(QSize(14, 14))
+        self._toggle_cards_btn.setMinimumHeight(28)
+        self._toggle_cards_btn.setToolTip(
+            "Recolher / expandir cards Capturar e Reprodução para ampliar a timeline"
+        )
+        self._toggle_cards_btn.toggled.connect(self._on_cards_toggle_clicked)
 
         for w in (
             self._record_btn,
             self._play_btn,
-            self._library_combo,
-            self._save_lib_btn,
+            library_group,
             self._new_btn,
             self._open_btn,
             self._save_btn,
+            self._toggle_cards_btn,
         ):
-            top_bar.addWidget(w)
+            self._top_bar_host.addWidget(w)
 
-        root.addWidget(top_bar_host)
+        root.addWidget(self._top_bar_host)
 
-        # --- 2. Cards adaptativos (2 colunas >= 760 px, empilhados < 760 px) ---
-        self._cards_grid = QGridLayout()
+        # --- 2. Cards adaptativos (2 colunas >= 760 px, empilhados < 760 px, recolhíveis [S1]) ---
+        self._cards_container = QWidget()
+        self._cards_grid = QGridLayout(self._cards_container)
         self._cards_grid.setContentsMargins(0, 0, 0, 0)
         self._cards_grid.setHorizontalSpacing(10)
         self._cards_grid.setVerticalSpacing(8)
@@ -187,25 +249,27 @@ class MacroTab(QWidget):
         cap_title.setObjectName("sectionTitle")
         cap_layout.addWidget(cap_title)
 
-        checks_host = QWidget()
-        checks_flow = FlowLayout(checks_host, margin=0, h_spacing=12, v_spacing=6)
+        self._checks_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
 
         self._cb_keyboard = QCheckBox("Teclado")
         self._cb_keyboard.setChecked(True)
+        self._cb_keyboard.setMinimumHeight(22)
         self._cb_keyboard.setToolTip("Registra teclas pressionadas, mantidas e simultâneas.")
 
         self._cb_mouse_buttons = QCheckBox("Cliques")
         self._cb_mouse_buttons.setChecked(True)
+        self._cb_mouse_buttons.setMinimumHeight(22)
         self._cb_mouse_buttons.setToolTip("Registra botões e scroll do mouse.")
 
         self._cb_mouse_move = QCheckBox("Movimento")
         self._cb_mouse_move.setChecked(True)
+        self._cb_mouse_move.setMinimumHeight(22)
         self._cb_mouse_move.setToolTip("Registra trajetórias do cursor.")
 
         for cb in (self._cb_keyboard, self._cb_mouse_buttons, self._cb_mouse_move):
             cb.stateChanged.connect(self._on_filter_ui_changed)
-            checks_flow.addWidget(cb)
-        cap_layout.addWidget(checks_host)
+            self._checks_host.addWidget(cb)
+        cap_layout.addWidget(self._checks_host)
 
         throttle_lbl = QLabel("Amostragem:")
         throttle_lbl.setObjectName("mutedLabel")
@@ -213,6 +277,7 @@ class MacroTab(QWidget):
         self._throttle_spin.setRange(0, 500)
         self._throttle_spin.setValue(10)
         self._throttle_spin.setSuffix(" ms")
+        self._throttle_spin.setMinimumHeight(28)
         self._throttle_spin.setToolTip("Intervalo mínimo entre pontos de movimento do mouse.")
         self._throttle_spin.valueChanged.connect(self._on_filter_ui_changed)
         cap_layout.addWidget(_inline_pair(throttle_lbl, self._throttle_spin))
@@ -232,13 +297,13 @@ class MacroTab(QWidget):
         name_lbl = QLabel("Nome:")
         name_lbl.setObjectName("mutedLabel")
         self._name_edit = QLineEdit("Nova Macro")
+        self._name_edit.setMinimumHeight(28)
         self._name_edit.textChanged.connect(self._on_macro_meta_changed)
         name_row.addWidget(name_lbl)
         name_row.addWidget(self._name_edit, 1)
         play_layout.addLayout(name_row)
 
-        params_host = QWidget()
-        params_flow = FlowLayout(params_host, margin=0, h_spacing=10, v_spacing=6)
+        self._params_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
 
         spd_lbl = QLabel("Vel:")
         spd_lbl.setObjectName("mutedLabel")
@@ -249,6 +314,7 @@ class MacroTab(QWidget):
         self._speed_spin.setValue(1.0)
         self._speed_spin.setSuffix("x")
         self._speed_spin.setMinimumWidth(72)
+        self._speed_spin.setMinimumHeight(28)
         self._speed_spin.valueChanged.connect(self._on_macro_meta_changed)
 
         rep_lbl = QLabel("Rep:")
@@ -257,12 +323,14 @@ class MacroTab(QWidget):
         self._repeat_spin.setRange(1, 100_000)
         self._repeat_spin.setValue(1)
         self._repeat_spin.setMinimumWidth(68)
+        self._repeat_spin.setMinimumHeight(28)
         self._repeat_spin.valueChanged.connect(self._on_macro_meta_changed)
 
         self._infinity_btn = QPushButton()
         self._infinity_btn.setObjectName("infinityBtn")
         self._infinity_btn.setCheckable(True)
         self._infinity_btn.setIconSize(QSize(16, 16))
+        self._infinity_btn.setMinimumHeight(28)
         self._infinity_btn.setToolTip("Repetição infinita")
         self._infinity_btn.toggled.connect(self._on_infinity_toggled)
 
@@ -273,26 +341,28 @@ class MacroTab(QWidget):
         self._cycle_delay_spin.setSingleStep(50)
         self._cycle_delay_spin.setSuffix(" ms")
         self._cycle_delay_spin.setMinimumWidth(82)
+        self._cycle_delay_spin.setMinimumHeight(28)
         self._cycle_delay_spin.setToolTip("Espera entre repetições da macro.")
         self._cycle_delay_spin.valueChanged.connect(self._on_macro_meta_changed)
 
-        params_flow.addWidget(_inline_pair(spd_lbl, self._speed_spin))
-        params_flow.addWidget(_inline_pair(rep_lbl, self._repeat_spin, self._infinity_btn))
-        params_flow.addWidget(_inline_pair(delay_lbl, self._cycle_delay_spin))
-        play_layout.addWidget(params_host)
+        self._params_host.addWidget(_inline_pair(spd_lbl, self._speed_spin))
+        self._params_host.addWidget(
+            _inline_pair(rep_lbl, self._repeat_spin, self._infinity_btn)
+        )
+        self._params_host.addWidget(_inline_pair(delay_lbl, self._cycle_delay_spin))
+        play_layout.addWidget(self._params_host)
 
         self._apply_cards_layout(stacked=False)
-        root.addLayout(self._cards_grid)
+        root.addWidget(self._cards_container)
 
-        # --- 3. Card da Timeline Virtualizada (FlowLayout na toolbar + edição em lote [F3]) ---
+        # --- 3. Card da Timeline Virtualizada (FlowContainer na toolbar + edição em lote [F3]) ---
         timeline_card = QFrame()
         timeline_card.setObjectName("card")
         tl_layout = QVBoxLayout(timeline_card)
         tl_layout.setContentsMargins(12, 10, 12, 10)
         tl_layout.setSpacing(8)
 
-        toolbar_host = QWidget()
-        toolbar = FlowLayout(toolbar_host, margin=0, h_spacing=6, v_spacing=6)
+        self._toolbar_host = FlowContainer(margin=0, h_spacing=6, v_spacing=6)
 
         self._add_key_btn = QPushButton("Tecla")
         self._add_key_btn.setObjectName("iconToolBtn")
@@ -350,9 +420,11 @@ class MacroTab(QWidget):
         self._search_edit.setPlaceholderText("Filtrar tecla...")
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setFixedWidth(132)
+        self._search_edit.setMinimumHeight(28)
         self._search_edit.textChanged.connect(self._on_search_changed)
 
         self._cb_keyboard_only = QCheckBox("Só teclado")
+        self._cb_keyboard_only.setMinimumHeight(22)
         self._cb_keyboard_only.stateChanged.connect(self._on_keyboard_only_toggled)
 
         for btn in (
@@ -368,11 +440,12 @@ class MacroTab(QWidget):
             self._delete_btn,
         ):
             btn.setIconSize(QSize(14, 14))
-            toolbar.addWidget(btn)
+            btn.setMinimumHeight(28)
+            self._toolbar_host.addWidget(btn)
 
-        toolbar.addWidget(self._search_edit)
-        toolbar.addWidget(self._cb_keyboard_only)
-        tl_layout.addWidget(toolbar_host)
+        self._toolbar_host.addWidget(self._search_edit)
+        self._toolbar_host.addWidget(self._cb_keyboard_only)
+        tl_layout.addWidget(self._toolbar_host)
 
         self._model = TimelineTableModel(theme=theme, parent=self)
         self._bar_delegate = TimelineBarDelegate(theme=theme, parent=self)
@@ -387,6 +460,7 @@ class MacroTab(QWidget):
         self._table.verticalHeader().setDefaultSectionSize(28)
         self._table.setAlternatingRowColors(True)
         self._table.setShowGrid(False)
+        self._table.setMinimumHeight(180)
 
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -403,6 +477,7 @@ class MacroTab(QWidget):
 
         self._summary_label = QLabel("Teclado: 0  •  Mouse: 0  •  Duração: 0 ms")
         self._summary_label.setObjectName("mutedLabel")
+        self._summary_label.setWordWrap(True)
         tl_layout.addWidget(self._summary_label)
 
         root.addWidget(timeline_card, 1)
@@ -435,14 +510,56 @@ class MacroTab(QWidget):
             self._cards_grid.setColumnStretch(0, 5)
             self._cards_grid.setColumnStretch(1, 6)
 
+    def _sync_flow_containers(self) -> None:
+        for host in (
+            self._top_bar_host,
+            self._checks_host,
+            self._params_host,
+            self._toolbar_host,
+        ):
+            host.sync_height()
+
+    def set_cards_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
+        state = bool(collapsed)
+        self._cards_collapsed = state
+        self._cards_container.setVisible(not state)
+        self._toggle_cards_btn.blockSignals(True)
+        self._toggle_cards_btn.setChecked(state)
+        self._toggle_cards_btn.blockSignals(False)
+        self._update_cards_toggle_visuals()
+        self._sync_flow_containers()
+        if emit:
+            self.cards_collapsed_changed.emit(state)
+
+    def is_cards_collapsed(self) -> bool:
+        return self._cards_collapsed
+
+    def _on_cards_toggle_clicked(self, checked: bool) -> None:
+        self.set_cards_collapsed(checked, emit=True)
+
+    def _update_cards_toggle_visuals(self) -> None:
+        t = get_tokens(self._theme)
+        fg = t["text"]
+        if self._cards_collapsed:
+            self._toggle_cards_btn.setText("Mostrar cards")
+            self._toggle_cards_btn.setIcon(make_icon("chevron_down", fg, 14))
+        else:
+            self._toggle_cards_btn.setText("Ocultar cards")
+            self._toggle_cards_btn.setIcon(make_icon("chevron_up", fg, 14))
+
+    def get_macro_name(self) -> str:
+        return self._name_edit.text().strip() or "Nova Macro"
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        w = event.size().width()
+        vw = self._scroll.viewport().width()
+        w = vw if vw > 0 else event.size().width()
         self._apply_cards_layout(stacked=(w < self._STACK_CARDS_BREAKPOINT))
         compact_btns = w < 620
         if compact_btns != self._compact_buttons:
             self._compact_buttons = compact_btns
             self._refresh_action_buttons()
+        self._sync_flow_containers()
 
     # --- Tema & Ícones ---
 
@@ -453,7 +570,9 @@ class MacroTab(QWidget):
         self._model.set_theme(theme)
         self._bar_delegate.set_theme(theme)
 
-        self._save_lib_btn.setIcon(make_icon("library", fg, 15))
+        self._rename_macro_btn.setIcon(make_icon("edit", fg, 14))
+        self._delete_macro_btn.setIcon(make_icon("trash", fg, 14))
+        self._open_folder_btn.setIcon(make_icon("folder_open", fg, 14))
         self._new_btn.setIcon(make_icon("file_new", fg, 15))
         self._open_btn.setIcon(make_icon("folder", fg, 15))
         self._save_btn.setIcon(make_icon("save", fg, 15))
@@ -467,6 +586,7 @@ class MacroTab(QWidget):
         self._shift_btn.setIcon(make_icon("shift_time", fg, 14))
         self._remove_all_key_btn.setIcon(make_icon("clear", fg, 14))
         self._delete_btn.setIcon(make_icon("trash", fg, 14))
+        self._update_cards_toggle_visuals()
         self._update_infinity_icon()
         self._refresh_action_buttons()
 
@@ -475,27 +595,48 @@ class MacroTab(QWidget):
         color = "#FFFFFF" if self._infinity_btn.isChecked() else t["text_muted"]
         self._infinity_btn.setIcon(make_icon("infinity", color, 16))
 
-    # --- Biblioteca Rápida [F1] ---
+    # --- Pasta macros/ & Gestão Rápida [S2]/[S3] ---
+
+    def _current_library_path(self) -> str:
+        return str(self._library_combo.currentData() or "")
+
+    def _update_library_action_buttons(self) -> None:
+        has_sel = bool(self._current_library_path())
+        self._rename_macro_btn.setEnabled((not self._is_busy) and has_sel)
+        self._delete_macro_btn.setEnabled((not self._is_busy) and has_sel)
 
     def set_library_entries(
         self, entries: list[LibraryMacroEntry], *, current_path: str | None = None
     ) -> None:
         self._library_combo.blockSignals(True)
         self._library_combo.clear()
-        self._library_combo.addItem("Biblioteca...", "")
+        self._library_combo.addItem("Macros salvas...", "")
         selected_idx = 0
+        norm_current = current_path.lower() if current_path else ""
         for entry in entries:
             pstr = str(entry.path)
             self._library_combo.addItem(entry.name, pstr)
-            if current_path and pstr == current_path:
+            if norm_current and pstr.lower() == norm_current:
                 selected_idx = self._library_combo.count() - 1
         self._library_combo.setCurrentIndex(selected_idx)
         self._library_combo.blockSignals(False)
+        self._update_library_action_buttons()
 
     def _on_library_combo_activated(self, index: int) -> None:
         path_str = str(self._library_combo.itemData(index) or "")
+        self._update_library_action_buttons()
         if path_str:
             self.library_macro_selected.emit(path_str)
+
+    def _on_rename_macro_clicked(self) -> None:
+        path_str = self._current_library_path()
+        if path_str and not self._is_busy:
+            self.rename_macro_requested.emit(path_str)
+
+    def _on_delete_macro_clicked(self) -> None:
+        path_str = self._current_library_path()
+        if path_str and not self._is_busy:
+            self.delete_macro_requested.emit(path_str)
 
     # --- Sincronização com MainWindow ---
 
@@ -558,6 +699,7 @@ class MacroTab(QWidget):
             self._play_btn.setToolTip(tip)
             self._play_btn.setIcon(make_icon("play", "#FFFFFF", 14))
         _repolish(self._play_btn)
+        self._top_bar_host.sync_height()
 
     def get_capture_filters(self) -> CaptureFilters:
         return CaptureFilters(
@@ -657,7 +799,6 @@ class MacroTab(QWidget):
 
         for widget in (
             self._library_combo,
-            self._save_lib_btn,
             self._new_btn,
             self._open_btn,
             self._save_btn,
@@ -676,10 +817,12 @@ class MacroTab(QWidget):
         ):
             widget.setEnabled(not busy)
 
+        self._update_library_action_buttons()
         self._throttle_spin.setEnabled(not busy and self._cb_mouse_move.isChecked())
         self._repeat_spin.setEnabled(not busy and not self._infinity_btn.isChecked())
         self._refresh_action_buttons()
         self._update_edit_buttons()
+        self._sync_flow_containers()
 
     def update_live_snapshot(self, snapshot: LiveRecordingSnapshot) -> None:
         """Alimenta a timeline incrementalmente durante a gravação com auto-scroll."""

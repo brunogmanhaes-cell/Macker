@@ -1,9 +1,11 @@
-"""Biblioteca rápida de macros salvas em %APPDATA%\\Macker\\macros."""
+"""Gerenciamento da pasta dedicada macros/ nos arquivos do app + migração legada."""
 
 from __future__ import annotations
 
 import os
 import re
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,17 +17,85 @@ _INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 @dataclass(frozen=True, slots=True)
 class LibraryMacroEntry:
-    """Entrada resumida de uma macro disponível na biblioteca rápida."""
+    """Entrada resumida de uma macro disponível na pasta macros/."""
 
     name: str
     path: Path
 
 
-def get_default_macros_dir() -> Path:
+def get_app_base_dir() -> Path:
+    """Retorna o diretório base do executável empacotado ou a raiz do projeto em dev."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[3]
+
+
+def get_legacy_macros_dir() -> Path:
+    """Diretório legado (%APPDATA%\\Macker\\macros) usado até a v2.1 e como fallback."""
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "Macker" / "macros"
     return Path.home() / ".macker" / "macros"
+
+
+def _is_dir_writable(folder: Path) -> bool:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / f".macker_write_probe_{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def get_default_macros_dir() -> Path:
+    """Retorna <app_dir>/macros (com fallback para %APPDATA%\\Macker\\macros se somente leitura)."""
+    primary = get_app_base_dir() / "macros"
+    if _is_dir_writable(primary):
+        return primary
+    return get_legacy_macros_dir()
+
+
+def ensure_macros_dir(directory: str | Path | None = None) -> Path:
+    """Garante que a pasta macros/ exista e retorna o caminho resolvido."""
+    folder = Path(directory) if directory is not None else get_default_macros_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def migrate_legacy_macros(
+    *,
+    target_dir: str | Path | None = None,
+    legacy_dir: str | Path | None = None,
+) -> list[Path]:
+    """Copia macros legadas (.macker.json / .json) de %APPDATA%\\Macker\\macros para macros/ sem sobrescrever."""
+    dest = ensure_macros_dir(target_dir)
+    src = Path(legacy_dir) if legacy_dir is not None else get_legacy_macros_dir()
+    if not src.exists():
+        return []
+    try:
+        if src.resolve() == dest.resolve():
+            return []
+    except OSError:
+        pass
+
+    migrated: list[Path] = []
+    for file_path in sorted(src.iterdir(), key=lambda p: p.name.lower()):
+        if not file_path.is_file():
+            continue
+        lname = file_path.name.lower()
+        if lname == "config.json":
+            continue
+        if not (lname.endswith(".macker.json") or lname.endswith(".json")):
+            continue
+        target_file = dest / file_path.name
+        if target_file.exists():
+            continue
+        shutil.copy2(file_path, target_file)
+        migrated.append(target_file)
+
+    return migrated
 
 
 def sanitize_macro_filename(name: str) -> str:
@@ -36,7 +106,7 @@ def sanitize_macro_filename(name: str) -> str:
 def list_library_macros(
     directory: str | Path | None = None,
 ) -> list[LibraryMacroEntry]:
-    """Lista todas as macros (.macker.json / .json) salvas na biblioteca."""
+    """Lista todas as macros (.macker.json / .json) salvas na pasta macros/."""
     folder = Path(directory) if directory is not None else get_default_macros_dir()
     if not folder.exists():
         return []
@@ -46,6 +116,8 @@ def list_library_macros(
         if not file_path.is_file():
             continue
         lname = file_path.name.lower()
+        if lname == "config.json":
+            continue
         if lname.endswith(".macker.json"):
             display = file_path.name[: -len(".macker.json")]
         elif lname.endswith(".json"):
@@ -64,12 +136,42 @@ def save_macro_to_library(
     name: str | None = None,
     directory: str | Path | None = None,
 ) -> Path:
-    """Salva uma macro na biblioteca rápida com escrita atômica."""
-    folder = Path(directory) if directory is not None else get_default_macros_dir()
-    folder.mkdir(parents=True, exist_ok=True)
+    """Salva uma macro na pasta macros/ com escrita atômica usando o nome da macro."""
+    folder = ensure_macros_dir(directory)
     target_name = sanitize_macro_filename(name or document.name)
     target_path = folder / f"{target_name}.macker.json"
     return save_macro(document, target_path)
+
+
+def rename_library_macro(
+    path: str | Path,
+    new_name: str,
+    *,
+    directory: str | Path | None = None,
+) -> Path:
+    """Renomeia o arquivo e o nome interno de uma macro salva na pasta macros/."""
+    old_path = Path(path)
+    if not old_path.exists() or not old_path.is_file():
+        raise FileNotFoundError(f"Macro não encontrada: {old_path}")
+
+    cleaned_label = (new_name or "").strip()
+    if not cleaned_label:
+        raise ValueError("Informe um nome válido para a macro.")
+
+    doc = load_macro(old_path)
+    doc.name = cleaned_label
+
+    folder = ensure_macros_dir(directory) if directory is not None else old_path.parent
+    new_path = folder / f"{sanitize_macro_filename(cleaned_label)}.macker.json"
+
+    same_file = old_path.resolve() == new_path.resolve()
+    if not same_file and new_path.exists():
+        raise FileExistsError(f"Já existe uma macro chamada '{cleaned_label}'.")
+
+    saved = save_macro(doc, new_path)
+    if not same_file and old_path.exists():
+        old_path.unlink()
+    return saved
 
 
 def load_macro_from_library(path: str | Path) -> MacroDocument:

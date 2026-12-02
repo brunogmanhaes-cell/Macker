@@ -2,6 +2,25 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [2.2.0] — 2026-12-01
+
+### Adicionado
+- **Pasta dedicada `macros/` nos arquivos do app + leitura automática:** as macros agora ficam salvas em `macros/` ao lado de `Macker.exe` (e `<raiz>/macros/` em desenvolvimento, com fallback automático para `%APPDATA%\Macker\macros` se o diretório for somente leitura) e são listadas automaticamente na aba Macro (`Macros salvas...`) e no PiP.
+- **Migração automática no boot (`migrate_legacy_macros()`):** copia macros `.macker.json` / `.json` legadas de `%APPDATA%\Macker\macros` para a nova pasta `macros/` sem sobrescrever arquivos existentes.
+- **Monitoramento em tempo real (`QFileSystemWatcher`) + botão "Abrir pasta":** alterações feitas diretamente pelo Windows Explorer em `macros/` atualizam o seletor automaticamente (`[S2]`).
+- **Botão "Ocultar / Mostrar cards" em 1 clique:** recolhe `CAPTURAR` + `REPRODUÇÃO` (persistido em `AppConfig.macro_cards_collapsed`) para maximizar a área da timeline em telas pequenas (`[S1]`).
+- **Gestão rápida de macros salvas:** ações diretas para **Renomear** e **Excluir** macros da pasta `macros/` pela barra superior (`[S3]`).
+- **Reabertura automática da última macro (`AppConfig.last_macro_path`):** o Macker já reabre automaticamente a última macro utilizada ao iniciar (`[S4]`).
+- **Teste automatizado de geometria mínima (`680×480`) no `pytest` (`[S5]`):** valida altura real dos controles, ausência de corte horizontal e zero sobreposição entre toolbar e `QTableView`.
+
+### Alterado
+- **Salvamento simplificado:** removido o botão redundante `Biblioteca`; clicar em **Salvar** grava diretamente na pasta `macros/` usando o nome informado no campo `Nome:` do card `REPRODUÇÃO`.
+- **Proteção no `build_exe.ps1`:** preserva `dist\Macker\macros\` durante rebuilds com PyInstaller e gera o pacote `-Zip` de release limpo (sem macros pessoais).
+
+### Corrigido
+- **Layout mínimo blindado em `680×480`:** criado `FlowContainer` com sincronização de altura real em todas as barras com quebra de linha, adicionada `QScrollArea` à `MacroTab`, alturas mínimas explícitas em inputs/tabela (`>= 180 px`) e `wordWrap` no resumo da timeline.
+- **Polimento visual dos controles:** checkmark branco nítido em `QCheckBox::indicator:checked`, seta/chevron + padding direito em `QComboBox` e setas sutis em `QSpinBox`/`QDoubleSpinBox` gerados via PNG nativo sem depender de `QtSvg` (`[S3]`).
+
 ## [2.1.0] — 2026-12-01
 
 ### Adicionado

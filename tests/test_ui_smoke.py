@@ -1,4 +1,4 @@
-"""Smoke tests headless (offscreen) da interface PySide6 v2.1 (adaptativa, PiP, Live Feed)."""
+"""Smoke tests headless (offscreen) da interface PySide6 v2.2 (geometria 680x480, macros/, PiP)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QItemSelectionModel
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QItemSelectionModel, QPoint, QRect
+from PySide6.QtWidgets import QApplication, QWidget
 
+from macker.core.library import save_macro_to_library
 from macker.core.recorder import LiveKeyHold, LiveRecordingSnapshot
 from macker.models import (
     AutoClickerConfig,
@@ -33,13 +34,20 @@ def qt_app():
     return app
 
 
+def _rect_in(widget: QWidget, ancestor: QWidget) -> QRect:
+    top_left = widget.mapTo(ancestor, QPoint(0, 0))
+    return QRect(top_left, widget.size())
+
+
 def test_main_window_v2_1_adaptive_layout_pip_incremental_live_and_presets(
     qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg_file = tmp_path / "config.json"
     lib_dir = tmp_path / "macros"
+    legacy_dir = tmp_path / "legacy_macros"
     monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
     monkeypatch.setattr("macker.core.library.get_default_macros_dir", lambda: lib_dir)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
 
     assert not load_app_icon().isNull()
 
@@ -202,3 +210,178 @@ def test_main_window_v2_1_adaptive_layout_pip_incremental_live_and_presets(
     finally:
         win.shutdown()
         win.close()
+
+
+def test_v2_2_minimum_resolution_geometry_no_overlap(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[S5] Garante em 680x480 zero sobreposição e nenhum controle achatado abaixo do sizeHint."""
+    cfg_file = tmp_path / "config.json"
+    lib_dir = tmp_path / "macros"
+    legacy_dir = tmp_path / "legacy_macros"
+    monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
+    monkeypatch.setattr("macker.core.library.get_default_macros_dir", lambda: lib_dir)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
+
+    win = MainWindow(enable_hooks=False)
+    try:
+        mt = win._macro_tab
+        assert not hasattr(mt, "_save_lib_btn")
+        assert mt._library_combo.itemText(0) == "Macros salvas..."
+
+        win.show()
+        win.resize(680, 480)
+        for _ in range(4):
+            qt_app.processEvents()
+
+        # Nenhum controle crítico pode ficar menor que o sizeHint vertical
+        checked_widgets = (
+            mt._record_btn,
+            mt._play_btn,
+            mt._library_combo,
+            mt._rename_macro_btn,
+            mt._delete_macro_btn,
+            mt._open_folder_btn,
+            mt._new_btn,
+            mt._open_btn,
+            mt._save_btn,
+            mt._toggle_cards_btn,
+            mt._cb_keyboard,
+            mt._cb_mouse_buttons,
+            mt._cb_mouse_move,
+            mt._throttle_spin,
+            mt._name_edit,
+            mt._speed_spin,
+            mt._repeat_spin,
+            mt._infinity_btn,
+            mt._cycle_delay_spin,
+            mt._add_key_btn,
+            mt._edit_key_btn,
+            mt._remove_all_key_btn,
+            mt._delete_btn,
+            mt._search_edit,
+            mt._cb_keyboard_only,
+        )
+        for widget in checked_widgets:
+            assert widget.height() >= widget.sizeHint().height(), (
+                f"Widget achatado em 680x480: {widget} "
+                f"({widget.height()} < {widget.sizeHint().height()})"
+            )
+
+        assert mt._table.height() >= 180
+        scroll_body = mt._scroll.widget()
+        assert scroll_body is not None
+        assert scroll_body.width() <= mt._scroll.viewport().width()
+
+        # Toolbar da timeline não pode sobrepor a tabela
+        tl_parent = mt._toolbar_host.parentWidget()
+        assert tl_parent is not None
+        tb_rect = _rect_in(mt._toolbar_host, tl_parent)
+        tbl_rect = _rect_in(mt._table, tl_parent)
+        assert not tb_rect.intersects(tbl_rect)
+        assert tb_rect.bottom() < tbl_rect.top()
+
+        # Cabeçalho principal não pode sobrepor a pilha de páginas
+        central = win.centralWidget()
+        assert central is not None
+        hdr_rect = _rect_in(win._header_host, central)
+        stk_rect = _rect_in(win._stack, central)
+        assert not hdr_rect.intersects(stk_rect)
+        assert hdr_rect.bottom() < stk_rect.top()
+
+        # Troca dinâmica de texto (contagem regressiva) mantém barra sem invadir cards
+        mt.set_runtime_state(
+            recording=False,
+            playback_state="idle",
+            countdown_kind="record",
+            countdown_left=3,
+        )
+        for _ in range(3):
+            qt_app.processEvents()
+        body = mt._scroll.widget()
+        assert body is not None
+        top_rect = _rect_in(mt._top_bar_host, body)
+        cards_rect = _rect_in(mt._cards_container, body)
+        assert not top_rect.intersects(cards_rect)
+        assert top_rect.bottom() < cards_rect.top()
+
+        # [S1] Recolher cards esconde Capturar + Reprodução e atualiza config
+        mt.set_cards_collapsed(True, emit=True)
+        qt_app.processEvents()
+        assert mt._cards_container.isHidden() is True
+        assert win._config.macro_cards_collapsed is True
+
+        mt.set_cards_collapsed(False, emit=True)
+        qt_app.processEvents()
+        assert mt._cards_container.isHidden() is False
+        assert win._config.macro_cards_collapsed is False
+
+        win._editor.mark_saved()
+    finally:
+        win.shutdown()
+        win.close()
+
+
+def test_v2_2_macros_folder_migration_save_by_name_and_reopen(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Valida migração automática de macros legadas, Salvar pelo Nome de Reprodução e reabertura [S4]."""
+    cfg_file = tmp_path / "config.json"
+    lib_dir = tmp_path / "macros"
+    legacy_dir = tmp_path / "legacy_macros"
+    legacy_dir.mkdir()
+
+    # Macro legada simulando %APPDATA%\Macker\macros\JogarComidaClubex.macker.json
+    legacy_doc = MacroDocument(
+        name="JogarComidaClubex",
+        keyboard_actions=[
+            KeyboardAction(
+                id="kb-leg", vk_code=0x45, scan_code=18, key_name="E", start_ms=0, duration_ms=120
+            )
+        ],
+    )
+    save_macro_to_library(legacy_doc, directory=legacy_dir)
+
+    monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
+    monkeypatch.setattr("macker.core.library.get_default_macros_dir", lambda: lib_dir)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
+
+    win1 = MainWindow(enable_hooks=False)
+    try:
+        # 1. Migração automática no boot + leitura no combo e no PiP
+        assert (lib_dir / "JogarComidaClubex.macker.json").exists()
+        combo_items = [
+            win1._macro_tab._library_combo.itemText(i)
+            for i in range(win1._macro_tab._library_combo.count())
+        ]
+        assert "JogarComidaClubex" in combo_items
+
+        # 2. Carrega da pasta, altera o Nome em REPRODUÇÃO e clica Salvar
+        win1._on_load_from_library(str(lib_dir / "JogarComidaClubex.macker.json"))
+        assert win1._editor.document.name == "JogarComidaClubex"
+
+        win1._macro_tab._name_edit.setText("Farm Clubex v2")
+        win1._on_save_macro()
+
+        expected_saved = lib_dir / "Farm Clubex v2.macker.json"
+        assert expected_saved.exists()
+        assert win1._current_macro_path == expected_saved
+        assert win1._config.last_macro_path == str(expected_saved)
+
+        # Recolhe cards para testar persistência junto com last_macro_path
+        win1._macro_tab.set_cards_collapsed(True, emit=True)
+    finally:
+        win1.shutdown()
+        win1.close()
+
+    # 3. Nova sessão reabre automaticamente "Farm Clubex v2" [S4] e estado recolhido [S1]
+    win2 = MainWindow(enable_hooks=False)
+    try:
+        assert win2._editor.document.name == "Farm Clubex v2"
+        assert win2._current_macro_path == lib_dir / "Farm Clubex v2.macker.json"
+        assert win2._macro_tab.is_cards_collapsed() is True
+        assert win2._macro_tab._rename_macro_btn.isEnabled() is True
+        assert win2._macro_tab._delete_macro_btn.isEnabled() is True
+    finally:
+        win2.shutdown()
+        win2.close()
