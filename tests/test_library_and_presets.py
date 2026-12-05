@@ -8,6 +8,7 @@ import pytest
 
 from macker.core.library import (
     delete_library_macro,
+    duplicate_library_macro,
     get_default_macros_dir,
     list_library_macros,
     load_macro_from_library,
@@ -18,12 +19,14 @@ from macker.core.library import (
 )
 from macker.core.storage import load_config, save_config
 from macker.models import (
+    VALID_THEMES,
     AppConfig,
     AutoClickerConfig,
     AutoClickerPreset,
     KeyboardAction,
     MacroDocument,
 )
+from macker.ui.theme import THEMES, build_stylesheet, get_tokens, is_dark_theme
 
 
 def test_macro_library_save_list_load_rename_and_delete(tmp_path: Path) -> None:
@@ -130,3 +133,52 @@ def test_config_v2_2_presets_pip_and_flags_roundtrip(tmp_path: Path) -> None:
         ("Farm 50ms", "left", "single"),
         ("Segurar Direito", "right", "hold"),
     ]
+
+
+def test_duplicate_library_macro_creates_incremental_copies_without_overwriting(
+    tmp_path: Path,
+) -> None:
+    doc = MacroDocument(
+        name="TreinarNoClubex",
+        keyboard_actions=[
+            KeyboardAction(
+                id="kb-1", vk_code=0x45, scan_code=18, key_name="E", start_ms=0, duration_ms=100
+            )
+        ],
+    )
+    original_path = save_macro_to_library(doc, directory=tmp_path)
+
+    copy1_path = duplicate_library_macro(original_path)
+    copy2_path = duplicate_library_macro(original_path)
+
+    assert copy1_path.name == "TreinarNoClubex (Cópia).macker.json"
+    assert copy2_path.name == "TreinarNoClubex (Cópia 2).macker.json"
+    assert original_path.exists()
+    assert load_macro_from_library(original_path).name == "TreinarNoClubex"
+    assert load_macro_from_library(copy1_path).name == "TreinarNoClubex (Cópia)"
+    assert load_macro_from_library(copy2_path).name == "TreinarNoClubex (Cópia 2)"
+    assert len(load_macro_from_library(copy1_path).keyboard_actions) == 1
+
+    with pytest.raises(FileNotFoundError):
+        duplicate_library_macro(tmp_path / "inexistente.macker.json")
+
+
+def test_all_eight_themes_roundtrip_and_invalid_fallback(tmp_path: Path) -> None:
+    assert len(VALID_THEMES) == 8
+    assert set(THEMES.keys()) == set(VALID_THEMES)
+
+    base_keys = set(get_tokens("dark").keys())
+    assert "accent_fg" in base_keys
+    for theme_id in VALID_THEMES:
+        spec = THEMES[theme_id]
+        assert set(spec.tokens.keys()) == base_keys
+        assert is_dark_theme(theme_id) is (theme_id != "light")
+
+        cfg_path = tmp_path / f"cfg_{theme_id}.json"
+        save_config(AppConfig(theme=theme_id), cfg_path)
+        assert load_config(cfg_path).theme == theme_id
+        qss = build_stylesheet(theme_id)
+        assert spec.tokens["accent"] in qss
+
+    fallback = AppConfig.from_dict({"theme": "tema_desconhecido"})
+    assert fallback.theme == "dark"

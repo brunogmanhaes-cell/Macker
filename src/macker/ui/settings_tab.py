@@ -8,7 +8,6 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -25,7 +24,8 @@ from macker.core.hotkeys import GlobalHotkeyManager
 from macker.models import AppConfig, HotkeyBinding, HotkeyConfig
 from macker.native.win32_types import is_modifier_vk, is_running_as_admin
 from macker.ui.flow_layout import FlowContainer
-from macker.ui.theme import ThemeName, get_tokens, make_icon
+from macker.ui.stable_combo import StableComboBox
+from macker.ui.theme import ThemeName, get_tokens, list_themes, make_icon, normalize_theme
 
 
 class _HotkeyCaptureButton(QPushButton):
@@ -193,9 +193,9 @@ class SettingsTab(QWidget):
         tb_lay.setSpacing(8)
         tlbl = QLabel("Tema")
         tlbl.setObjectName("mutedLabel")
-        self._theme_combo = QComboBox()
-        self._theme_combo.addItem("Grafite Escuro", "dark")
-        self._theme_combo.addItem("Claro", "light")
+        self._theme_combo = StableComboBox()
+        for spec in list_themes():
+            self._theme_combo.addItem(spec.label, spec.id)
         self._theme_combo.currentIndexChanged.connect(self._on_theme_selected)
         tb_lay.addWidget(tlbl)
         tb_lay.addWidget(self._theme_combo)
@@ -340,7 +340,7 @@ class SettingsTab(QWidget):
         cnt_lay.setSpacing(8)
         clbl = QLabel("Contagem")
         clbl.setObjectName("mutedLabel")
-        self._countdown_combo = QComboBox()
+        self._countdown_combo = StableComboBox()
         self._countdown_combo.addItem("Desligada", 0)
         self._countdown_combo.addItem("3 s", 3)
         self._countdown_combo.addItem("5 s", 5)
@@ -422,7 +422,7 @@ class SettingsTab(QWidget):
 
     def get_options(self) -> dict[str, object]:
         return {
-            "theme": self._theme_combo.currentData() or "dark",
+            "theme": normalize_theme(self._theme_combo.currentData()),
             "pip_opacity": int(self._pip_opacity_slider.value()),
             "pip_auto_fade": self._cb_pip_fade.isChecked(),
             "pip_focus_target_on_start": self._cb_pip_focus.isChecked(),
@@ -438,7 +438,7 @@ class SettingsTab(QWidget):
         self.options_changed.emit()
 
     def _on_theme_selected(self) -> None:
-        theme = str(self._theme_combo.currentData() or "dark")
+        theme = normalize_theme(str(self._theme_combo.currentData() or "dark"))
         self.theme_changed.emit(theme)
         self.options_changed.emit()
 

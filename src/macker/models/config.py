@@ -13,8 +13,29 @@ AutoClickerType = Literal["single", "double", "hold"]
 RepeatMode = Literal["infinite", "count"]
 PositionMode = Literal["current", "fixed"]
 TargetMode = Literal["any", "window"]
-ThemeMode = Literal["dark", "light"]
+ThemeMode = Literal[
+    "dark",
+    "light",
+    "midnight",
+    "amethyst",
+    "emerald",
+    "rose",
+    "obsidian_amber",
+    "nord",
+]
+VALID_THEMES: tuple[ThemeMode, ...] = (
+    "dark",
+    "light",
+    "midnight",
+    "amethyst",
+    "emerald",
+    "rose",
+    "obsidian_amber",
+    "nord",
+)
 PipMode = Literal["macro", "autoclicker"]
+
+MIN_AUTOCLICKER_INTERVAL_MS = 10
 
 
 @dataclass
@@ -244,17 +265,26 @@ class AutoClickerConfig:
         self.position_jitter_px = max(0, min(100, int(self.position_jitter_px)))
 
     @property
-    def base_interval_ms(self) -> int:
-        total = (
+    def raw_interval_ms(self) -> int:
+        return (
             ((self.hours * 3600) + (self.minutes * 60) + self.seconds) * 1000
             + self.milliseconds
         )
-        return max(1, total)
+
+    @property
+    def is_interval_clamped(self) -> bool:
+        return self.raw_interval_ms < MIN_AUTOCLICKER_INTERVAL_MS
+
+    @property
+    def base_interval_ms(self) -> int:
+        return max(MIN_AUTOCLICKER_INTERVAL_MS, self.raw_interval_ms)
 
     def summary_label(self) -> str:
         btn = self.button.capitalize()
         if self.click_type == "hold":
             return f"{btn} • Segurar"
+        if self.is_interval_clamped:
+            return f"{btn} • {self.base_interval_ms} ms (mín.)"
         return f"{btn} • {self.base_interval_ms} ms"
 
     def to_dict(self) -> dict[str, Any]:
@@ -347,7 +377,7 @@ class AppConfig:
     macro_cards_collapsed: bool = False
 
     def __post_init__(self) -> None:
-        if self.theme not in ("dark", "light"):
+        if self.theme not in VALID_THEMES:
             self.theme = "dark"
         if self.pip_last_mode not in ("macro", "autoclicker"):
             self.pip_last_mode = "macro"

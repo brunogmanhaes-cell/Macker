@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from macker.core.editor import TimelineItem
 from macker.core.recorder import LiveRecordingSnapshot
-from macker.ui.theme import ThemeName, get_tokens
+from macker.ui.theme import ThemeName, get_tokens, normalize_theme
 
 ROLE_TIMELINE_ITEM = Qt.ItemDataRole.UserRole + 1
 ROLE_TOTAL_DURATION = Qt.ItemDataRole.UserRole + 2
@@ -23,12 +23,12 @@ class TimelineTableModel(QAbstractTableModel):
         super().__init__(parent)
         self._items: list[TimelineItem] = []
         self._total_duration_ms: int = 1
-        self._theme: ThemeName = theme
+        self._theme: ThemeName = normalize_theme(theme)
         self._reset_count = 0
         self._incremental_updates = 0
 
     def set_theme(self, theme: ThemeName) -> None:
-        self._theme = theme
+        self._theme = normalize_theme(theme)
         if self._items:
             top_left = self.index(0, 0)
             bottom_right = self.index(len(self._items) - 1, len(self.HEADERS) - 1)
@@ -266,10 +266,10 @@ class TimelineBarDelegate(QStyledItemDelegate):
 
     def __init__(self, theme: ThemeName = "dark", parent=None) -> None:
         super().__init__(parent)
-        self._theme: ThemeName = theme
+        self._theme: ThemeName = normalize_theme(theme)
 
     def set_theme(self, theme: ThemeName) -> None:
-        self._theme = theme
+        self._theme = normalize_theme(theme)
 
     def paint(
         self,

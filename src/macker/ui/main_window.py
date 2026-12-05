@@ -38,6 +38,7 @@ from macker.core import (
     MacroRecorderService,
     PlaybackState,
     delete_library_macro,
+    duplicate_library_macro,
     ensure_macros_dir,
     list_library_macros,
     load_config,
@@ -73,12 +74,15 @@ from macker.ui.macro_tab import MacroTab
 from macker.ui.mini_pip_window import MiniPipWindow
 from macker.ui.position_picker_overlay import PositionPickerOverlay
 from macker.ui.settings_tab import SettingsTab
+from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import (
     ThemeName,
     build_stylesheet,
     get_tokens,
+    is_dark_theme,
     load_app_icon,
     make_icon,
+    normalize_theme,
 )
 
 _logger = logging.getLogger(__name__)
@@ -111,7 +115,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._enable_hooks = enable_hooks
         self._config: AppConfig = load_config()
-        self._theme: ThemeName = self._config.theme
+        self._theme: ThemeName = normalize_theme(self._config.theme)
         self._current_macro_path: Path | None = None
         self._force_quit = False
 
@@ -119,6 +123,7 @@ class MainWindow(QMainWindow):
         self._countdown_left = 0
         self._visible_windows: list[WindowInfo] = []
         self._library_entries: list[LibraryMacroEntry] = []
+        self._pending_target_refresh: bool | None = None
 
         self._rail_user_override: bool | None = None
         self._rail_compact = False
@@ -186,7 +191,7 @@ class MainWindow(QMainWindow):
         self._macros_watch_debounce.timeout.connect(self._refresh_macro_library)
 
         # Overlays e PiP contextual
-        self._hud = LiveHudOverlay()
+        self._hud = LiveHudOverlay(theme=self._theme)
         self._pip = MiniPipWindow(theme=self._theme)
         self._picker_overlay = PositionPickerOverlay()
         self._picker_overlay.position_picked.connect(self._on_position_picked)
@@ -305,7 +310,7 @@ class MainWindow(QMainWindow):
             "Foco Seguro: pausa automaticamente se a janela alvo perder o foco."
         )
 
-        self._target_combo = QComboBox()
+        self._target_combo = StableComboBox()
         self._target_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -317,6 +322,7 @@ class MainWindow(QMainWindow):
             "Escolha uma janela específica para pausar automaticamente ao dar Alt+Tab."
         )
         self._target_combo.currentIndexChanged.connect(self._on_target_window_changed)
+        self._target_combo.popup_hidden.connect(self._schedule_pending_target_refresh)
 
         self._refresh_win_btn = QPushButton()
         self._refresh_win_btn.setObjectName("iconToolBtn")
@@ -416,6 +422,7 @@ class MainWindow(QMainWindow):
         self._macro_tab.open_macro_requested.connect(self._on_open_macro)
         self._macro_tab.save_macro_requested.connect(self._on_save_macro)
         self._macro_tab.library_macro_selected.connect(self._on_load_from_library)
+        self._macro_tab.duplicate_macro_requested.connect(self._on_duplicate_library_macro)
         self._macro_tab.rename_macro_requested.connect(self._on_rename_library_macro)
         self._macro_tab.delete_macro_requested.connect(self._on_delete_library_macro)
         self._macro_tab.open_macros_folder_requested.connect(self._on_open_macros_folder)
@@ -604,7 +611,7 @@ class MainWindow(QMainWindow):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
         if was_visible:
             self.show()
-        apply_titlebar_theme(int(self.winId()), dark=(self._theme == "dark"))
+        apply_titlebar_theme(int(self.winId()), dark=is_dark_theme(self._theme))
         self._update_header_icons()
 
     # --- Tema & Ícones ---
@@ -618,11 +625,12 @@ class MainWindow(QMainWindow):
         self._pin_btn.setIcon(make_icon("pin", pin_color, 14))
 
     def _apply_theme(self, theme: ThemeName) -> None:
+        theme = normalize_theme(theme)
         self._theme = theme
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(build_stylesheet(theme))
-        apply_titlebar_theme(int(self.winId()), dark=(theme == "dark"))
+        apply_titlebar_theme(int(self.winId()), dark=is_dark_theme(theme))
 
         self._update_header_icons()
         self._update_nav_icons()
@@ -630,6 +638,7 @@ class MainWindow(QMainWindow):
         self._clicker_tab.apply_theme(theme)
         self._settings_tab.apply_theme(theme)
         self._pip.apply_theme(theme)
+        self._hud.apply_theme(theme)
 
     def _apply_loaded_config(self) -> None:
         self._macro_tab.set_capture_filters(self._config.capture_filters)
@@ -740,6 +749,14 @@ class MainWindow(QMainWindow):
     def _on_load_from_library(self, path_str: str) -> None:
         if self._is_any_operation_active():
             return
+        target_path = Path(path_str)
+        if self._current_macro_path is not None and not self._editor.is_dirty:
+            try:
+                if self._current_macro_path.resolve() == target_path.resolve():
+                    return
+            except OSError:
+                if str(self._current_macro_path).lower() == str(target_path).lower():
+                    return
         if not self._confirm_discard_unsaved():
             self._refresh_macro_library()
             return
@@ -748,7 +765,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Erro ao abrir macro", str(exc))
             return
-        self._current_macro_path = Path(path_str)
+        self._current_macro_path = target_path
         self._config.last_macro_path = str(self._current_macro_path)
         self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
@@ -756,6 +773,21 @@ class MainWindow(QMainWindow):
         self._refresh_macro_library()
         self._schedule_config_save()
         self.statusBar().showMessage(f"Macro carregada: {doc.name}", 4000)
+
+    def _on_duplicate_library_macro(self, path_str: str) -> None:
+        if self._is_any_operation_active():
+            return
+        src_path = Path(path_str)
+        if not src_path.exists():
+            self._refresh_macro_library()
+            return
+        try:
+            new_path = duplicate_library_macro(src_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao duplicar macro", str(exc))
+            return
+        self._refresh_macro_library()
+        self.statusBar().showMessage(f"Cópia criada: {new_path.name}", 4000)
 
     def _on_rename_library_macro(self, path_str: str) -> None:
         if self._is_any_operation_active():
@@ -844,7 +876,22 @@ class MainWindow(QMainWindow):
 
     # --- Seletor de Janela Alvo (Foco Seguro) ---
 
+    def _schedule_pending_target_refresh(self) -> None:
+        if self._pending_target_refresh is not None:
+            QTimer.singleShot(0, self._flush_pending_target_refresh)
+
+    def _flush_pending_target_refresh(self) -> None:
+        if self._pending_target_refresh is None or self._target_combo.is_popup_open():
+            return
+        preserve = self._pending_target_refresh
+        self._pending_target_refresh = None
+        self._refresh_target_windows(preserve_saved=preserve)
+
     def _refresh_target_windows(self, *, preserve_saved: bool = True) -> None:
+        if self._target_combo.is_popup_open():
+            self._pending_target_refresh = preserve_saved
+            return
+        self._pending_target_refresh = None
         saved = self._config.target_window
         self._visible_windows = list_visible_windows(exclude_pid=os.getpid())
 
@@ -1381,7 +1428,7 @@ class MainWindow(QMainWindow):
         self._schedule_config_save()
 
     def _on_theme_changed(self, theme_str: str) -> None:
-        theme: ThemeName = "light" if theme_str == "light" else "dark"
+        theme = normalize_theme(theme_str)
         self._config.theme = theme
         self._apply_theme(theme)
 

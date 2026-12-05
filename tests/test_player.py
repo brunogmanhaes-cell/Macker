@@ -10,13 +10,27 @@ import time
 from macker.core.autoclicker import AutoClickerService
 from macker.core.player import MacroPlayerService, build_schedule
 from macker.models import (
+    MIN_AUTOCLICKER_INTERVAL_MS,
     AutoClickerConfig,
     KeyboardAction,
     MacroDocument,
     MouseEvent,
     TargetWindowConfig,
 )
-from macker.native.win32_types import INPUT
+from macker.native.win32_input import Win32InputSimulator
+from macker.native.win32_types import (
+    INPUT,
+    INPUT_MOUSE,
+    MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK,
+    SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+)
 
 
 class MockInputBackend:
@@ -257,3 +271,162 @@ def test_autoclicker_safe_focus_releases_hold_button_and_resumes() -> None:
     assert svc.state == "idle"
     assert backend.calls.count(("mouse_down", "middle", None, None)) >= 2
     assert backend.calls[-1] == ("mouse_up", "middle", None, None)
+
+
+def test_autoclicker_10ms_floor_preserves_raw_input_and_clamps_jitter() -> None:
+    assert MIN_AUTOCLICKER_INTERVAL_MS == 10
+
+    cfg_zero = AutoClickerConfig(milliseconds=0)
+    assert cfg_zero.milliseconds == 0
+    assert cfg_zero.raw_interval_ms == 0
+    assert cfg_zero.is_interval_clamped is True
+    assert cfg_zero.base_interval_ms == 10
+    assert "(mín.)" in cfg_zero.summary_label()
+
+    cfg_five = AutoClickerConfig(milliseconds=5, jitter_ms=8)
+    assert cfg_five.milliseconds == 5
+    assert cfg_five.raw_interval_ms == 5
+    assert cfg_five.is_interval_clamped is True
+    assert cfg_five.base_interval_ms == 10
+
+    cfg_ten = AutoClickerConfig(milliseconds=10)
+    assert cfg_ten.raw_interval_ms == 10
+    assert cfg_ten.is_interval_clamped is False
+    assert cfg_ten.base_interval_ms == 10
+
+    backend = MockInputBackend()
+    now = 0.0
+    wait_targets: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    def fake_wait(target: float, _stop_ev: threading.Event | None) -> bool:
+        nonlocal now
+        wait_targets.append(target - now)
+        now = max(now, target)
+        return True
+
+    svc = AutoClickerService(
+        input_backend=backend,
+        clock=fake_clock,
+        wait_fn=fake_wait,
+        rng=random.Random(1),
+        use_high_res_timer=False,
+    )
+    for _ in range(25):
+        assert svc._next_interval_seconds(cfg_five) >= 0.010
+
+    count = svc.run_blocking(
+        AutoClickerConfig(
+            button="left",
+            click_type="single",
+            milliseconds=0,
+            jitter_ms=5,
+            click_hold_ms=0,
+            repeat_mode="count",
+            repeat_count=4,
+        )
+    )
+    assert count == 4
+    assert len(wait_targets) == 3
+    assert all(delta >= 0.010 - 1e-9 for delta in wait_targets)
+
+
+class BatchCapableMockBackend(MockInputBackend):
+    def mouse_click(
+        self, button: str, x: int | None = None, y: int | None = None
+    ) -> None:
+        self.calls.append(("mouse_click", button, x, y))
+
+
+def test_autoclicker_batch_sendinput_when_hold_zero_and_kernel_wait(monkeypatch) -> None:
+    now = 0.0
+
+    def fake_clock() -> float:
+        return now
+
+    def fake_wait(target: float, _stop_ev: threading.Event | None) -> bool:
+        nonlocal now
+        now = max(now, target)
+        return True
+
+    batch_backend = BatchCapableMockBackend()
+    svc_zero = AutoClickerService(
+        input_backend=batch_backend,
+        clock=fake_clock,
+        wait_fn=fake_wait,
+        use_high_res_timer=False,
+    )
+    svc_zero.run_blocking(
+        AutoClickerConfig(
+            button="left",
+            click_type="single",
+            milliseconds=15,
+            click_hold_ms=0,
+            repeat_mode="count",
+            repeat_count=2,
+            position_mode="fixed",
+            fixed_x=100,
+            fixed_y=200,
+        )
+    )
+    assert batch_backend.calls == [
+        ("mouse_click", "left", 100, 200),
+        ("mouse_click", "left", 100, 200),
+    ]
+
+    hold_backend = BatchCapableMockBackend()
+    svc_hold = AutoClickerService(
+        input_backend=hold_backend,
+        clock=fake_clock,
+        wait_fn=fake_wait,
+        use_high_res_timer=False,
+    )
+    svc_hold.run_blocking(
+        AutoClickerConfig(
+            button="right",
+            click_type="single",
+            milliseconds=20,
+            click_hold_ms=5,
+            repeat_mode="count",
+            repeat_count=1,
+        )
+    )
+    assert hold_backend.calls == [
+        ("mouse_down", "right", None, None),
+        ("mouse_up", "right", None, None),
+    ]
+
+    # Valida Win32InputSimulator.mouse_click montando lote em uma única chamada _send_batch
+    sent_batches: list[list[INPUT]] = []
+    metrics = {
+        SM_XVIRTUALSCREEN: 0,
+        SM_YVIRTUALSCREEN: 0,
+        SM_CXVIRTUALSCREEN: 1920,
+        SM_CYVIRTUALSCREEN: 1080,
+    }
+    monkeypatch.setattr(
+        "macker.native.win32_input.user32.GetSystemMetrics", lambda idx: metrics[idx]
+    )
+    monkeypatch.setattr(
+        "macker.native.win32_input.Win32InputSimulator._send_batch",
+        staticmethod(lambda items: sent_batches.append(list(items))),
+    )
+
+    sim = Win32InputSimulator()
+    sim.mouse_click("left")
+    sim.mouse_click("left", 500, 300)
+
+    assert len(sent_batches) == 2
+    assert len(sent_batches[0]) == 2
+    assert all(inp.type == INPUT_MOUSE for inp in sent_batches[0])
+    assert sent_batches[0][0].union.mi.dwFlags == MOUSEEVENTF_LEFTDOWN
+    assert sent_batches[0][1].union.mi.dwFlags == MOUSEEVENTF_LEFTUP
+
+    assert len(sent_batches[1]) == 3
+    assert sent_batches[1][0].union.mi.dwFlags == (
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+    )
+    assert sent_batches[1][1].union.mi.dwFlags == MOUSEEVENTF_LEFTDOWN
+    assert sent_batches[1][2].union.mi.dwFlags == MOUSEEVENTF_LEFTUP

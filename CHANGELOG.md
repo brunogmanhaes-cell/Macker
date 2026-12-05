@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [2.3.0] — 2026-12-05
+
+### Adicionado
+- **8 temas visuais modernos de alto contraste (`ui/theme.py`):** registro extensível `THEMES` com `is_dark_theme()`, barra de título nativa sincronizada via `dwmapi` e token `accent_fg` em todas as paletas: **Grafite Escuro**, **Claro**, **Meia-Noite**, **Ametista**, **Esmeralda**, **Rosé Pine**, **Obsidiana Âmbar** e **Nord Ártico**.
+- **Botão "Duplicar macro" em 1 clique (`[S5]`):** ação direta na barra superior de `Macros salvas...` (`duplicate_library_macro()`) para criar cópias incrementais (`(Cópia)`, `(Cópia 2)`) sem sobrescrever a original.
+- **Limitador real de `10 ms` no Auto Clicker com explicação no hover:** `MIN_AUTOCLICKER_INTERVAL_MS = 10` em execução (incluindo `jitter_ms`), mantendo o valor digitado pelo usuário nos campos, exibindo `10 ms (mínimo)  •  ~100.0/s` com destaque visual e tooltip detalhado na aba Auto Clicker e no PiP.
+- **Motor do Auto Clicker ultra-leve (`[S2]`):** espera 100% via kernel (`wait_until(..., spin_window_s=0.0)`) sem *spin-wait* e envio em lote (`Win32InputSimulator.mouse_click()`) em uma única chamada `SendInput` quando `click_hold_ms == 0`.
+
+### Alterado
+- **Executável único simplificado em `app\Macker.exe` (`--onefile`):** `build_exe.ps1` agora gera por padrão um único `Macker.exe` na pasta limpa `app\` acompanhado apenas de `app\macros\`, consolidando e preservando automaticamente macros salvas existentes (`[S4]`) e gerando `.zip` de release limpo (sem macros pessoais). Pasta `app/` adicionada ao `.gitignore`.
+
+### Corrigido
+- **Bug de rolagem ao trocar de macro (`StableComboBox`):** criado `StableComboBox` com `QListView` dedicado (`autoScroll=False`, `ScrollPerPixel`, `UI_AnimateCombo=False` e bloqueio de `wheelEvent` quando o popup está fechado), adiamento seguro de `refresh` enquanto o popup estiver aberto, eliminação da entrada duplicada no dropdown do PiP e proteção contra arrasto da janela PiP ao clicar em combos/botões.
+
 ## [2.2.0] — 2026-12-01
 
 ### Adicionado

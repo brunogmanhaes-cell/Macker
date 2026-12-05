@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "macker"
-version = "2.2.0"
+version = "2.3.0"
 description = "Macro Recorder e Auto Clicker nativo para Windows em Python com PySide6 e Win32 ctypes."
 readme = "README.md"
 requires-python = ">=3.11"

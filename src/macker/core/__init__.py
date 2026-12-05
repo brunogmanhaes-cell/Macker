@@ -11,6 +11,7 @@ from .hotkeys import GlobalHotkeyManager
 from .library import (
     LibraryMacroEntry,
     delete_library_macro,
+    duplicate_library_macro,
     ensure_macros_dir,
     get_app_base_dir,
     get_default_macros_dir,
@@ -51,6 +52,7 @@ __all__ = [
     "TimelineItem",
     "build_schedule",
     "delete_library_macro",
+    "duplicate_library_macro",
     "ensure_macros_dir",
     "get_app_base_dir",
     "get_default_config_path",

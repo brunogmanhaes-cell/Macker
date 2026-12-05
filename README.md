@@ -11,11 +11,12 @@
   - **Filtros na origem:** habilite ou desabilite independentemente **Teclado**, **Cliques/Scroll** e **Movimentos do Mouse** (categorias desmarcadas não são gravadas).
   - **Registro ao vivo (Live Feed incremental):** acompanhe teclas seguradas (`segurando`) e eventos capturados em tempo real na timeline virtualizada (`QTableView`) com barra visual de simultaneidade.
   - **Edição completa restrita ao teclado:** troque a tecla, ajuste início/duração (`ms`), adicione, reordene, desloque em lote (`±ms`), remova todas as ocorrências de uma tecla, apare a espera inicial e use `Ctrl+Z` / `Ctrl+Y`. Eventos de mouse permanecem estritamente **somente leitura**.
-  - **Pasta dedicada `macros/` com leitura automática:** clique em **Salvar** para gravar diretamente em `macros/<Nome>.macker.json` (usando o nome do card *Reprodução*), alterne entre macros em 1 clique na aba Macro ou no PiP, monitore alterações pelo Windows Explorer em tempo real, renomeie/exclua direto na barra superior e reabra a última macro automaticamente ao iniciar.
+  - **Pasta dedicada `macros/` com leitura automática:** clique em **Salvar** para gravar diretamente em `macros/<Nome>.macker.json` (usando o nome do card *Reprodução*), alterne entre macros em 1 clique na aba Macro ou no PiP, duplique, renomeie ou exclua direto na barra superior, monitore alterações pelo Windows Explorer em tempo real e reabra a última macro automaticamente ao iniciar.
 
-- **Auto Clicker Completo**
+- **Auto Clicker Completo e Ultra-Leve**
   - Botões **`Left`**, **`Middle`** e **`Right`** nos modos **`Simples`**, **`Duplo`** e **`Segurar (Hold)`**.
-  - Intervalo em Horas, Minutos, Segundos e Milissegundos + **Jitter (`± ms`)**, **Duração do clique (`click_hold_ms`)** e **Jitter de posição (`± px`)**.
+  - Intervalo em Horas, Minutos, Segundos e Milissegundos (com limitador de segurança real de **`10 ms` / `~100 cliques/s`** e aviso explicativo no hover), **Jitter (`± ms`)**, **Duração do clique (`click_hold_ms`)** e **Jitter de posição (`± px`)**.
+  - Espera via kernel sem *spin-wait* e envio em lote (`SendInput`) quando `Duração = 0 ms` para uso mínimo de CPU.
   - **Overlay fullscreen com mira** para capturar coordenadas `(X, Y)` sem clicar na janela de baixo.
   - **Presets rápidos** configuráveis e salvos automaticamente.
 
@@ -25,7 +26,7 @@
 - **Modo Foco Seguro + Safety Release**
   - Escolha uma janela alvo (ex.: `Roblox`) para pausar automaticamente com **Safety Release imediato** (soltando todas as teclas/botões) sempre que a janela perder o foco (`Alt+Tab`), retomando ao voltar para ela.
   - **Atalhos globais compostos** (`Ctrl+F1`, `Shift+Esc`, etc.), começando em branco para configuração livre.
-  - Temas **Grafite Escuro** (padrão) e **Claro** com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
+  - **8 temas visuais de alto contraste** (**Grafite Escuro**, **Claro**, **Meia-Noite**, **Ametista**, **Esmeralda**, **Rosé Pine**, **Obsidiana Âmbar** e **Nord Ártico**) com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
 
 ---
 
@@ -58,14 +59,14 @@ python -m venv .venv
 ## Gerar Executável (`Macker.exe`) e Pacote Release (`.zip`)
 
 ```powershell
-# Build portátil em dist\Macker\Macker.exe
+# Build único simplificado em app\Macker.exe + app\macros\
 .\build_exe.ps1
 
-# Build + pacote ZIP e SHA-256 para GitHub Releases
+# Build único + pacote ZIP limpo e SHA-256 para GitHub Releases
 .\build_exe.ps1 -Zip
 
-# Build arquivo único
-.\build_exe.ps1 -OneFile
+# Build em pasta portátil (dist\Macker\Macker.exe)
+.\build_exe.ps1 -OneDir
 
 # Build otimizado com Nuitka (requer pip install nuitka)
 .\build_exe.ps1 -Mode nuitka

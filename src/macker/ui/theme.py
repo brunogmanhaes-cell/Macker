@@ -1,11 +1,11 @@
-"""Design System v2.0: temas Grafite Escuro e Claro, QSS completo e ícones vetoriais."""
+"""Design System v2.3: 8 paletas modernas, QSS completo, contraste adaptativo e ícones vetoriais."""
 
 from __future__ import annotations
 
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -18,79 +18,341 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
-ThemeName = Literal["dark", "light"]
+from macker.models.config import VALID_THEMES, ThemeMode
 
-DARK_TOKENS: dict[str, str] = {
-    "bg_app": "#141416",
-    "bg_rail": "#111113",
-    "bg_surface": "#1C1C20",
-    "bg_elevated": "#232328",
-    "bg_input": "#17171B",
-    "bg_hover": "#2A2A31",
-    "bg_pressed": "#33333C",
-    "border": "#2D2D35",
-    "border_strong": "#3F3F49",
-    "text": "#F4F4F5",
-    "text_muted": "#9A9AA4",
-    "text_disabled": "#5A5A64",
-    "accent": "#3B82F6",
-    "accent_hover": "#2563EB",
-    "accent_soft": "#1D2C45",
-    "danger": "#DC2626",
-    "danger_hover": "#B91C1C",
-    "success": "#16A34A",
-    "success_hover": "#15803D",
-    "warning": "#D97706",
-    "warning_hover": "#B45309",
-    "table_alt": "#18181C",
-    "table_sel": "#25344D",
-    "bar_kb": "#3B82F6",
-    "bar_live": "#EF4444",
-    "bar_mouse": "#52525B",
-    "scrollbar": "#34343D",
-    "scrollbar_hover": "#4B4B57",
+ThemeName = ThemeMode
+
+
+@dataclass(frozen=True, slots=True)
+class ThemeSpec:
+    """Definição completa de uma paleta visual."""
+
+    id: ThemeName
+    label: str
+    is_dark: bool
+    tokens: dict[str, str]
+
+
+THEMES: dict[ThemeName, ThemeSpec] = {
+    "dark": ThemeSpec(
+        id="dark",
+        label="Grafite Escuro",
+        is_dark=True,
+        tokens={
+            "bg_app": "#141416",
+            "bg_rail": "#111113",
+            "bg_surface": "#1C1C20",
+            "bg_elevated": "#232328",
+            "bg_input": "#17171B",
+            "bg_hover": "#2A2A31",
+            "bg_pressed": "#33333C",
+            "border": "#2D2D35",
+            "border_strong": "#3F3F49",
+            "text": "#F4F4F5",
+            "text_muted": "#9A9AA4",
+            "text_disabled": "#5A5A64",
+            "accent": "#3B82F6",
+            "accent_hover": "#2563EB",
+            "accent_soft": "#1D2C45",
+            "accent_fg": "#FFFFFF",
+            "danger": "#DC2626",
+            "danger_hover": "#B91C1C",
+            "success": "#16A34A",
+            "success_hover": "#15803D",
+            "warning": "#D97706",
+            "warning_hover": "#B45309",
+            "table_alt": "#18181C",
+            "table_sel": "#25344D",
+            "bar_kb": "#3B82F6",
+            "bar_live": "#EF4444",
+            "bar_mouse": "#52525B",
+            "scrollbar": "#34343D",
+            "scrollbar_hover": "#4B4B57",
+        },
+    ),
+    "light": ThemeSpec(
+        id="light",
+        label="Claro",
+        is_dark=False,
+        tokens={
+            "bg_app": "#F4F4F6",
+            "bg_rail": "#EBEBEF",
+            "bg_surface": "#FFFFFF",
+            "bg_elevated": "#F8F8FA",
+            "bg_input": "#FFFFFF",
+            "bg_hover": "#E6E6EC",
+            "bg_pressed": "#D8D8E0",
+            "border": "#DCDCE2",
+            "border_strong": "#C4C4CE",
+            "text": "#18181B",
+            "text_muted": "#64646F",
+            "text_disabled": "#A1A1AA",
+            "accent": "#2563EB",
+            "accent_hover": "#1D4ED8",
+            "accent_soft": "#DBEAFE",
+            "accent_fg": "#FFFFFF",
+            "danger": "#DC2626",
+            "danger_hover": "#B91C1C",
+            "success": "#16A34A",
+            "success_hover": "#15803D",
+            "warning": "#D97706",
+            "warning_hover": "#B45309",
+            "table_alt": "#FAFAFC",
+            "table_sel": "#DBEAFE",
+            "bar_kb": "#2563EB",
+            "bar_live": "#DC2626",
+            "bar_mouse": "#A1A1AA",
+            "scrollbar": "#C8C8D2",
+            "scrollbar_hover": "#A6A6B4",
+        },
+    ),
+    "midnight": ThemeSpec(
+        id="midnight",
+        label="Meia-Noite",
+        is_dark=True,
+        tokens={
+            "bg_app": "#0D1117",
+            "bg_rail": "#090D13",
+            "bg_surface": "#161B22",
+            "bg_elevated": "#1F2631",
+            "bg_input": "#0F141B",
+            "bg_hover": "#252D3A",
+            "bg_pressed": "#2F394A",
+            "border": "#262F3D",
+            "border_strong": "#384457",
+            "text": "#E6EDF3",
+            "text_muted": "#8B98A9",
+            "text_disabled": "#525E6E",
+            "accent": "#38BDF8",
+            "accent_hover": "#0EA5E9",
+            "accent_soft": "#162C3D",
+            "accent_fg": "#081421",
+            "danger": "#EF4444",
+            "danger_hover": "#DC2626",
+            "success": "#22C55E",
+            "success_hover": "#16A34A",
+            "warning": "#F59E0B",
+            "warning_hover": "#D97706",
+            "table_alt": "#12171F",
+            "table_sel": "#1C354A",
+            "bar_kb": "#38BDF8",
+            "bar_live": "#F87171",
+            "bar_mouse": "#5C6878",
+            "scrollbar": "#2B3442",
+            "scrollbar_hover": "#414E62",
+        },
+    ),
+    "amethyst": ThemeSpec(
+        id="amethyst",
+        label="Ametista",
+        is_dark=True,
+        tokens={
+            "bg_app": "#14121D",
+            "bg_rail": "#100E18",
+            "bg_surface": "#1E1B2E",
+            "bg_elevated": "#26223A",
+            "bg_input": "#171423",
+            "bg_hover": "#2F2A46",
+            "bg_pressed": "#3A3456",
+            "border": "#302B47",
+            "border_strong": "#443D63",
+            "text": "#F3F1FA",
+            "text_muted": "#A29BBE",
+            "text_disabled": "#615A7C",
+            "accent": "#A78BFA",
+            "accent_hover": "#8B5CF6",
+            "accent_soft": "#2B2248",
+            "accent_fg": "#120F1C",
+            "danger": "#F43F5E",
+            "danger_hover": "#E11D48",
+            "success": "#22C55E",
+            "success_hover": "#16A34A",
+            "warning": "#F59E0B",
+            "warning_hover": "#D97706",
+            "table_alt": "#191627",
+            "table_sel": "#362B5A",
+            "bar_kb": "#A78BFA",
+            "bar_live": "#FB7185",
+            "bar_mouse": "#655E82",
+            "scrollbar": "#363050",
+            "scrollbar_hover": "#4E4670",
+        },
+    ),
+    "emerald": ThemeSpec(
+        id="emerald",
+        label="Esmeralda",
+        is_dark=True,
+        tokens={
+            "bg_app": "#0F1715",
+            "bg_rail": "#0B1210",
+            "bg_surface": "#16221F",
+            "bg_elevated": "#1D2C28",
+            "bg_input": "#111A18",
+            "bg_hover": "#243631",
+            "bg_pressed": "#2D433D",
+            "border": "#243530",
+            "border_strong": "#354D46",
+            "text": "#ECFDF5",
+            "text_muted": "#8DA89F",
+            "text_disabled": "#526961",
+            "accent": "#10B981",
+            "accent_hover": "#059669",
+            "accent_soft": "#14352B",
+            "accent_fg": "#061914",
+            "danger": "#EF4444",
+            "danger_hover": "#DC2626",
+            "success": "#22C55E",
+            "success_hover": "#16A34A",
+            "warning": "#F59E0B",
+            "warning_hover": "#D97706",
+            "table_alt": "#131D1A",
+            "table_sel": "#1A3D32",
+            "bar_kb": "#10B981",
+            "bar_live": "#F87171",
+            "bar_mouse": "#567067",
+            "scrollbar": "#293C36",
+            "scrollbar_hover": "#3D5850",
+        },
+    ),
+    "rose": ThemeSpec(
+        id="rose",
+        label="Rosé Pine",
+        is_dark=True,
+        tokens={
+            "bg_app": "#191724",
+            "bg_rail": "#14121E",
+            "bg_surface": "#232136",
+            "bg_elevated": "#2A273F",
+            "bg_input": "#1D1B2B",
+            "bg_hover": "#34304D",
+            "bg_pressed": "#3F3A5C",
+            "border": "#332F4A",
+            "border_strong": "#494366",
+            "text": "#E0DEF4",
+            "text_muted": "#9E9AB8",
+            "text_disabled": "#625E7C",
+            "accent": "#EB6F92",
+            "accent_hover": "#E0527B",
+            "accent_soft": "#3D2437",
+            "accent_fg": "#191724",
+            "danger": "#F43F5E",
+            "danger_hover": "#E11D48",
+            "success": "#16A34A",
+            "success_hover": "#15803D",
+            "warning": "#D97706",
+            "warning_hover": "#B45309",
+            "table_alt": "#1E1C2E",
+            "table_sel": "#442B42",
+            "bar_kb": "#EB6F92",
+            "bar_live": "#FB7185",
+            "bar_mouse": "#6E6A86",
+            "scrollbar": "#3A3654",
+            "scrollbar_hover": "#524D73",
+        },
+    ),
+    "obsidian_amber": ThemeSpec(
+        id="obsidian_amber",
+        label="Obsidiana Âmbar",
+        is_dark=True,
+        tokens={
+            "bg_app": "#121110",
+            "bg_rail": "#0E0D0C",
+            "bg_surface": "#1C1A18",
+            "bg_elevated": "#25221F",
+            "bg_input": "#151412",
+            "bg_hover": "#2E2B27",
+            "bg_pressed": "#393530",
+            "border": "#2F2B26",
+            "border_strong": "#443E37",
+            "text": "#F5F3EE",
+            "text_muted": "#A69F94",
+            "text_disabled": "#635E56",
+            "accent": "#F59E0B",
+            "accent_hover": "#D97706",
+            "accent_soft": "#3B2C12",
+            "accent_fg": "#121110",
+            "danger": "#EF4444",
+            "danger_hover": "#DC2626",
+            "success": "#22C55E",
+            "success_hover": "#16A34A",
+            "warning": "#D97706",
+            "warning_hover": "#B45309",
+            "table_alt": "#181614",
+            "table_sel": "#453316",
+            "bar_kb": "#F59E0B",
+            "bar_live": "#F87171",
+            "bar_mouse": "#6B645B",
+            "scrollbar": "#35312B",
+            "scrollbar_hover": "#4D473E",
+        },
+    ),
+    "nord": ThemeSpec(
+        id="nord",
+        label="Nord Ártico",
+        is_dark=True,
+        tokens={
+            "bg_app": "#1E2430",
+            "bg_rail": "#191E29",
+            "bg_surface": "#272E3D",
+            "bg_elevated": "#2F3749",
+            "bg_input": "#212734",
+            "bg_hover": "#374155",
+            "bg_pressed": "#424D64",
+            "border": "#364053",
+            "border_strong": "#49566E",
+            "text": "#ECEFF4",
+            "text_muted": "#9AA6BA",
+            "text_disabled": "#606C80",
+            "accent": "#88C0D0",
+            "accent_hover": "#6EB0C4",
+            "accent_soft": "#263B47",
+            "accent_fg": "#161B24",
+            "danger": "#BF616A",
+            "danger_hover": "#A94F58",
+            "success": "#16A34A",
+            "success_hover": "#15803D",
+            "warning": "#D97706",
+            "warning_hover": "#B45309",
+            "table_alt": "#222936",
+            "table_sel": "#2E4657",
+            "bar_kb": "#88C0D0",
+            "bar_live": "#D08770",
+            "bar_mouse": "#657187",
+            "scrollbar": "#3A4458",
+            "scrollbar_hover": "#4E5B75",
+        },
+    ),
 }
 
-LIGHT_TOKENS: dict[str, str] = {
-    "bg_app": "#F4F4F6",
-    "bg_rail": "#EBEBEF",
-    "bg_surface": "#FFFFFF",
-    "bg_elevated": "#F8F8FA",
-    "bg_input": "#FFFFFF",
-    "bg_hover": "#E6E6EC",
-    "bg_pressed": "#D8D8E0",
-    "border": "#DCDCE2",
-    "border_strong": "#C4C4CE",
-    "text": "#18181B",
-    "text_muted": "#64646F",
-    "text_disabled": "#A1A1AA",
-    "accent": "#2563EB",
-    "accent_hover": "#1D4ED8",
-    "accent_soft": "#DBEAFE",
-    "danger": "#DC2626",
-    "danger_hover": "#B91C1C",
-    "success": "#16A34A",
-    "success_hover": "#15803D",
-    "warning": "#D97706",
-    "warning_hover": "#B45309",
-    "table_alt": "#FAFAFC",
-    "table_sel": "#DBEAFE",
-    "bar_kb": "#2563EB",
-    "bar_live": "#DC2626",
-    "bar_mouse": "#A1A1AA",
-    "scrollbar": "#C8C8D2",
-    "scrollbar_hover": "#A6A6B4",
-}
-
+DARK_TOKENS: dict[str, str] = THEMES["dark"].tokens
+LIGHT_TOKENS: dict[str, str] = THEMES["light"].tokens
 
 _QSS_ICON_CACHE: dict[tuple[str, str], str] = {}
 
 
-def get_tokens(theme: ThemeName) -> dict[str, str]:
-    return LIGHT_TOKENS if theme == "light" else DARK_TOKENS
+def normalize_theme(theme: str | None) -> ThemeName:
+    if theme in VALID_THEMES:
+        return theme  # type: ignore[return-value]
+    return "dark"
 
 
-def _ensure_qss_indicator_icons(theme: ThemeName) -> dict[str, str]:
+def get_theme_spec(theme: str | None) -> ThemeSpec:
+    return THEMES[normalize_theme(theme)]
+
+
+def get_tokens(theme: str | None) -> dict[str, str]:
+    return get_theme_spec(theme).tokens
+
+
+def is_dark_theme(theme: str | None) -> bool:
+    return get_theme_spec(theme).is_dark
+
+
+def list_themes() -> list[ThemeSpec]:
+    return [THEMES[t] for t in VALID_THEMES]
+
+
+def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
     """Gera PNGs leves em cache temporário para checkmark e seta de QComboBox (sem QtSvg)."""
     if QGuiApplication.instance() is None:
         return {}
@@ -103,7 +365,7 @@ def _ensure_qss_indicator_icons(theme: ThemeName) -> dict[str, str]:
         return {}
 
     specs = (
-        ("check", "#FFFFFF"),
+        ("check", t["accent_fg"]),
         ("chevron", t["text_muted"]),
         ("chevron_disabled", t["text_disabled"]),
         ("chevron_up", t["text_muted"]),
@@ -237,6 +499,10 @@ QLabel#mutedLabel {{
     color: {t["text_muted"]};
     font-size: 12px;
 }}
+QLabel#mutedLabel[clamped="true"], QLabel#pipMeta[clamped="true"] {{
+    color: {t["warning"]};
+    font-weight: 600;
+}}
 QLabel#keyBadge {{
     background-color: {t["bg_input"]};
     border: 1px solid {t["border_strong"]};
@@ -280,7 +546,7 @@ QLabel#statusPill[state="paused_focus"] {{
 QLabel#statusPill[state="countdown"] {{
     background-color: {t["accent"]};
     border-color: {t["accent"]};
-    color: #FFFFFF;
+    color: {t["accent_fg"]};
 }}
 
 /* Botões padrão */
@@ -379,7 +645,7 @@ QPushButton#recordBtn[state="recording"]:hover, QPushButton#recordBtn[state="cou
 QPushButton#playBtn[state="idle"], QPushButton#clickerToggleBtn[state="idle"] {{
     background-color: {t["accent"]};
     border: 1px solid {t["accent"]};
-    color: #FFFFFF;
+    color: {t["accent_fg"]};
     padding: 7px 16px;
 }}
 QPushButton#playBtn[state="idle"]:hover, QPushButton#clickerToggleBtn[state="idle"]:hover {{
@@ -425,7 +691,7 @@ QPushButton#infinityBtn:hover {{
 QPushButton#infinityBtn:checked {{
     background-color: {t["accent"]};
     border-color: {t["accent"]};
-    color: #FFFFFF;
+    color: {t["accent_fg"]};
 }}
 
 /* Botão de captura de atalho */
@@ -454,7 +720,10 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     border-radius: 6px;
     padding: 5px 8px;
     selection-background-color: {t["accent"]};
-    selection-color: #FFFFFF;
+    selection-color: {t["accent_fg"]};
+}}
+QSpinBox[clamped="true"] {{
+    border-color: {t["warning"]};
 }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
     border-color: {t["accent"]};
@@ -490,6 +759,7 @@ QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {{
     {chevron_disabled_rule}
 }}
 QComboBox {{
+    combobox-popup: 0;
     padding: 5px 28px 5px 8px;
 }}
 QComboBox::drop-down {{
@@ -514,7 +784,11 @@ QComboBox QAbstractItemView {{
     selection-background-color: {t["table_sel"]};
     selection-color: {t["text"]};
     outline: none;
-    padding: 4px;
+    padding: 0px;
+}}
+QComboBox QAbstractItemView::item {{
+    padding: 5px 8px;
+    min-height: 22px;
 }}
 
 /* Checkboxes e Radios */
@@ -980,6 +1254,12 @@ def make_icon(name: str, color: str, size: int = 16) -> QIcon:
         p.drawLine(QPointF(s * 0.28, s * 0.50), QPointF(s * 0.88, s * 0.50))
         p.drawLine(QPointF(s * 0.88, s * 0.50), QPointF(s * 0.74, s * 0.76))
         p.drawLine(QPointF(s * 0.14, s * 0.76), QPointF(s * 0.74, s * 0.76))
+    elif name == "copy":
+        p.drawRoundedRect(QRectF(s * 0.34, s * 0.16, s * 0.50, s * 0.54), 1.8, 1.8)
+        p.drawLine(QPointF(s * 0.20, s * 0.32), QPointF(s * 0.20, s * 0.82))
+        p.drawLine(QPointF(s * 0.20, s * 0.82), QPointF(s * 0.66, s * 0.82))
+        p.drawLine(QPointF(s * 0.20, s * 0.32), QPointF(s * 0.34, s * 0.32))
+        p.drawLine(QPointF(s * 0.66, s * 0.70), QPointF(s * 0.66, s * 0.82))
 
     p.end()
     return QIcon(pm)

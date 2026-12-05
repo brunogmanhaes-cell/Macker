@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -20,6 +23,8 @@ from macker.core.autoclicker import ClickerState
 from macker.core.library import LibraryMacroEntry
 from macker.core.player import PlaybackState
 from macker.models import AutoClickerConfig, AutoClickerPreset, PipMode
+from macker.ui.autoclicker_tab import CLAMPED_INTERVAL_TOOLTIP
+from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, load_app_icon, make_icon
 
 
@@ -56,6 +61,8 @@ class MiniPipWindow(QWidget):
         self._clicker_state: ClickerState = "idle"
         self._countdown_kind: str | None = None
         self._countdown_left = 0
+        self._pending_macro_library: tuple[list[LibraryMacroEntry], str, str | None] | None = None
+        self._pending_clicker_presets: tuple[list[AutoClickerPreset], str] | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -129,7 +136,7 @@ class MiniPipWindow(QWidget):
         m_lay.setContentsMargins(0, 0, 0, 0)
         m_lay.setSpacing(6)
 
-        self._macro_lib_combo = QComboBox()
+        self._macro_lib_combo = StableComboBox()
         self._macro_lib_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -137,6 +144,7 @@ class MiniPipWindow(QWidget):
         self._macro_lib_combo.setToolTip("Trocar rapidamente entre macros salvas")
         self._macro_lib_combo.addItem("Nova Macro", "")
         self._macro_lib_combo.activated.connect(self._on_library_activated)
+        self._macro_lib_combo.popup_hidden.connect(self._on_macro_popup_hidden)
         m_lay.addWidget(self._macro_lib_combo)
 
         m_btns = QHBoxLayout()
@@ -185,13 +193,14 @@ class MiniPipWindow(QWidget):
 
         c_top = QHBoxLayout()
         c_top.setSpacing(6)
-        self._preset_combo = QComboBox()
+        self._preset_combo = StableComboBox()
         self._preset_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self._preset_combo.setMinimumContentsLength(10)
         self._preset_combo.addItem("Personalizado", "")
         self._preset_combo.activated.connect(self._on_preset_activated)
+        self._preset_combo.popup_hidden.connect(self._on_preset_popup_hidden)
 
         self._clicker_summary = QLabel("Left • 100 ms")
         self._clicker_summary.setObjectName("pipMeta")
@@ -260,7 +269,11 @@ class MiniPipWindow(QWidget):
         self._apply_opacity()
 
     def _apply_opacity(self) -> None:
-        if self._auto_fade and self._hovered:
+        popup_open = (
+            self._macro_lib_combo.is_popup_open()
+            or self._preset_combo.is_popup_open()
+        )
+        if popup_open or (self._auto_fade and self._hovered):
             self.setWindowOpacity(1.0)
         else:
             self.setWindowOpacity(self._opacity_pct / 100.0)
@@ -296,6 +309,47 @@ class MiniPipWindow(QWidget):
         self._status_pill.setProperty("pulse", "on" if pulse_on else "off")
         _repolish(self._status_pill)
 
+    @staticmethod
+    def _norm_path(path: str | None) -> str:
+        if not path:
+            return ""
+        try:
+            return str(Path(path).resolve()).lower()
+        except OSError:
+            return str(path).lower()
+
+    def _on_macro_popup_hidden(self) -> None:
+        self._apply_opacity()
+        if self._pending_macro_library is not None:
+            QTimer.singleShot(0, self._flush_pending_macro_library)
+
+    def _flush_pending_macro_library(self) -> None:
+        if (
+            self._pending_macro_library is None
+            or self._macro_lib_combo.is_popup_open()
+        ):
+            return
+        entries, current_name, current_path = self._pending_macro_library
+        self._pending_macro_library = None
+        self.set_macro_library(
+            entries, current_name=current_name, current_path=current_path
+        )
+
+    def _on_preset_popup_hidden(self) -> None:
+        self._apply_opacity()
+        if self._pending_clicker_presets is not None:
+            QTimer.singleShot(0, self._flush_pending_clicker_presets)
+
+    def _flush_pending_clicker_presets(self) -> None:
+        if (
+            self._pending_clicker_presets is None
+            or self._preset_combo.is_popup_open()
+        ):
+            return
+        presets, active_name = self._pending_clicker_presets
+        self._pending_clicker_presets = None
+        self.set_clicker_presets(presets, active_name=active_name)
+
     def set_macro_library(
         self,
         entries: list[LibraryMacroEntry],
@@ -303,18 +357,39 @@ class MiniPipWindow(QWidget):
         current_name: str,
         current_path: str | None = None,
     ) -> None:
-        self._macro_lib_combo.blockSignals(True)
-        self._macro_lib_combo.clear()
-        self._macro_lib_combo.addItem(current_name or "Nova Macro", "")
-        sel_idx = 0
-        norm_current = current_path.lower() if current_path else ""
-        for entry in entries:
+        if self._macro_lib_combo.is_popup_open():
+            self._pending_macro_library = (list(entries), current_name, current_path)
+            return
+        self._pending_macro_library = None
+
+        norm_current = self._norm_path(current_path)
+        entry_items: list[tuple[str, str]] = []
+        matched_idx = -1
+        for idx, entry in enumerate(entries):
             pstr = str(entry.path)
-            self._macro_lib_combo.addItem(entry.name, pstr)
-            if norm_current and pstr.lower() == norm_current:
-                sel_idx = self._macro_lib_combo.count() - 1
-        self._macro_lib_combo.setCurrentIndex(sel_idx)
-        self._macro_lib_combo.blockSignals(False)
+            entry_items.append((entry.name, pstr))
+            if norm_current and self._norm_path(pstr) == norm_current:
+                matched_idx = idx
+
+        if matched_idx >= 0:
+            desired = entry_items
+            sel_idx = matched_idx
+        else:
+            desired = [(current_name or "Nova Macro", ""), *entry_items]
+            sel_idx = 0
+
+        current_items = [
+            (self._macro_lib_combo.itemText(i), str(self._macro_lib_combo.itemData(i) or ""))
+            for i in range(self._macro_lib_combo.count())
+        ]
+        if current_items != desired or self._macro_lib_combo.currentIndex() != sel_idx:
+            self._macro_lib_combo.blockSignals(True)
+            if current_items != desired:
+                self._macro_lib_combo.clear()
+                for label, data in desired:
+                    self._macro_lib_combo.addItem(label, data)
+            self._macro_lib_combo.setCurrentIndex(sel_idx)
+            self._macro_lib_combo.blockSignals(False)
 
     def set_macro_state(
         self,
@@ -357,16 +432,30 @@ class MiniPipWindow(QWidget):
     def set_clicker_presets(
         self, presets: list[AutoClickerPreset], *, active_name: str = ""
     ) -> None:
-        self._preset_combo.blockSignals(True)
-        self._preset_combo.clear()
-        self._preset_combo.addItem("Personalizado", "")
+        if self._preset_combo.is_popup_open():
+            self._pending_clicker_presets = (list(presets), active_name)
+            return
+        self._pending_clicker_presets = None
+
+        desired: list[tuple[str, str]] = [("Personalizado", "")]
         sel = 0
         for p in presets:
-            self._preset_combo.addItem(p.name, p.name)
+            desired.append((p.name, p.name))
             if active_name and p.name == active_name:
-                sel = self._preset_combo.count() - 1
-        self._preset_combo.setCurrentIndex(sel)
-        self._preset_combo.blockSignals(False)
+                sel = len(desired) - 1
+
+        current_items = [
+            (self._preset_combo.itemText(i), str(self._preset_combo.itemData(i) or ""))
+            for i in range(self._preset_combo.count())
+        ]
+        if current_items != desired or self._preset_combo.currentIndex() != sel:
+            self._preset_combo.blockSignals(True)
+            if current_items != desired:
+                self._preset_combo.clear()
+                for label, data in desired:
+                    self._preset_combo.addItem(label, data)
+            self._preset_combo.setCurrentIndex(sel)
+            self._preset_combo.blockSignals(False)
 
     def set_clicker_state(
         self,
@@ -379,6 +468,10 @@ class MiniPipWindow(QWidget):
         self._clicker_state = state
         self._preset_combo.setEnabled(state == "idle")
         self._clicker_summary.setText(config.summary_label())
+        is_clamped = config.click_type != "hold" and config.is_interval_clamped
+        self._clicker_summary.setProperty("clamped", "true" if is_clamped else "false")
+        self._clicker_summary.setToolTip(CLAMPED_INTERVAL_TOOLTIP if is_clamped else "")
+        _repolish(self._clicker_summary)
         self._clicks_badge.setText(str(clicks))
         pos_txt = (
             f"{config.fixed_x}, {config.fixed_y}"
@@ -423,10 +516,10 @@ class MiniPipWindow(QWidget):
         else:
             self._play_btn.setProperty("state", "idle")
             self._play_btn.setText("Reproduzir")
-            self._play_btn.setIcon(make_icon("play", "#FFFFFF", 13))
+            self._play_btn.setIcon(make_icon("play", t["accent_fg"], 13))
         _repolish(self._play_btn)
 
-        inf_color = "#FFFFFF" if self._inf_btn.isChecked() else t["text_muted"]
+        inf_color = t["accent_fg"] if self._inf_btn.isChecked() else t["text_muted"]
         self._inf_btn.setIcon(make_icon("infinity", inf_color, 15))
 
         if self._clicker_state == "running":
@@ -440,7 +533,7 @@ class MiniPipWindow(QWidget):
         else:
             self._clicker_btn.setProperty("state", "idle")
             self._clicker_btn.setText("Iniciar")
-            self._clicker_btn.setIcon(make_icon("play", "#FFFFFF", 14))
+            self._clicker_btn.setIcon(make_icon("play", t["accent_fg"], 14))
         _repolish(self._clicker_btn)
 
     # --- Handlers internos & Drag / Auto-fade ---
@@ -469,8 +562,19 @@ class MiniPipWindow(QWidget):
         self._apply_opacity()
         super().leaveEvent(event)
 
+    def _is_interactive_child_at(self, pos: QPoint) -> bool:
+        child = self.childAt(pos)
+        while child is not None and child is not self:
+            if isinstance(child, (QComboBox, QAbstractButton)):
+                return True
+            child = child.parentWidget()
+        return False
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._is_interactive_child_at(event.position().toPoint()):
+                super().mousePressEvent(event)
+                return
             self._drag_offset = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )

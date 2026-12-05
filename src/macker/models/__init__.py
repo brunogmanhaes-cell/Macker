@@ -1,6 +1,8 @@
 """Modelos de dados de eventos, documentos de macro e configurações do Macker v2.1."""
 
 from .config import (
+    MIN_AUTOCLICKER_INTERVAL_MS,
+    VALID_THEMES,
     AppConfig,
     AutoClickerConfig,
     AutoClickerPreset,
@@ -8,10 +10,13 @@ from .config import (
     HotkeyConfig,
     PipMode,
     TargetWindowConfig,
+    ThemeMode,
 )
 from .events import CaptureFilters, KeyboardAction, MacroDocument, MouseEvent
 
 __all__ = [
+    "MIN_AUTOCLICKER_INTERVAL_MS",
+    "VALID_THEMES",
     "AppConfig",
     "AutoClickerConfig",
     "AutoClickerPreset",
@@ -23,4 +28,5 @@ __all__ = [
     "MouseEvent",
     "PipMode",
     "TargetWindowConfig",
+    "ThemeMode",
 ]

@@ -9,21 +9,25 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QItemSelectionModel, QPoint, QRect
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QWidget
 
-from macker.core.library import save_macro_to_library
+from macker.core.library import LibraryMacroEntry, save_macro_to_library
 from macker.core.recorder import LiveKeyHold, LiveRecordingSnapshot
 from macker.models import (
+    VALID_THEMES,
     AutoClickerConfig,
     AutoClickerPreset,
     KeyboardAction,
     MacroDocument,
     MouseEvent,
 )
+from macker.ui.autoclicker_tab import CLAMPED_INTERVAL_TOOLTIP
 from macker.ui.key_edit_dialog import KeyEditDialog
 from macker.ui.main_window import MainWindow
-from macker.ui.theme import load_app_icon
+from macker.ui.stable_combo import StableComboBox
+from macker.ui.theme import is_dark_theme, load_app_icon
 
 
 @pytest.fixture(scope="module")
@@ -239,6 +243,7 @@ def test_v2_2_minimum_resolution_geometry_no_overlap(
             mt._record_btn,
             mt._play_btn,
             mt._library_combo,
+            mt._duplicate_macro_btn,
             mt._rename_macro_btn,
             mt._delete_macro_btn,
             mt._open_folder_btn,
@@ -385,3 +390,150 @@ def test_v2_2_macros_folder_migration_save_by_name_and_reopen(
     finally:
         win2.shutdown()
         win2.close()
+
+
+def test_v2_3_stable_combo_deferred_refresh_pip_no_duplicates_and_duplicate_button(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "config.json"
+    lib_dir = tmp_path / "macros"
+    legacy_dir = tmp_path / "legacy_macros"
+    lib_dir.mkdir()
+    save_macro_to_library(MacroDocument(name="Alpha"), directory=lib_dir)
+    save_macro_to_library(MacroDocument(name="Beta"), directory=lib_dir)
+
+    monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
+    monkeypatch.setattr("macker.core.library.get_default_macros_dir", lambda: lib_dir)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
+
+    win = MainWindow(enable_hooks=False)
+    try:
+        mt = win._macro_tab
+        combo = mt._library_combo
+        assert isinstance(combo, StableComboBox)
+        assert combo.view().hasAutoScroll() is False
+        assert (
+            combo.view().verticalScrollMode()
+            == QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        assert qt_app.isEffectEnabled(Qt.UIEffect.UI_AnimateCombo) is False
+
+        # Wheel com popup fechado não deve trocar a seleção
+        combo.setCurrentIndex(1)
+        wheel_ev = QWheelEvent(
+            QPoint(10, 10),
+            QPoint(10, 10),
+            QPoint(0, -120),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(combo, wheel_ev)
+        assert combo.currentIndex() == 1
+
+        # Refresh enquanto popup está aberto deve ser adiado até fechar
+        combo.showPopup()
+        assert combo.is_popup_open() is True
+        extra_path = save_macro_to_library(MacroDocument(name="Gamma"), directory=lib_dir)
+        new_entries = [
+            LibraryMacroEntry(name="Alpha", path=lib_dir / "Alpha.macker.json"),
+            LibraryMacroEntry(name="Beta", path=lib_dir / "Beta.macker.json"),
+            LibraryMacroEntry(name="Gamma", path=extra_path),
+        ]
+        mt.set_library_entries(new_entries, current_path=str(lib_dir / "Alpha.macker.json"))
+        assert combo.count() == 3  # Ainda não recarregou com popup aberto
+
+        combo.hidePopup()
+        for _ in range(3):
+            qt_app.processEvents()
+        assert combo.count() == 4
+        assert [combo.itemText(i) for i in range(combo.count())] == [
+            "Macros salvas...",
+            "Alpha",
+            "Beta",
+            "Gamma",
+        ]
+
+        # PiP não deve duplicar a macro atual na lista quando salva em macros/
+        win._on_load_from_library(str(lib_dir / "Beta.macker.json"))
+        pip_combo = win._pip._macro_lib_combo
+        pip_items = [pip_combo.itemText(i) for i in range(pip_combo.count())]
+        assert pip_items == ["Alpha", "Beta", "Gamma"]
+        assert pip_combo.currentText() == "Beta"
+
+        # PiP com macro nova não salva mostra entrada temporária sem duplicatas
+        win._on_new_macro()
+        pip_items_new = [pip_combo.itemText(i) for i in range(pip_combo.count())]
+        assert pip_items_new == ["Nova Macro", "Alpha", "Beta", "Gamma"]
+
+        # Botão duplicar cria cópia em 1 clique sem alterar a macro original
+        win._on_load_from_library(str(lib_dir / "Alpha.macker.json"))
+        assert mt._duplicate_macro_btn.isEnabled() is True
+        mt._duplicate_macro_btn.click()
+        qt_app.processEvents()
+
+        copy_file = lib_dir / "Alpha (Cópia).macker.json"
+        assert copy_file.exists()
+        assert (lib_dir / "Alpha.macker.json").exists()
+        assert win._current_macro_path == lib_dir / "Alpha.macker.json"
+    finally:
+        win.shutdown()
+        win.close()
+
+
+def test_v2_3_autoclicker_10ms_hover_tooltip_and_multi_themes(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "config.json"
+    lib_dir = tmp_path / "macros"
+    legacy_dir = tmp_path / "legacy_macros"
+    monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
+    monkeypatch.setattr("macker.core.library.get_default_macros_dir", lambda: lib_dir)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
+
+    win = MainWindow(enable_hooks=False)
+    try:
+        ct = win._clicker_tab
+        ct._ms_spin.setValue(5)
+        qt_app.processEvents()
+        assert ct._ms_spin.value() == 5
+        assert ct._effective_label.text() == "10 ms (mínimo)  •  ~100.0/s"
+        assert ct._effective_label.property("clamped") == "true"
+        assert ct._ms_spin.property("clamped") == "true"
+        assert ct._ms_spin.toolTip() == CLAMPED_INTERVAL_TOOLTIP
+        assert ct._effective_label.toolTip() == CLAMPED_INTERVAL_TOOLTIP
+        assert win._pip._clicker_summary.property("clamped") == "true"
+        assert win._pip._clicker_summary.toolTip() == CLAMPED_INTERVAL_TOOLTIP
+
+        ct._ms_spin.setValue(0)
+        qt_app.processEvents()
+        assert ct._ms_spin.value() == 0
+        assert ct._effective_label.text() == "10 ms (mínimo)  •  ~100.0/s"
+
+        ct._ms_spin.setValue(25)
+        qt_app.processEvents()
+        assert ct._effective_label.text() == "25 ms  •  ~40.0/s"
+        assert ct._effective_label.property("clamped") == "false"
+        assert ct._ms_spin.property("clamped") == "false"
+        assert ct._ms_spin.toolTip() != CLAMPED_INTERVAL_TOOLTIP
+        assert win._pip._clicker_summary.property("clamped") == "false"
+        assert win._pip._clicker_summary.toolTip() == ""
+
+        # Valida seleção de todos os 8 temas no SettingsTab, MainWindow, HUD e KeyEditDialog
+        theme_combo = win._settings_tab._theme_combo
+        assert theme_combo.count() == len(VALID_THEMES)
+        for idx in range(theme_combo.count()):
+            theme_combo.setCurrentIndex(idx)
+            qt_app.processEvents()
+            expected = str(theme_combo.itemData(idx))
+            assert win._theme == expected
+            assert win._hud._theme == expected
+            assert is_dark_theme(win._theme) is (expected != "light")
+
+        dlg = KeyEditDialog(win, theme=win._theme)
+        dlg.close()
+    finally:
+        win.shutdown()
+        win.close()

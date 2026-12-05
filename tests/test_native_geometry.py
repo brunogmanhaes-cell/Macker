@@ -126,3 +126,26 @@ def test_virtual_desktop_metrics_cache_avoids_repeated_syscalls(monkeypatch) -> 
     # Novo refresh consulta novamente
     sim.refresh_virtual_desktop_metrics()
     assert calls == 8
+
+
+def test_wait_until_kernel_mode_zero_spin_window_completes_and_cancels() -> None:
+    stop = threading.Event()
+    target = time.perf_counter() + 0.015
+    assert wait_until(target, stop_event=stop, spin_window_s=0.0) is True
+
+    stop_cancel = threading.Event()
+    long_target = time.perf_counter() + 2.0
+
+    def cancel_soon() -> None:
+        time.sleep(0.020)
+        stop_cancel.set()
+
+    t = threading.Thread(target=cancel_soon, daemon=True)
+    t.start()
+    started = time.perf_counter()
+    completed = wait_until(long_target, stop_event=stop_cancel, spin_window_s=0.0)
+    elapsed = time.perf_counter() - started
+    t.join(timeout=1.0)
+
+    assert completed is False
+    assert elapsed < 0.3

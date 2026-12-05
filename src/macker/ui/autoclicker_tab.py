@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -22,9 +22,25 @@ from PySide6.QtWidgets import (
 )
 
 from macker.core.autoclicker import ClickerState
-from macker.models import AutoClickerConfig, AutoClickerPreset, HotkeyConfig
+from macker.models import (
+    MIN_AUTOCLICKER_INTERVAL_MS,
+    AutoClickerConfig,
+    AutoClickerPreset,
+    HotkeyConfig,
+)
 from macker.ui.flow_layout import FlowContainer
+from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, make_icon
+
+NORMAL_MS_TOOLTIP = "Milissegundos entre cliques (mínimo efetivo: 10 ms)."
+NORMAL_EFFECTIVE_TOOLTIP = "Frequência efetiva de cliques por segundo."
+CLAMPED_INTERVAL_TOOLTIP = (
+    f"Limitador do sistema: o intervalo mínimo real do Auto Clicker é "
+    f"{MIN_AUTOCLICKER_INTERVAL_MS} ms (~100 cliques/s). Valores abaixo de "
+    f"{MIN_AUTOCLICKER_INTERVAL_MS} ms (como 0 ms ou 5 ms) são corrigidos "
+    f"automaticamente para {MIN_AUTOCLICKER_INTERVAL_MS} ms em execução para "
+    f"evitar travamentos na CPU e no Windows."
+)
 
 
 def _repolish(widget: QWidget) -> None:
@@ -60,6 +76,7 @@ class AutoClickerTab(QWidget):
         self._state: ClickerState = "idle"
         self._hotkeys = HotkeyConfig()
         self._presets: list[AutoClickerPreset] = []
+        self._pending_presets: tuple[list[AutoClickerPreset], str] | None = None
         self._compact_grid: bool | None = None
 
         outer = QVBoxLayout(self)
@@ -83,7 +100,7 @@ class AutoClickerTab(QWidget):
 
         preset_lbl = QLabel("Preset:")
         preset_lbl.setObjectName("mutedLabel")
-        self._preset_combo = QComboBox()
+        self._preset_combo = StableComboBox()
         self._preset_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -92,6 +109,7 @@ class AutoClickerTab(QWidget):
         self._preset_combo.setMaximumWidth(240)
         self._preset_combo.addItem("Personalizado", "")
         self._preset_combo.activated.connect(self._on_preset_selected)
+        self._preset_combo.popup_hidden.connect(self._schedule_pending_presets_flush)
 
         self._save_preset_btn = QPushButton("Salvar preset")
         self._save_preset_btn.setObjectName("ghostBtn")
@@ -136,7 +154,9 @@ class AutoClickerTab(QWidget):
         self._ms_spin.setRange(0, 999)
         self._ms_spin.setValue(100)
         self._ms_spin.setSuffix(" ms")
+        self._ms_spin.setToolTip(NORMAL_MS_TOOLTIP)
 
+        self._ms_label: QLabel | None = None
         self._time_cells: list[QWidget] = []
         for lbl_text, spin in (
             ("Horas", self._hours_spin),
@@ -150,6 +170,8 @@ class AutoClickerTab(QWidget):
             cl.setSpacing(4)
             lbl = QLabel(lbl_text)
             lbl.setObjectName("mutedLabel")
+            if spin is self._ms_spin:
+                self._ms_label = lbl
             cl.addWidget(lbl)
             cl.addWidget(spin)
             self._time_cells.append(cell)
@@ -208,12 +230,12 @@ class AutoClickerTab(QWidget):
         click_grid.setHorizontalSpacing(10)
         click_grid.setVerticalSpacing(8)
 
-        self._button_combo = QComboBox()
+        self._button_combo = StableComboBox()
         self._button_combo.addItem("Esquerdo (Left)", "left")
         self._button_combo.addItem("Meio (Middle)", "middle")
         self._button_combo.addItem("Direito (Right)", "right")
 
-        self._type_combo = QComboBox()
+        self._type_combo = StableComboBox()
         self._type_combo.addItem("Simples", "single")
         self._type_combo.addItem("Duplo", "double")
         self._type_combo.addItem("Segurar (Hold)", "hold")
@@ -396,9 +418,24 @@ class AutoClickerTab(QWidget):
     def get_presets(self) -> list[AutoClickerPreset]:
         return [AutoClickerPreset.from_dict(p.to_dict()) for p in self._presets]
 
+    def _schedule_pending_presets_flush(self) -> None:
+        if self._pending_presets is not None:
+            QTimer.singleShot(0, self._flush_pending_presets)
+
+    def _flush_pending_presets(self) -> None:
+        if self._pending_presets is None or self._preset_combo.is_popup_open():
+            return
+        presets, select_name = self._pending_presets
+        self._pending_presets = None
+        self.set_presets(presets, select_name=select_name)
+
     def set_presets(
         self, presets: list[AutoClickerPreset], *, select_name: str = ""
     ) -> None:
+        if self._preset_combo.is_popup_open():
+            self._pending_presets = (list(presets), select_name)
+            return
+        self._pending_presets = None
         self._presets = [AutoClickerPreset.from_dict(p.to_dict()) for p in presets]
         self._preset_combo.blockSignals(True)
         self._preset_combo.clear()
@@ -478,12 +515,14 @@ class AutoClickerTab(QWidget):
         self._save_preset_btn.setIcon(make_icon("save", t["text"], 14))
         self._del_preset_btn.setIcon(make_icon("trash", t["text"], 14))
         self._refresh_toggle_button()
+        self._update_dynamic_controls()
 
     def set_hotkey_labels(self, hotkeys: HotkeyConfig) -> None:
         self._hotkeys = HotkeyConfig.from_dict(hotkeys.to_dict())
         self._refresh_toggle_button()
 
     def _refresh_toggle_button(self) -> None:
+        t = get_tokens(self._theme)
         binding = self._hotkeys.autoclicker_toggle
         suffix = f" ({binding.format_label()})" if binding is not None else ""
 
@@ -498,7 +537,7 @@ class AutoClickerTab(QWidget):
         else:
             self._toggle_btn.setProperty("state", "idle")
             self._toggle_btn.setText(f"Iniciar{suffix}")
-            self._toggle_btn.setIcon(make_icon("play", "#FFFFFF", 15))
+            self._toggle_btn.setIcon(make_icon("play", t["accent_fg"], 15))
         _repolish(self._toggle_btn)
 
     def get_config(self) -> AutoClickerConfig:
@@ -634,7 +673,31 @@ class AutoClickerTab(QWidget):
         cfg = self.get_config()
         if cfg.click_type == "hold":
             self._effective_label.setText("Modo Segurar")
+            self._effective_label.setProperty("clamped", "false")
+            self._ms_spin.setProperty("clamped", "false")
+            self._ms_spin.setToolTip(NORMAL_MS_TOOLTIP)
+            if self._ms_label is not None:
+                self._ms_label.setToolTip(NORMAL_MS_TOOLTIP)
+            self._effective_label.setToolTip(NORMAL_EFFECTIVE_TOOLTIP)
         else:
             interval = cfg.base_interval_ms
             cps = 1000.0 / interval
-            self._effective_label.setText(f"{interval} ms  •  ~{cps:.1f}/s")
+            if cfg.is_interval_clamped:
+                self._effective_label.setText(f"{interval} ms (mínimo)  •  ~{cps:.1f}/s")
+                self._effective_label.setProperty("clamped", "true")
+                self._ms_spin.setProperty("clamped", "true")
+                self._ms_spin.setToolTip(CLAMPED_INTERVAL_TOOLTIP)
+                if self._ms_label is not None:
+                    self._ms_label.setToolTip(CLAMPED_INTERVAL_TOOLTIP)
+                self._effective_label.setToolTip(CLAMPED_INTERVAL_TOOLTIP)
+            else:
+                self._effective_label.setText(f"{interval} ms  •  ~{cps:.1f}/s")
+                self._effective_label.setProperty("clamped", "false")
+                self._ms_spin.setProperty("clamped", "false")
+                self._ms_spin.setToolTip(NORMAL_MS_TOOLTIP)
+                if self._ms_label is not None:
+                    self._ms_label.setToolTip(NORMAL_MS_TOOLTIP)
+                self._effective_label.setToolTip(NORMAL_EFFECTIVE_TOOLTIP)
+
+        _repolish(self._effective_label)
+        _repolish(self._ms_spin)

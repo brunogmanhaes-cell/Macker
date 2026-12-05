@@ -72,16 +72,20 @@ def migrate_legacy_macros(
     """Copia macros legadas (.macker.json / .json) de %APPDATA%\\Macker\\macros para macros/ sem sobrescrever."""
     dest = ensure_macros_dir(target_dir)
     src = Path(legacy_dir) if legacy_dir is not None else get_legacy_macros_dir()
-    if not src.exists():
-        return []
     try:
-        if src.resolve() == dest.resolve():
+        if not src.exists():
             return []
+        try:
+            if src.resolve() == dest.resolve():
+                return []
+        except OSError:
+            pass
+        entries = sorted(src.iterdir(), key=lambda p: p.name.lower())
     except OSError:
-        pass
+        return []
 
     migrated: list[Path] = []
-    for file_path in sorted(src.iterdir(), key=lambda p: p.name.lower()):
+    for file_path in entries:
         if not file_path.is_file():
             continue
         lname = file_path.name.lower()
@@ -184,3 +188,36 @@ def delete_library_macro(path: str | Path) -> bool:
         target.unlink()
         return True
     return False
+
+
+def duplicate_library_macro(
+    path: str | Path,
+    *,
+    directory: str | Path | None = None,
+) -> Path:
+    """Cria uma cópia imediata da macro na pasta macros/ sem sobrescrever a original."""
+    src_path = Path(path)
+    if not src_path.exists() or not src_path.is_file():
+        raise FileNotFoundError(f"Macro não encontrada: {src_path}")
+
+    doc = load_macro(src_path)
+    folder = ensure_macros_dir(directory) if directory is not None else src_path.parent
+
+    base_name = (doc.name or "").strip()
+    if not base_name:
+        fname = src_path.name
+        if fname.lower().endswith(".macker.json"):
+            base_name = fname[: -len(".macker.json")]
+        else:
+            base_name = src_path.stem
+
+    idx = 1
+    while True:
+        candidate = f"{base_name} (Cópia)" if idx == 1 else f"{base_name} (Cópia {idx})"
+        target_path = folder / f"{sanitize_macro_filename(candidate)}.macker.json"
+        if not target_path.exists():
+            break
+        idx += 1
+
+    doc.name = candidate
+    return save_macro(doc, target_path)

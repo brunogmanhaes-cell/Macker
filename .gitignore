@@ -9,6 +9,7 @@ __pycache__/
 .ruff_cache/
 
 # Artefatos de build e empacotamento
+app/
 build/
 dist/
 *.spec

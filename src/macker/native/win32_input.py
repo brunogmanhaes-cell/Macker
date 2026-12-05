@@ -88,6 +88,17 @@ class Win32InputSimulator:
         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
     @staticmethod
+    def _send_batch(inputs: list[INPUT]) -> None:
+        count = len(inputs)
+        if count == 0:
+            return
+        if count == 1:
+            Win32InputSimulator._send(inputs[0])
+            return
+        arr = (INPUT * count)(*inputs)
+        user32.SendInput(count, arr, ctypes.sizeof(INPUT))
+
+    @staticmethod
     def _query_virtual_desktop_metrics() -> tuple[int, int, int, int]:
         vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
         vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
@@ -212,6 +223,55 @@ class Win32InputSimulator:
             dwExtraInfo=MACKER_EXTRA_INFO,
         )
         self._send(inp)
+
+    def mouse_click(
+        self, button: str, x: int | None = None, y: int | None = None
+    ) -> None:
+        """Envia move (opcional) + mouse_down + mouse_up em um único SendInput em lote."""
+        if button not in _BUTTON_DOWN_MAP or button not in _BUTTON_UP_MAP:
+            raise ValueError(f"Botão de mouse desconhecido: {button}")
+
+        batch: list[INPUT] = []
+        if x is not None and y is not None:
+            nx, ny = self._normalize_virtual_desktop(
+                int(x), int(y), metrics=self._get_cached_metrics()
+            )
+            move_inp = INPUT(type=INPUT_MOUSE)
+            move_inp.union.mi = MOUSEINPUT(
+                dx=nx,
+                dy=ny,
+                mouseData=0,
+                dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time=0,
+                dwExtraInfo=MACKER_EXTRA_INFO,
+            )
+            batch.append(move_inp)
+
+        down_flag, down_data = _BUTTON_DOWN_MAP[button]
+        down_inp = INPUT(type=INPUT_MOUSE)
+        down_inp.union.mi = MOUSEINPUT(
+            dx=0,
+            dy=0,
+            mouseData=down_data,
+            dwFlags=down_flag,
+            time=0,
+            dwExtraInfo=MACKER_EXTRA_INFO,
+        )
+        batch.append(down_inp)
+
+        up_flag, up_data = _BUTTON_UP_MAP[button]
+        up_inp = INPUT(type=INPUT_MOUSE)
+        up_inp.union.mi = MOUSEINPUT(
+            dx=0,
+            dy=0,
+            mouseData=up_data,
+            dwFlags=up_flag,
+            time=0,
+            dwExtraInfo=MACKER_EXTRA_INFO,
+        )
+        batch.append(up_inp)
+
+        self._send_batch(batch)
 
     def mouse_wheel(
         self, delta: int, x: int | None = None, y: int | None = None

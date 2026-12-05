@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QSize, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -36,6 +37,7 @@ from macker.core.recorder import LiveRecordingSnapshot
 from macker.models import CaptureFilters, HotkeyConfig, MacroDocument
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
+from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, make_icon
 from macker.ui.timeline_model import TimelineBarDelegate, TimelineTableModel
 
@@ -67,6 +69,7 @@ class MacroTab(QWidget):
     open_macro_requested = Signal()
     save_macro_requested = Signal()
     library_macro_selected = Signal(str)
+    duplicate_macro_requested = Signal(str)
     rename_macro_requested = Signal(str)
     delete_macro_requested = Signal(str)
     open_macros_folder_requested = Signal()
@@ -103,6 +106,7 @@ class MacroTab(QWidget):
         self._cards_stacked: bool | None = None
         self._cards_collapsed = False
         self._compact_buttons = False
+        self._pending_library_update: tuple[list[LibraryMacroEntry], str | None] | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -143,8 +147,8 @@ class MacroTab(QWidget):
         )
         self._play_btn.clicked.connect(self.play_requested.emit)
 
-        # Seletor da pasta macros/ + gestão rápida [S2]/[S3]
-        self._library_combo = QComboBox()
+        # Seletor da pasta macros/ + gestão rápida [S2]/[S3]/[S5]
+        self._library_combo = StableComboBox()
         self._library_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -155,6 +159,15 @@ class MacroTab(QWidget):
         self._library_combo.setToolTip("Macros salvas na pasta macros/ do Macker")
         self._library_combo.addItem("Macros salvas...", "")
         self._library_combo.activated.connect(self._on_library_combo_activated)
+        self._library_combo.popup_hidden.connect(self._schedule_pending_library_flush)
+
+        self._duplicate_macro_btn = QPushButton()
+        self._duplicate_macro_btn.setObjectName("iconToolBtn")
+        self._duplicate_macro_btn.setIconSize(QSize(14, 14))
+        self._duplicate_macro_btn.setFixedSize(30, 30)
+        self._duplicate_macro_btn.setToolTip("Duplicar macro selecionada na pasta macros/")
+        self._duplicate_macro_btn.setEnabled(False)
+        self._duplicate_macro_btn.clicked.connect(self._on_duplicate_macro_clicked)
 
         self._rename_macro_btn = QPushButton()
         self._rename_macro_btn.setObjectName("iconToolBtn")
@@ -181,6 +194,7 @@ class MacroTab(QWidget):
 
         library_group = _inline_pair(
             self._library_combo,
+            self._duplicate_macro_btn,
             self._rename_macro_btn,
             self._delete_macro_btn,
             self._open_folder_btn,
@@ -570,6 +584,7 @@ class MacroTab(QWidget):
         self._model.set_theme(theme)
         self._bar_delegate.set_theme(theme)
 
+        self._duplicate_macro_btn.setIcon(make_icon("copy", fg, 14))
         self._rename_macro_btn.setIcon(make_icon("edit", fg, 14))
         self._delete_macro_btn.setIcon(make_icon("trash", fg, 14))
         self._open_folder_btn.setIcon(make_icon("folder_open", fg, 14))
@@ -592,7 +607,7 @@ class MacroTab(QWidget):
 
     def _update_infinity_icon(self) -> None:
         t = get_tokens(self._theme)
-        color = "#FFFFFF" if self._infinity_btn.isChecked() else t["text_muted"]
+        color = t["accent_fg"] if self._infinity_btn.isChecked() else t["text_muted"]
         self._infinity_btn.setIcon(make_icon("infinity", color, 16))
 
     # --- Pasta macros/ & Gestão Rápida [S2]/[S3] ---
@@ -602,24 +617,59 @@ class MacroTab(QWidget):
 
     def _update_library_action_buttons(self) -> None:
         has_sel = bool(self._current_library_path())
+        self._duplicate_macro_btn.setEnabled((not self._is_busy) and has_sel)
         self._rename_macro_btn.setEnabled((not self._is_busy) and has_sel)
         self._delete_macro_btn.setEnabled((not self._is_busy) and has_sel)
+
+    @staticmethod
+    def _norm_path(path: str | None) -> str:
+        if not path:
+            return ""
+        try:
+            return str(Path(path).resolve()).lower()
+        except OSError:
+            return str(path).lower()
+
+    def _schedule_pending_library_flush(self) -> None:
+        if self._pending_library_update is not None:
+            QTimer.singleShot(0, self._flush_pending_library_update)
+
+    def _flush_pending_library_update(self) -> None:
+        if self._pending_library_update is None or self._library_combo.is_popup_open():
+            return
+        entries, current_path = self._pending_library_update
+        self._pending_library_update = None
+        self.set_library_entries(entries, current_path=current_path)
 
     def set_library_entries(
         self, entries: list[LibraryMacroEntry], *, current_path: str | None = None
     ) -> None:
-        self._library_combo.blockSignals(True)
-        self._library_combo.clear()
-        self._library_combo.addItem("Macros salvas...", "")
+        if self._library_combo.is_popup_open():
+            self._pending_library_update = (list(entries), current_path)
+            return
+        self._pending_library_update = None
+
+        desired: list[tuple[str, str]] = [("Macros salvas...", "")]
         selected_idx = 0
-        norm_current = current_path.lower() if current_path else ""
+        norm_current = self._norm_path(current_path)
         for entry in entries:
             pstr = str(entry.path)
-            self._library_combo.addItem(entry.name, pstr)
-            if norm_current and pstr.lower() == norm_current:
-                selected_idx = self._library_combo.count() - 1
-        self._library_combo.setCurrentIndex(selected_idx)
-        self._library_combo.blockSignals(False)
+            desired.append((entry.name, pstr))
+            if norm_current and self._norm_path(pstr) == norm_current:
+                selected_idx = len(desired) - 1
+
+        current_items = [
+            (self._library_combo.itemText(i), str(self._library_combo.itemData(i) or ""))
+            for i in range(self._library_combo.count())
+        ]
+        if current_items != desired or self._library_combo.currentIndex() != selected_idx:
+            self._library_combo.blockSignals(True)
+            if current_items != desired:
+                self._library_combo.clear()
+                for label, data in desired:
+                    self._library_combo.addItem(label, data)
+            self._library_combo.setCurrentIndex(selected_idx)
+            self._library_combo.blockSignals(False)
         self._update_library_action_buttons()
 
     def _on_library_combo_activated(self, index: int) -> None:
@@ -627,6 +677,11 @@ class MacroTab(QWidget):
         self._update_library_action_buttons()
         if path_str:
             self.library_macro_selected.emit(path_str)
+
+    def _on_duplicate_macro_clicked(self) -> None:
+        path_str = self._current_library_path()
+        if path_str and not self._is_busy:
+            self.duplicate_macro_requested.emit(path_str)
 
     def _on_rename_macro_clicked(self) -> None:
         path_str = self._current_library_path()
@@ -697,7 +752,7 @@ class MacroTab(QWidget):
             txt, tip = self._format_btn_text("Reproduzir", self._hotkeys.play_toggle)
             self._play_btn.setText(txt)
             self._play_btn.setToolTip(tip)
-            self._play_btn.setIcon(make_icon("play", "#FFFFFF", 14))
+            self._play_btn.setIcon(make_icon("play", t["accent_fg"], 14))
         _repolish(self._play_btn)
         self._top_bar_host.sync_height()
 

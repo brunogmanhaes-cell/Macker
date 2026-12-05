@@ -9,7 +9,11 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
-from macker.models import AutoClickerConfig, TargetWindowConfig
+from macker.models import (
+    MIN_AUTOCLICKER_INTERVAL_MS,
+    AutoClickerConfig,
+    TargetWindowConfig,
+)
 from macker.native.high_res_timer import HighResolutionTimer, wait_until
 from macker.native.win32_input import InputBackend
 from macker.native.win32_window import (
@@ -37,7 +41,9 @@ class AutoClickerService:
         self._input = input_backend
         self._clock = clock
         self._wait_fn = wait_fn or (
-            lambda target, stop_ev: wait_until(target, stop_event=stop_ev, clock=clock)
+            lambda target, stop_ev: wait_until(
+                target, stop_event=stop_ev, clock=clock, spin_window_s=0.0
+            )
         )
         self._focus_checker = focus_checker or self._default_focus_check
         self._rng = rng or random.Random()
@@ -152,10 +158,10 @@ class AutoClickerService:
             thread.join(timeout=2.0)
 
     def _next_interval_seconds(self, config: AutoClickerConfig) -> float:
-        interval_ms = config.base_interval_ms
+        interval_ms = max(MIN_AUTOCLICKER_INTERVAL_MS, config.base_interval_ms)
         if config.jitter_ms > 0:
             offset = self._rng.randint(-config.jitter_ms, config.jitter_ms)
-            interval_ms = max(1, interval_ms + offset)
+            interval_ms = max(MIN_AUTOCLICKER_INTERVAL_MS, interval_ms + offset)
         return interval_ms / 1000.0
 
     def _resolve_position(
@@ -300,6 +306,11 @@ class AutoClickerService:
         stop_event: threading.Event,
         held_ref: list[str | None],
     ) -> None:
+        if hold_s <= 0.0:
+            batch_click = getattr(self._input, "mouse_click", None)
+            if callable(batch_click):
+                batch_click(button, x, y)
+                return
         self._input.mouse_down(button, x, y)
         held_ref[0] = button
         if hold_s > 0.0:

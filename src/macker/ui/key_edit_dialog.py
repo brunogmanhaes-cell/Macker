@@ -23,7 +23,7 @@ from macker.models import KeyboardAction
 from macker.native.win32_hooks import RawKeyboardEvent
 from macker.native.win32_types import get_key_name, is_extended_vk, vk_to_scan_code
 from macker.native.win32_window import apply_titlebar_theme
-from macker.ui.theme import ThemeName
+from macker.ui.theme import ThemeName, is_dark_theme
 
 
 class KeyEditDialog(QDialog):
@@ -115,7 +115,7 @@ class KeyEditDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        apply_titlebar_theme(int(self.winId()), dark=(theme == "dark"))
+        apply_titlebar_theme(int(self.winId()), dark=is_dark_theme(theme))
 
     def _format_key_badge(self) -> str:
         return f"{self._key_name}"

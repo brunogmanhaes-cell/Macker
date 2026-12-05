@@ -36,14 +36,18 @@ def wait_until(
     target_time: float,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.perf_counter,
+    *,
+    spin_window_s: float = 0.003,
 ) -> bool:
-    """Aguarda com precisão sub-milissegundo até atingir `target_time`.
+    """Aguarda até atingir `target_time` (híbrido ou 100% kernel com `spin_window_s=0.0`).
 
-    Usa espera híbrida: dorme (ou aguarda `stop_event`) até faltar ~2 ms e faz
-    um curto spin-wait nos últimos milissegundos.
+    Quando `spin_window_s > 0`, usa espera híbrida (dorme até faltar poucos ms e faz
+    um curto spin-wait no final). Quando `spin_window_s <= 0`, usa apenas espera
+    via kernel (`stop_event.wait` / `time.sleep`) para uso mínimo de CPU.
 
     Retorna True se chegou ao alvo ou False se interrompido por `stop_event`.
     """
+    spin_window = max(0.0, float(spin_window_s))
     while True:
         if stop_event is not None and stop_event.is_set():
             return False
@@ -52,8 +56,16 @@ def wait_until(
         if remaining <= 0.0:
             return True
 
-        if remaining > 0.003:
-            sleep_chunk = min(remaining - 0.002, 0.020)
+        if spin_window <= 0.0:
+            sleep_chunk = min(remaining, 0.020)
+            if stop_event is not None:
+                if stop_event.wait(sleep_chunk):
+                    return False
+            else:
+                time.sleep(sleep_chunk)
+        elif remaining > spin_window:
+            lead = min(spin_window * 0.67, 0.002)
+            sleep_chunk = min(remaining - lead, 0.020)
             if stop_event is not None:
                 if stop_event.wait(sleep_chunk):
                     return False
@@ -71,8 +83,15 @@ def precise_sleep(
     duration_s: float,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.perf_counter,
+    *,
+    spin_window_s: float = 0.003,
 ) -> bool:
-    """Dorme `duration_s` segundos usando espera híbrida cancelável."""
+    """Dorme `duration_s` segundos usando espera cancelável."""
     if duration_s <= 0.0:
         return not (stop_event is not None and stop_event.is_set())
-    return wait_until(clock() + duration_s, stop_event=stop_event, clock=clock)
+    return wait_until(
+        clock() + duration_s,
+        stop_event=stop_event,
+        clock=clock,
+        spin_window_s=spin_window_s,
+    )
