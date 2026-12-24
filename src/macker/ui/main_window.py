@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QFileSystemWatcher, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,6 +51,8 @@ from macker.core import (
     save_config,
     save_macro_to_library,
 )
+from macker.core.library import sanitize_macro_filename
+from macker.core.storage import save_macro
 from macker.models import (
     AppConfig,
     HotkeyConfig,
@@ -111,12 +114,19 @@ class MainWindow(QMainWindow):
     PAGE_TITLES = ("Macro", "Auto Clicker", "Configurações")
     _RAIL_COMPACT_BREAKPOINT = 960
 
-    def __init__(self, *, enable_hooks: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        enable_hooks: bool = True,
+        on_release_single_instance: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__()
         self._enable_hooks = enable_hooks
+        self._on_release_single_instance = on_release_single_instance
         self._config: AppConfig = load_config()
         self._theme: ThemeName = normalize_theme(self._config.theme)
         self._current_macro_path: Path | None = None
+        self._macros_dir: Path | None = None
         self._force_quit = False
 
         self._countdown_kind: str | None = None
@@ -221,6 +231,64 @@ class MainWindow(QMainWindow):
             or self._countdown_kind is not None
             or self._picker_overlay.isVisible()
         )
+
+    def _dialog_parent(self) -> QWidget:
+        return self._pip if (self._pip_active and self._pip.isVisible()) else self
+
+    @staticmethod
+    def _same_path(a: Path | None, b: Path | None) -> bool:
+        if a is None or b is None:
+            return False
+        try:
+            return Path(a).resolve() == Path(b).resolve()
+        except OSError:
+            return str(a).lower() == str(b).lower()
+
+    def _hud_anchor_point(self) -> QPoint | None:
+        return self.frameGeometry().center() if self.isVisible() else None
+
+    def _sync_busy_states(self) -> None:
+        macro_busy = (
+            self._recorder.is_recording
+            or self._player.is_playing
+            or (self._countdown_kind is not None)
+        )
+        clicker_busy = self._autoclicker.is_running
+        picker_busy = self._picker_overlay.isVisible()
+        any_busy = macro_busy or clicker_busy or picker_busy
+
+        self._macro_tab.set_runtime_state(
+            recording=self._recorder.is_recording,
+            playback_state=self._player.state,
+            countdown_kind=self._countdown_kind,
+            countdown_left=self._countdown_left,
+            external_busy=(clicker_busy or picker_busy),
+        )
+        self._clicker_tab.set_runtime_state(
+            self._autoclicker.state,
+            other_busy=(macro_busy or picker_busy),
+        )
+        self._settings_tab.set_operations_busy(any_busy)
+        self._sync_pip_view()
+
+    def _stop_active_operations_for_dialog(self) -> None:
+        if self._picker_overlay.isVisible():
+            self._picker_overlay._finish_close()
+            self._hotkeys.resume()
+        if self._countdown_kind is not None:
+            self._countdown_timer.stop()
+            self._countdown_kind = None
+            self._countdown_left = 0
+        if self._recorder.is_recording:
+            self._stop_recording()
+        if self._player.is_playing:
+            self._player.stop(wait=True)
+        if self._autoclicker.is_running:
+            self._autoclicker.stop(wait=True)
+        self._hud.hide()
+        self._set_status_pill("PRONTO", "idle")
+        self._sync_busy_states()
+        self._sync_polling_timer()
 
     def _build_ui(self) -> None:
         root_widget = QWidget()
@@ -408,9 +476,15 @@ class MainWindow(QMainWindow):
             status_bar.addPermanentWidget(admin_btn)
 
     def _connect_signals(self) -> None:
-        self._bridge.record_toggle_requested.connect(self._toggle_recording)
-        self._bridge.play_toggle_requested.connect(self._toggle_playback)
-        self._bridge.autoclicker_toggle_requested.connect(self._toggle_autoclicker)
+        self._bridge.record_toggle_requested.connect(
+            lambda: self._toggle_recording(from_hotkey=True)
+        )
+        self._bridge.play_toggle_requested.connect(
+            lambda: self._toggle_playback(from_hotkey=True)
+        )
+        self._bridge.autoclicker_toggle_requested.connect(
+            lambda: self._toggle_autoclicker(from_hotkey=True)
+        )
         self._bridge.emergency_stop_requested.connect(self._emergency_stop_all)
         self._bridge.player_state_changed.connect(self._on_player_state_changed)
         self._bridge.autoclicker_state_changed.connect(self._on_autoclicker_state_changed)
@@ -491,6 +565,7 @@ class MainWindow(QMainWindow):
         self._header_host.sync_height()
 
     def _switch_page(self, index: int) -> None:
+        self._settings_tab.cancel_active_captures()
         self._stack.setCurrentIndex(index)
         self._page_heading.setText(self.PAGE_TITLES[index])
         if index == 0:
@@ -522,6 +597,7 @@ class MainWindow(QMainWindow):
         return self._config.pip_last_mode
 
     def enter_pip_mode(self, mode: PipMode | None = None) -> None:
+        self._settings_tab.cancel_active_captures()
         chosen: PipMode = mode or self._resolve_pip_mode_for_current_tab()
         self._config.pip_last_mode = chosen
         self._pip.set_mode(chosen)
@@ -564,6 +640,7 @@ class MainWindow(QMainWindow):
     def _sync_pip_view(self) -> None:
         doc = self._editor.document
         target_lbl = self._config.target_window.display_label()
+        any_busy = self._is_any_operation_active()
         self._pip.set_status_pill(
             self._current_pill_text,
             self._current_pill_state,
@@ -583,6 +660,7 @@ class MainWindow(QMainWindow):
             has_events=not doc.is_empty,
             countdown_kind=self._countdown_kind,
             countdown_left=self._countdown_left,
+            any_busy=any_busy,
         )
         if not self._recorder.is_recording and not self._player.is_playing:
             self._pip.set_macro_telemetry(
@@ -597,6 +675,7 @@ class MainWindow(QMainWindow):
             config=self._clicker_tab.get_config(),
             clicks=self._autoclicker.clicks_performed,
             target_label=target_lbl,
+            any_busy=any_busy,
         )
 
     # --- Pin Sempre no Topo [V2] ---
@@ -689,15 +768,19 @@ class MainWindow(QMainWindow):
     # --- Pasta dedicada macros/, Watcher [S2], Gestão [S3] e Última Macro [S4] ---
 
     def _init_macros_folder_and_watcher(self) -> None:
-        macros_dir = ensure_macros_dir()
-        migrated = migrate_legacy_macros(target_dir=macros_dir)
+        self._macros_dir = ensure_macros_dir()
+        migrated: list[Path] = []
+        if not self._config.legacy_macros_migrated:
+            migrated = migrate_legacy_macros(target_dir=self._macros_dir)
+            self._config.legacy_macros_migrated = True
+            self._schedule_config_save()
         watched = self._macros_watcher.directories()
         if watched:
             self._macros_watcher.removePaths(watched)
-        self._macros_watcher.addPath(str(macros_dir))
+        self._macros_watcher.addPath(str(self._macros_dir))
 
         self._refresh_macro_library()
-        reopened = self._reopen_last_macro(macros_dir)
+        reopened = self._reopen_last_macro(self._macros_dir)
         if migrated and not reopened:
             self.statusBar().showMessage(
                 f"{len(migrated)} macro(s) migrada(s) para a pasta macros/.", 5000
@@ -729,13 +812,12 @@ class MainWindow(QMainWindow):
 
         self._current_macro_path = candidate
         self._config.last_macro_path = str(candidate)
-        self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
         self._refresh_macro_library()
         return True
 
     def _refresh_macro_library(self) -> None:
-        self._library_entries = list_library_macros()
+        self._library_entries = list_library_macros(directory=self._macros_dir)
         cur_path = str(self._current_macro_path) if self._current_macro_path else None
         self._macro_tab.set_library_entries(
             self._library_entries, current_path=cur_path
@@ -743,27 +825,26 @@ class MainWindow(QMainWindow):
         self._sync_pip_view()
 
     def _on_open_macros_folder(self) -> None:
-        folder = ensure_macros_dir()
+        folder = ensure_macros_dir(self._macros_dir)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _on_load_from_library(self, path_str: str) -> None:
         if self._is_any_operation_active():
+            self._refresh_macro_library()
             return
         target_path = Path(path_str)
-        if self._current_macro_path is not None and not self._editor.is_dirty:
-            try:
-                if self._current_macro_path.resolve() == target_path.resolve():
-                    return
-            except OSError:
-                if str(self._current_macro_path).lower() == str(target_path).lower():
-                    return
+        if not self._editor.is_dirty and self._same_path(
+            self._current_macro_path, target_path
+        ):
+            return
         if not self._confirm_discard_unsaved():
             self._refresh_macro_library()
             return
         try:
             doc = load_macro_from_library(path_str)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao abrir macro", str(exc))
+            self._refresh_macro_library()
+            QMessageBox.critical(self._dialog_parent(), "Erro ao abrir macro", str(exc))
             return
         self._current_macro_path = target_path
         self._config.last_macro_path = str(self._current_macro_path)
@@ -784,7 +865,7 @@ class MainWindow(QMainWindow):
         try:
             new_path = duplicate_library_macro(src_path)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao duplicar macro", str(exc))
+            QMessageBox.critical(self._dialog_parent(), "Erro ao duplicar macro", str(exc))
             return
         self._refresh_macro_library()
         self.statusBar().showMessage(f"Cópia criada: {new_path.name}", 4000)
@@ -803,7 +884,7 @@ class MainWindow(QMainWindow):
             current_label = old_path.stem
 
         new_name, ok = QInputDialog.getText(
-            self,
+            self._dialog_parent(),
             "Renomear macro",
             "Novo nome da macro:",
             text=current_label,
@@ -813,16 +894,32 @@ class MainWindow(QMainWindow):
         cleaned = new_name.strip()
         if not cleaned or cleaned == current_label:
             return
+
+        is_current = self._same_path(self._current_macro_path, old_path)
         try:
-            new_path = rename_library_macro(old_path, cleaned)
+            if is_current and self._editor.is_dirty:
+                macros_dir = ensure_macros_dir(self._macros_dir)
+                doc = self._editor.document
+                doc.name = cleaned
+                doc.capture_filters = self._macro_tab.get_capture_filters()
+                candidate_new = macros_dir / f"{sanitize_macro_filename(cleaned)}.macker.json"
+                if candidate_new.exists() and not self._same_path(old_path, candidate_new):
+                    raise FileExistsError(
+                        f"Já existe uma macro com o nome '{candidate_new.name}'."
+                    )
+                new_path = save_macro_to_library(
+                    doc, name=cleaned, directory=macros_dir
+                )
+                if not self._same_path(old_path, new_path) and old_path.exists():
+                    delete_library_macro(old_path)
+                self._editor.mark_saved()
+            else:
+                new_path = rename_library_macro(old_path, cleaned)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao renomear macro", str(exc))
+            QMessageBox.critical(self._dialog_parent(), "Erro ao renomear macro", str(exc))
             return
 
-        if (
-            self._current_macro_path is not None
-            and str(self._current_macro_path).lower() == str(old_path).lower()
-        ):
+        if is_current:
             self._current_macro_path = new_path
             self._config.last_macro_path = str(new_path)
             self._editor.document.name = cleaned
@@ -843,7 +940,7 @@ class MainWindow(QMainWindow):
             self._refresh_macro_library()
             return
         ans = QMessageBox.question(
-            self,
+            self._dialog_parent(),
             "Excluir macro",
             f"Excluir permanentemente '{target.name}' da pasta macros/?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -854,13 +951,10 @@ class MainWindow(QMainWindow):
         try:
             delete_library_macro(target)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao excluir macro", str(exc))
+            QMessageBox.critical(self._dialog_parent(), "Erro ao excluir macro", str(exc))
             return
 
-        if (
-            self._current_macro_path is not None
-            and str(self._current_macro_path).lower() == str(target).lower()
-        ):
+        if self._same_path(self._current_macro_path, target):
             self._current_macro_path = None
             self._config.last_macro_path = ""
             if not self._editor.is_dirty:
@@ -899,7 +993,7 @@ class MainWindow(QMainWindow):
         self._target_combo.clear()
         self._target_combo.addItem("Qualquer janela", TargetWindowConfig(mode="any"))
 
-        selected_idx = 0
+        window_cfgs: list[TargetWindowConfig] = []
         for win in self._visible_windows:
             cfg = TargetWindowConfig(
                 mode="window",
@@ -909,19 +1003,44 @@ class MainWindow(QMainWindow):
                 resume_delay_ms=saved.resume_delay_ms,
             )
             self._target_combo.addItem(win.display_label(), cfg)
-            if preserve_saved and saved.is_window_targeted:
-                same_hwnd = saved.hwnd > 0 and win.hwnd == saved.hwnd
-                same_proc = (
-                    saved.process_name
-                    and win.process_name
-                    and saved.process_name.lower() == win.process_name.lower()
-                )
-                if same_hwnd or same_proc:
-                    selected_idx = self._target_combo.count() - 1
+            window_cfgs.append(cfg)
+
+        selected_idx = 0
+        if preserve_saved and saved.is_window_targeted:
+            saved_proc = saved.process_name.strip().lower()
+            saved_title = saved.window_title.strip().lower()
+            if saved.hwnd > 0:
+                for i, cfg in enumerate(window_cfgs, start=1):
+                    win_proc = cfg.process_name.strip().lower()
+                    if cfg.hwnd == saved.hwnd and (
+                        not saved_proc or win_proc == saved_proc
+                    ):
+                        selected_idx = i
+                        break
+            if selected_idx == 0 and saved_proc and saved_title:
+                for i, cfg in enumerate(window_cfgs, start=1):
+                    win_proc = cfg.process_name.strip().lower()
+                    win_title = cfg.window_title.strip().lower()
+                    if win_proc == saved_proc and (
+                        win_title == saved_title or saved_title in win_title
+                    ):
+                        selected_idx = i
+                        break
+            if selected_idx == 0 and saved_proc:
+                for i, cfg in enumerate(window_cfgs, start=1):
+                    if cfg.process_name.strip().lower() == saved_proc:
+                        selected_idx = i
+                        break
 
         if preserve_saved and saved.is_window_targeted and selected_idx == 0:
             self._target_combo.addItem(f"{saved.display_label()} (fechada)", saved)
             selected_idx = self._target_combo.count() - 1
+        elif preserve_saved and selected_idx > 0:
+            sel_cfg = self._target_combo.itemData(selected_idx)
+            if isinstance(sel_cfg, TargetWindowConfig):
+                self._config.target_window = TargetWindowConfig.from_dict(
+                    sel_cfg.to_dict()
+                )
 
         self._target_combo.setCurrentIndex(selected_idx)
         self._target_combo.setToolTip(self._target_combo.currentText())
@@ -962,7 +1081,10 @@ class MainWindow(QMainWindow):
         )
         self._config.autoclicker = self._clicker_tab.get_config()
         self._config.autoclicker_presets = self._clicker_tab.get_presets()
-        save_config(self._config)
+        try:
+            save_config(self._config)
+        except OSError as exc:
+            _logger.warning("Falha ao salvar config.json: %s", exc)
 
     # --- Status Pill, Pulso REC [V3], Polling Leve e HUD ---
 
@@ -1025,7 +1147,9 @@ class MainWindow(QMainWindow):
             )
             if self._config.show_hud and not self._pip_active:
                 self._hud.show_status(
-                    f"REC  {sec // 60:02d}:{sec % 60:02d}  •  {total_ev}", "recording"
+                    f"REC  {sec // 60:02d}:{sec % 60:02d}  •  {total_ev}",
+                    "recording",
+                    anchor_point=self._hud_anchor_point(),
                 )
             return
 
@@ -1040,14 +1164,22 @@ class MainWindow(QMainWindow):
                 )
                 self._pip.set_macro_telemetry(f"Aguardando foco: {target_lbl}")
                 if self._config.show_hud and not self._pip_active:
-                    self._hud.show_status("PAUSADO  •  Foco", "paused_focus")
+                    self._hud.show_status(
+                        "PAUSADO  •  Foco",
+                        "paused_focus",
+                        anchor_point=self._hud_anchor_point(),
+                    )
             else:
                 self.statusBar().showMessage(f"Reproduzindo — ciclo {cyc}/{tot_txt}")
                 self._pip.set_macro_telemetry(
                     f"Alvo: {target_lbl}  •  Ciclo {cyc}/{tot_txt}"
                 )
                 if self._config.show_hud and not self._pip_active:
-                    self._hud.show_status(f"PLAY  {cyc}/{tot_txt}", "playing")
+                    self._hud.show_status(
+                        f"PLAY  {cyc}/{tot_txt}",
+                        "playing",
+                        anchor_point=self._hud_anchor_point(),
+                    )
             return
 
         if self._autoclicker.is_running:
@@ -1059,25 +1191,31 @@ class MainWindow(QMainWindow):
                     f"Pausado — aguardando foco em {target_lbl}"
                 )
                 if self._config.show_hud and not self._pip_active:
-                    self._hud.show_status("PAUSADO  •  Foco", "paused_focus")
+                    self._hud.show_status(
+                        "PAUSADO  •  Foco",
+                        "paused_focus",
+                        anchor_point=self._hud_anchor_point(),
+                    )
             elif self._config.show_hud and not self._pip_active:
-                self._hud.show_status(f"CLICKER  •  {clicks}", "running")
+                self._hud.show_status(
+                    f"CLICKER  •  {clicks}",
+                    "running",
+                    anchor_point=self._hud_anchor_point(),
+                )
 
     # --- Contagem Regressiva ---
 
     def _start_countdown(self, kind: str) -> None:
         self._countdown_kind = kind
         self._countdown_left = self._config.countdown_s
-        self._macro_tab.set_runtime_state(
-            recording=False,
-            playback_state="idle",
-            countdown_kind=kind,
-            countdown_left=self._countdown_left,
-        )
+        self._sync_busy_states()
         self._set_status_pill(f"EM {self._countdown_left}s", "countdown")
-        self._sync_pip_view()
         if self._config.show_hud and not self._pip_active:
-            self._hud.show_status(f"INICIANDO EM {self._countdown_left}s", "countdown")
+            self._hud.show_status(
+                f"INICIANDO EM {self._countdown_left}s",
+                "countdown",
+                anchor_point=self._hud_anchor_point(),
+            )
         self._countdown_timer.start()
 
     def _cancel_countdown(self) -> None:
@@ -1086,29 +1224,21 @@ class MainWindow(QMainWindow):
         self._countdown_timer.stop()
         self._countdown_kind = None
         self._countdown_left = 0
-        self._macro_tab.set_runtime_state(
-            recording=self._recorder.is_recording,
-            playback_state=self._player.state,
-        )
+        self._sync_busy_states()
         self._set_status_pill("PRONTO", "idle")
-        self._sync_pip_view()
         self._hud.hide()
         self.statusBar().showMessage("Contagem cancelada.", 3000)
 
     def _on_countdown_tick(self) -> None:
         self._countdown_left -= 1
         if self._countdown_left > 0:
-            self._macro_tab.set_runtime_state(
-                recording=False,
-                playback_state="idle",
-                countdown_kind=self._countdown_kind,
-                countdown_left=self._countdown_left,
-            )
+            self._sync_busy_states()
             self._set_status_pill(f"EM {self._countdown_left}s", "countdown")
-            self._sync_pip_view()
             if self._config.show_hud and not self._pip_active:
                 self._hud.show_status(
-                    f"INICIANDO EM {self._countdown_left}s", "countdown"
+                    f"INICIANDO EM {self._countdown_left}s",
+                    "countdown",
+                    anchor_point=self._hud_anchor_point(),
                 )
             return
 
@@ -1123,7 +1253,9 @@ class MainWindow(QMainWindow):
 
     # --- Fluxo Macro Recorder ---
 
-    def _toggle_recording(self) -> None:
+    def _toggle_recording(self, *, from_hotkey: bool = False) -> None:
+        if from_hotkey and QApplication.activeModalWidget() is not None:
+            return
         if self._countdown_kind == "record":
             self._cancel_countdown()
             return
@@ -1146,11 +1278,15 @@ class MainWindow(QMainWindow):
             and not filters.record_mouse_movement
         ):
             QMessageBox.warning(
-                self,
+                self._dialog_parent(),
                 "Nenhum filtro ativo",
                 "Ative pelo menos uma opção de captura (Teclado, Cliques ou Movimento).",
             )
             return
+
+        if not from_hotkey and not self._pip_active and self.isVisible():
+            if not self._confirm_discard_unsaved():
+                return
 
         if self._config.countdown_s > 0:
             self._start_countdown("record")
@@ -1164,14 +1300,21 @@ class MainWindow(QMainWindow):
 
         self._recorder.start(
             filters,
-            ignored_bindings=self._config.hotkeys.all_bindings(),
+            ignored_bindings=[
+                b
+                for b in (
+                    self._config.hotkeys.record_toggle,
+                    self._config.hotkeys.emergency_stop,
+                )
+                if b is not None
+            ],
             ignore_pid=ignore_pid,
             name=current_doc.name,
+            initial_held_vks=self._hotkeys.get_pressed_vks(),
         )
         play_feedback_tone("record_start", enabled=self._config.beep_feedback)
-        self._macro_tab.set_runtime_state(recording=True, playback_state="idle")
+        self._sync_busy_states()
         self._set_status_pill("GRAVANDO", "recording")
-        self._sync_pip_view()
         self.statusBar().showMessage("Gravando...")
         self._sync_polling_timer()
 
@@ -1180,24 +1323,35 @@ class MainWindow(QMainWindow):
             return
         prev = self._editor.document
         doc = self._recorder.stop()
+        play_feedback_tone("record_stop", enabled=self._config.beep_feedback)
+
+        if doc.is_empty:
+            self._sync_busy_states()
+            self._set_status_pill("PRONTO", "idle")
+            self._sync_polling_timer()
+            self.statusBar().showMessage("Gravação vazia descartada.", 4000)
+            return
+
         doc.playback_repeat = prev.playback_repeat
         doc.infinite_repeat = prev.infinite_repeat
         doc.playback_speed = prev.playback_speed
         doc.cycle_delay_ms = prev.cycle_delay_ms
 
-        play_feedback_tone("record_stop", enabled=self._config.beep_feedback)
-        self._macro_tab.load_document_into_ui(doc, dirty=not doc.is_empty)
-        self._macro_tab.set_runtime_state(recording=False, playback_state="idle")
+        self._macro_tab.load_document_into_ui(doc, dirty=True, undoable=True)
+        self._sync_busy_states()
         self._set_status_pill("PRONTO", "idle")
         self._update_window_title()
-        self._sync_pip_view()
         self._sync_polling_timer()
         self.statusBar().showMessage(
             f"Gravação concluída: {len(doc.keyboard_actions)} teclas, {len(doc.mouse_events)} mouse.",
             5000,
         )
 
-    def _toggle_playback(self, *, from_pip: bool = False) -> None:
+    def _toggle_playback(
+        self, *, from_pip: bool = False, from_hotkey: bool = False
+    ) -> None:
+        if from_hotkey and QApplication.activeModalWidget() is not None:
+            return
         if self._countdown_kind == "play":
             self._cancel_countdown()
             return
@@ -1222,7 +1376,10 @@ class MainWindow(QMainWindow):
             and self._config.pip_focus_target_on_start
             and self._config.target_window.is_window_targeted
         ):
-            focus_target_window(self._config.target_window)
+            if not focus_target_window(self._config.target_window):
+                self.statusBar().showMessage(
+                    "Não foi possível focar a janela alvo automaticamente.", 4000
+                )
 
         if self._config.countdown_s > 0:
             self._start_countdown("play")
@@ -1231,15 +1388,19 @@ class MainWindow(QMainWindow):
 
     def _begin_playback_now(self) -> None:
         doc = self._editor.document
-        self._player.play(doc, target_window=self._config.target_window)
+        if not self._player.play(doc, target_window=self._config.target_window):
+            self._sync_busy_states()
+            self._set_status_pill("PRONTO", "idle")
+            self._hud.hide()
+            self._sync_polling_timer()
+            self.statusBar().showMessage("Não foi possível iniciar a reprodução.", 3000)
+            return
+        self._sync_busy_states()
         self._sync_polling_timer()
 
     def _on_player_state_changed(self, state_str: str) -> None:
         state: PlaybackState = state_str  # type: ignore[assignment]
-        self._macro_tab.set_runtime_state(
-            recording=self._recorder.is_recording,
-            playback_state=state,
-        )
+        self._sync_busy_states()
         if state == "running":
             play_feedback_tone("play_start", enabled=self._config.beep_feedback)
             self._set_status_pill("REPRODUZINDO", "playing")
@@ -1259,7 +1420,11 @@ class MainWindow(QMainWindow):
 
     # --- Fluxo Auto Clicker ---
 
-    def _toggle_autoclicker(self, *, from_pip: bool = False) -> None:
+    def _toggle_autoclicker(
+        self, *, from_pip: bool = False, from_hotkey: bool = False
+    ) -> None:
+        if from_hotkey and QApplication.activeModalWidget() is not None:
+            return
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=False)
             return
@@ -1277,18 +1442,28 @@ class MainWindow(QMainWindow):
             and self._config.pip_focus_target_on_start
             and self._config.target_window.is_window_targeted
         ):
-            focus_target_window(self._config.target_window)
+            if not focus_target_window(self._config.target_window):
+                self.statusBar().showMessage(
+                    "Não foi possível focar a janela alvo automaticamente.", 4000
+                )
 
         cfg = self._clicker_tab.get_config()
         self._schedule_config_save()
         self._clicker_tab.set_click_count(0)
-        self._autoclicker.start(cfg, target_window=self._config.target_window)
+        if not self._autoclicker.start(cfg, target_window=self._config.target_window):
+            self._sync_busy_states()
+            self._set_status_pill("PRONTO", "idle")
+            self._hud.hide()
+            self._sync_polling_timer()
+            self.statusBar().showMessage("Não foi possível iniciar o Auto Clicker.", 3000)
+            return
+        self._sync_busy_states()
         self._sync_polling_timer()
 
     def _on_autoclicker_state_changed(self, state_str: str) -> None:
         state: ClickerState = state_str  # type: ignore[assignment]
-        self._clicker_tab.set_runtime_state(state)
         self._clicker_tab.set_click_count(self._autoclicker.clicks_performed)
+        self._sync_busy_states()
         if state == "running":
             play_feedback_tone("play_start", enabled=self._config.beep_feedback)
             self._set_status_pill("AUTO CLICKER", "running")
@@ -1311,16 +1486,18 @@ class MainWindow(QMainWindow):
             return
         self._hotkeys.pause()
         self._picker_overlay.open_fullscreen()
+        self._sync_busy_states()
 
     def _on_position_picked(self, x: int, y: int) -> None:
         self._hotkeys.resume()
         self._clicker_tab.set_picked_position(x, y)
         self._schedule_config_save()
-        self._sync_pip_view()
+        self._sync_busy_states()
         self.statusBar().showMessage(f"Coordenada capturada: X={x}, Y={y}.", 4000)
 
     def _on_position_pick_cancelled(self) -> None:
         self._hotkeys.resume()
+        self._sync_busy_states()
         self.statusBar().showMessage("Captura cancelada.", 3000)
 
     # --- Kill-Switch ---
@@ -1338,7 +1515,7 @@ class MainWindow(QMainWindow):
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=False)
         self._set_status_pill("PRONTO", "idle")
-        self._sync_pip_view()
+        self._sync_busy_states()
         self._sync_polling_timer()
         self.statusBar().showMessage("Operação interrompida.", 4000)
 
@@ -1348,7 +1525,7 @@ class MainWindow(QMainWindow):
         if not self._editor.is_dirty:
             return True
         ans = QMessageBox.question(
-            self,
+            self._dialog_parent(),
             "Alterações não salvas",
             "Existem alterações não salvas na macro atual. Deseja descartar?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1357,6 +1534,8 @@ class MainWindow(QMainWindow):
         return ans == QMessageBox.StandardButton.Yes
 
     def _on_new_macro(self) -> None:
+        if self._is_any_operation_active():
+            return
         if not self._confirm_discard_unsaved():
             return
         self._current_macro_path = None
@@ -1369,11 +1548,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Nova macro.", 3000)
 
     def _on_open_macro(self) -> None:
+        if self._is_any_operation_active():
+            return
         if not self._confirm_discard_unsaved():
             return
-        default_dir = str(ensure_macros_dir())
+        default_dir = str(ensure_macros_dir(self._macros_dir))
         file_path, _ = QFileDialog.getOpenFileName(
-            self,
+            self._dialog_parent(),
             "Abrir Macro",
             default_dir,
             "Macros do Macker (*.macker.json *.json);;Todos os arquivos (*.*)",
@@ -1383,7 +1564,7 @@ class MainWindow(QMainWindow):
         try:
             doc = load_macro(file_path)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao abrir", str(exc))
+            QMessageBox.critical(self._dialog_parent(), "Erro ao abrir", str(exc))
             return
 
         self._current_macro_path = Path(file_path)
@@ -1396,12 +1577,56 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Aberta: {self._current_macro_path.name}", 4000)
 
     def _on_save_macro(self) -> None:
+        if self._is_any_operation_active():
+            return
         doc = self._editor.document
-        doc.name = self._macro_tab.get_macro_name()
+        raw_name = self._macro_tab.get_macro_name()
+        doc.name = raw_name
+        doc.capture_filters = self._macro_tab.get_capture_filters()
+
+        macros_dir = ensure_macros_dir(self._macros_dir)
+        safe_name = sanitize_macro_filename(raw_name)
+        library_target = macros_dir / f"{safe_name}.macker.json"
+
+        in_library = False
+        if self._current_macro_path is not None:
+            try:
+                in_library = (
+                    self._current_macro_path.resolve().parent == macros_dir.resolve()
+                )
+            except OSError:
+                in_library = (
+                    str(self._current_macro_path.parent).lower()
+                    == str(macros_dir).lower()
+                )
+
+        if self._current_macro_path is not None and not in_library:
+            target_path = self._current_macro_path
+            save_to_external = True
+        else:
+            target_path = library_target
+            save_to_external = False
+
+        if target_path.exists() and not self._same_path(
+            self._current_macro_path, target_path
+        ):
+            ans = QMessageBox.question(
+                self._dialog_parent(),
+                "Sobrescrever macro",
+                f"Já existe uma macro chamada '{target_path.name}'. Deseja sobrescrever?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
         try:
-            saved = save_macro_to_library(doc)
+            if save_to_external:
+                saved = save_macro(doc, target_path)
+            else:
+                saved = save_macro_to_library(doc, directory=macros_dir)
         except Exception as exc:
-            QMessageBox.critical(self, "Erro ao salvar", str(exc))
+            QMessageBox.critical(self._dialog_parent(), "Erro ao salvar", str(exc))
             return
 
         self._current_macro_path = saved
@@ -1410,7 +1635,12 @@ class MainWindow(QMainWindow):
         self._update_window_title()
         self._refresh_macro_library()
         self._schedule_config_save()
-        self.statusBar().showMessage(f"Salva em macros/{saved.name}", 4000)
+        label = (
+            saved.name
+            if save_to_external
+            else f"macros/{saved.name}"
+        )
+        self.statusBar().showMessage(f"Salva em {label}", 4000)
 
     # --- Configurações, Tema e UAC ---
 
@@ -1431,6 +1661,7 @@ class MainWindow(QMainWindow):
         theme = normalize_theme(theme_str)
         self._config.theme = theme
         self._apply_theme(theme)
+        self._schedule_config_save()
 
     def _on_settings_options_changed(self) -> None:
         opts = self._settings_tab.get_options()
@@ -1452,9 +1683,15 @@ class MainWindow(QMainWindow):
         self._schedule_config_save()
 
     def _on_restart_as_admin(self) -> None:
-        self._flush_config_to_disk()
-        if restart_as_admin():
-            self._quit_application()
+        self._stop_active_operations_for_dialog()
+        if not self._confirm_discard_unsaved():
+            return
+        self.shutdown()
+        if self._on_release_single_instance is not None:
+            self._on_release_single_instance()
+        if restart_as_admin(extra_args=("--restarting",)):
+            self._force_quit = True
+            QApplication.quit()
         else:
             self.statusBar().showMessage("Elevação UAC cancelada.", 3000)
 
@@ -1553,9 +1790,11 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
-        if not self._force_quit and not self._confirm_discard_unsaved():
-            event.ignore()
-            return
+        if not self._force_quit:
+            self._stop_active_operations_for_dialog()
+            if not self._confirm_discard_unsaved():
+                event.ignore()
+                return
 
         self.shutdown()
         event.accept()

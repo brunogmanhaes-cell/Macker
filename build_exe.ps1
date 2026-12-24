@@ -1,27 +1,37 @@
 ﻿<#
 .SYNOPSIS
-    Compila o executável único Macker.exe v2.3.0 em app\Macker.exe com ícone próprio, metadados Windows, consolidação da pasta app\macros\ e pacote opcional limpo para GitHub Releases.
+    Compila o executável Macker.exe v2.3.1 em app\Macker.exe (ou dist\Macker\ com -OneDir),
+    com ícone próprio, metadados Windows, preservação/consolidação segura de app\macros\ e
+    empacotamento opcional limpo para GitHub Releases (-Zip).
 
 .EXAMPLE
     .\build_exe.ps1
     .\build_exe.ps1 -Zip
     .\build_exe.ps1 -OneDir
-    .\build_exe.ps1 -Mode nuitka
+    .\build_exe.ps1 -Mode nuitka -Zip
 #>
 param(
     [ValidateSet("pyinstaller", "nuitka")]
     [string]$Mode = "pyinstaller",
     [switch]$OneFile,
     [switch]$OneDir,
-    [switch]$Zip
+    [switch]$Zip,
+    [switch]$ConsolidateLegacy
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+
+if ($OneFile -and $OneDir) {
+    throw "Use -OneFile ou -OneDir, não ambos."
+}
+
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $IconPath = Join-Path $ProjectRoot "assets\macker.ico"
 $VersionFile = Join-Path $ProjectRoot "version_info.txt"
+$PyProjectFile = Join-Path $ProjectRoot "pyproject.toml"
+$InitFile = Join-Path $ProjectRoot "src\macker\__init__.py"
 
 if (-not (Test-Path $Python)) {
     throw "Ambiente virtual não encontrado em $Python. Crie a .venv e instale as dependências primeiro."
@@ -30,12 +40,184 @@ if (-not (Test-Path $Python)) {
 $UseOneFile = -not $OneDir
 $BuildRoot = Join-Path $ProjectRoot "build"
 
+function Get-SynchronizedVersion {
+    param(
+        [string]$PyExe,
+        [string]$PyProjectPath,
+        [string]$VersionInfoPath
+    )
+
+    $initVer = (& $PyExe -c "import sys; sys.path.insert(0, 'src'); import macker; print(macker.__version__)").Trim()
+    if (-not $initVer) {
+        throw "Não foi possível ler __version__ em src\macker\__init__.py."
+    }
+
+    $pyProjectVer = (& $PyExe -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path(r'$PyProjectPath').read_text(encoding='utf-8'))['project']['version'])").Trim()
+    if ($initVer -ne $pyProjectVer) {
+        throw "Divergência de versão: src\macker\__init__.py='$initVer' != pyproject.toml='$pyProjectVer'."
+    }
+
+    if ($initVer -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
+        throw "Formato de versão inválido: '$initVer'. Esperado X.Y.Z ou X.Y.Z.W."
+    }
+    $v4Part = if ($Matches[4]) { $Matches[4] } else { "0" }
+    $version4 = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$v4Part"
+    $expectedTuple = "$($Matches[1]), $($Matches[2]), $($Matches[3]), $v4Part"
+
+    if (-not (Test-Path $VersionInfoPath)) {
+        throw "Arquivo de versão não encontrado: $VersionInfoPath"
+    }
+    $verInfoText = Get-Content -Path $VersionInfoPath -Raw -Encoding UTF8
+    if ($verInfoText -notmatch ("filevers=\(" + [regex]::Escape($expectedTuple) + "\)")) {
+        throw "Divergência em version_info.txt: filevers não corresponde a ($expectedTuple)."
+    }
+    if ($verInfoText -notmatch ("prodvers=\(" + [regex]::Escape($expectedTuple) + "\)")) {
+        throw "Divergência em version_info.txt: prodvers não corresponde a ($expectedTuple)."
+    }
+    if ($verInfoText -notmatch ('StringStruct\("FileVersion",\s*"' + [regex]::Escape($version4) + '"\)')) {
+        throw "Divergência em version_info.txt: FileVersion não corresponde a $version4."
+    }
+    if ($verInfoText -notmatch ('StringStruct\("ProductVersion",\s*"' + [regex]::Escape($version4) + '"\)')) {
+        throw "Divergência em version_info.txt: ProductVersion não corresponde a $version4."
+    }
+
+    return @{
+        Version = $initVer
+        Version4 = $version4
+    }
+}
+
+function Backup-TargetMacros {
+    param(
+        [string]$SourceDir,
+        [string]$BackupParentDir
+    )
+
+    if (-not (Test-Path $SourceDir)) {
+        return $null
+    }
+    $existing = Get-ChildItem -Path $SourceDir -Recurse -File -Force -ErrorAction SilentlyContinue
+    if (-not $existing -or $existing.Count -eq 0) {
+        return $null
+    }
+
+    New-Item -ItemType Directory -Path $BackupParentDir -Force | Out-Null
+    $backupPath = Join-Path $BackupParentDir ("_macros_backup_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $backupPath -Force | Out-Null
+
+    foreach ($entry in (Get-ChildItem -Path $SourceDir -Force -ErrorAction SilentlyContinue)) {
+        Copy-Item -Path $entry.FullName -Destination $backupPath -Recurse -Force
+    }
+    Write-Host "Backup temporário criado para $SourceDir ($($existing.Count) arquivo(s))." -ForegroundColor DarkCyan
+    return $backupPath
+}
+
+function Restore-MacroBackup {
+    param(
+        [string]$BackupDir,
+        [string]$TargetDir
+    )
+
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    if (-not $BackupDir -or -not (Test-Path $BackupDir)) {
+        return $true
+    }
+    foreach ($entry in (Get-ChildItem -Path $BackupDir -Force -ErrorAction SilentlyContinue)) {
+        Copy-Item -Path $entry.FullName -Destination $TargetDir -Recurse -Force
+    }
+    Write-Host "Macros restauradas em $TargetDir." -ForegroundColor DarkCyan
+    return $true
+}
+
+function Invoke-MacroConsolidation {
+    param(
+        [string]$TargetMacrosDir,
+        [string]$ProjectRootDir,
+        [bool]$IncludeAppDataLegacy,
+        [bool]$WriteInitMarker
+    )
+
+    New-Item -ItemType Directory -Path $TargetMacrosDir -Force | Out-Null
+    $initMarker = Join-Path $TargetMacrosDir ".macker_initialized"
+    $hasInitialized = (Test-Path $initMarker) -or [bool](
+        Get-ChildItem -Path $TargetMacrosDir -Filter "*.macker.json" -File -ErrorAction SilentlyContinue
+    )
+
+    $macroSources = @(
+        (Join-Path $ProjectRootDir "dist\Macker\macros"),
+        (Join-Path $ProjectRootDir "macros")
+    )
+    if ($IncludeAppDataLegacy -or -not $hasInitialized) {
+        try {
+            if ($env:APPDATA) {
+                $macroSources += (Join-Path $env:APPDATA "Macker\macros")
+            }
+        } catch {
+            # Ambiente restrito sem acesso a APPDATA
+        }
+    }
+
+    $consolidated = 0
+    foreach ($srcDir in $macroSources) {
+        if (-not $srcDir) { continue }
+        try {
+            $srcFull = [System.IO.Path]::GetFullPath($srcDir)
+            $dstFull = [System.IO.Path]::GetFullPath($TargetMacrosDir)
+            if ($srcFull.Equals($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            if (-not (Test-Path $srcDir)) { continue }
+            Get-ChildItem -Path $srcDir -Filter "*.macker.json" -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $destFile = Join-Path $TargetMacrosDir $_.Name
+                if (-not (Test-Path $destFile)) {
+                    Copy-Item -Path $_.FullName -Destination $destFile -Force
+                    $consolidated++
+                }
+            }
+        } catch {
+            # Ignora pastas sem permissão de leitura no sandbox
+        }
+    }
+
+    if ($WriteInitMarker -and -not (Test-Path $initMarker)) {
+        "initialized" | Set-Content -Path $initMarker -Encoding ascii
+    }
+    return $consolidated
+}
+
+function New-CleanReleaseZip {
+    param(
+        [string]$SourceDir,
+        [string]$ProjectRootDir,
+        [string]$Version
+    )
+
+    $distDir = Join-Path $ProjectRootDir "dist"
+    New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+    $zipName = "Macker-v$Version-win64.zip"
+    $zipPath = Join-Path $distDir $zipName
+    $shaPath = "$zipPath.sha256"
+    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $SourceDir,
+        $zipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+    $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+    "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
+    Write-Host "Pacote Release limpo gerado: dist\$zipName (SHA-256 salvo, sem macros pessoais)" -ForegroundColor Green
+}
+
 Push-Location $ProjectRoot
 $MacrosBackup = $null
 $ReleaseStage = $null
+$RestoreSucceeded = $false
 try {
-    $Version = (& $Python -c "import sys; sys.path.insert(0, 'src'); import macker; print(macker.__version__)").Trim()
-    if (-not $Version) { $Version = "2.3.0" }
+    $verInfo = Get-SynchronizedVersion -PyExe $Python -PyProjectPath $PyProjectFile -VersionInfoPath $VersionFile
+    $Version = $verInfo.Version
+    $Version4 = $verInfo.Version4
 
     if (-not (Test-Path $IconPath)) {
         Write-Host "Gerando assets\macker.ico..." -ForegroundColor Cyan
@@ -45,33 +227,19 @@ try {
         }
     }
 
+    $AppDir = Join-Path $ProjectRoot "app"
+    $AppMacrosDir = Join-Path $AppDir "macros"
+    $AppExe = Join-Path $AppDir "Macker.exe"
+    $DistMacrosDir = Join-Path $ProjectRoot "dist\Macker\macros"
+    $TargetBackupSource = if ($UseOneFile) { $AppMacrosDir } else { $DistMacrosDir }
+    $MacrosBackup = Backup-TargetMacros -SourceDir $TargetBackupSource -BackupParentDir $BuildRoot
+    if (-not $MacrosBackup) {
+        $RestoreSucceeded = $true
+    }
+
+    New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
+
     if ($Mode -eq "pyinstaller") {
-        $AppDir = Join-Path $ProjectRoot "app"
-        $AppMacrosDir = Join-Path $AppDir "macros"
-        $AppExe = Join-Path $AppDir "Macker.exe"
-        $DistMacrosDir = Join-Path $ProjectRoot "dist\Macker\macros"
-
-        if ($UseOneFile -and (Test-Path $AppMacrosDir)) {
-            $existingAppMacros = Get-ChildItem -Path $AppMacrosDir -File -ErrorAction SilentlyContinue
-            if ($existingAppMacros) {
-                New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
-                $MacrosBackup = Join-Path $BuildRoot ("_macros_backup_" + [guid]::NewGuid().ToString("N"))
-                New-Item -ItemType Directory -Path $MacrosBackup -Force | Out-Null
-                Copy-Item -Path (Join-Path $AppMacrosDir "*") -Destination $MacrosBackup -Recurse -Force
-                Write-Host "Backup temporário criado para app\macros ($($existingAppMacros.Count) arquivo(s))." -ForegroundColor DarkCyan
-            }
-        }
-        elseif (-not $UseOneFile -and (Test-Path $DistMacrosDir)) {
-            $existingMacros = Get-ChildItem -Path $DistMacrosDir -File -ErrorAction SilentlyContinue
-            if ($existingMacros) {
-                New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
-                $MacrosBackup = Join-Path $BuildRoot ("_macros_backup_" + [guid]::NewGuid().ToString("N"))
-                New-Item -ItemType Directory -Path $MacrosBackup -Force | Out-Null
-                Copy-Item -Path (Join-Path $DistMacrosDir "*") -Destination $MacrosBackup -Recurse -Force
-                Write-Host "Backup temporário criado para dist\Macker\macros ($($existingMacros.Count) arquivo(s))." -ForegroundColor DarkCyan
-            }
-        }
-
         Write-Host "Gerando Macker.exe v$Version com PyInstaller (ícone próprio, metadados Windows, sem UPX)..." -ForegroundColor Cyan
 
         $args = @(
@@ -81,10 +249,11 @@ try {
             "--windowed",
             "--noupx",
             "--name", "Macker",
+            "--specpath", $BuildRoot,
             "--icon", $IconPath,
             "--version-file", $VersionFile,
-            "--add-data", "assets\macker.ico;assets",
-            "--paths", "src",
+            "--add-data", "$IconPath;assets",
+            "--paths", (Join-Path $ProjectRoot "src"),
             # Exclui módulos pesados do PySide6 não utilizados pelo Macker
             "--exclude-module", "PySide6.QtWebEngineCore",
             "--exclude-module", "PySide6.QtWebEngineWidgets",
@@ -111,7 +280,7 @@ try {
             $args += "--onedir"
         }
 
-        $args += "src\macker\main.py"
+        $args += (Join-Path $ProjectRoot "src\macker\main.py")
         & $Python @args
 
         if ($LASTEXITCODE -ne 0) {
@@ -133,66 +302,21 @@ try {
             }
 
             Copy-Item -Path $BuiltExe -Destination $AppExe -Force
+            $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $AppMacrosDir
+            $consolidated = Invoke-MacroConsolidation `
+                -TargetMacrosDir $AppMacrosDir `
+                -ProjectRootDir $ProjectRoot `
+                -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
+                -WriteInitMarker $true
 
-            if ($MacrosBackup -and (Test-Path $MacrosBackup)) {
-                Copy-Item -Path (Join-Path $MacrosBackup "*") -Destination $AppMacrosDir -Recurse -Force
-                Write-Host "Macros de app\macros restauradas." -ForegroundColor DarkCyan
-            }
-
-            # Consolidação e proteção [S4] das macros existentes sem sobrescrever edições em app\macros\
-            $MacroSources = @(
-                (Join-Path $ProjectRoot "dist\Macker\macros"),
-                (Join-Path $ProjectRoot "macros")
-            )
-            try {
-                if ($env:APPDATA) {
-                    $MacroSources += (Join-Path $env:APPDATA "Macker\macros")
-                }
-            } catch {
-                # Ambiente restrito sem acesso a APPDATA
-            }
-
-            $consolidated = 0
-            foreach ($srcDir in $MacroSources) {
-                if (-not $srcDir) { continue }
-                try {
-                    if (-not (Test-Path $srcDir)) { continue }
-                    Get-ChildItem -Path $srcDir -Filter "*.json" -File -ErrorAction SilentlyContinue | ForEach-Object {
-                        if ($_.Name.ToLower() -eq "config.json") { return }
-                        $destFile = Join-Path $AppMacrosDir $_.Name
-                        if (-not (Test-Path $destFile)) {
-                            Copy-Item -Path $_.FullName -Destination $destFile -Force
-                            $consolidated++
-                        }
-                    }
-                } catch {
-                    # Ignora pastas sem permissão de leitura no sandbox
-                }
-            }
-
-            Write-Host "Build único concluído: app\Macker.exe ($consolidated macro(s) consolidada(s) em app\macros\)" -ForegroundColor Green
+            Write-Host "Build único concluído: app\Macker.exe ($consolidated macro(s) *.macker.json consolidada(s) em app\macros\)" -ForegroundColor Green
 
             if ($Zip) {
-                New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
                 $ReleaseStage = Join-Path $BuildRoot ("_release_stage_" + [guid]::NewGuid().ToString("N"))
                 New-Item -ItemType Directory -Path $ReleaseStage -Force | Out-Null
                 New-Item -ItemType Directory -Path (Join-Path $ReleaseStage "macros") -Force | Out-Null
                 Copy-Item -Path $AppExe -Destination (Join-Path $ReleaseStage "Macker.exe") -Force
-
-                $zipName = "Macker-v$Version-win64.zip"
-                $zipPath = Join-Path $ProjectRoot "dist\$zipName"
-                $shaPath = "$zipPath.sha256"
-                if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-                Add-Type -AssemblyName System.IO.Compression.FileSystem
-                [System.IO.Compression.ZipFile]::CreateFromDirectory(
-                    $ReleaseStage,
-                    $zipPath,
-                    [System.IO.Compression.CompressionLevel]::Optimal,
-                    $false
-                )
-                $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-                "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
-                Write-Host "Pacote Release limpo gerado: dist\$zipName (SHA-256 salvo, sem macros pessoais)" -ForegroundColor Green
+                New-CleanReleaseZip -SourceDir $ReleaseStage -ProjectRootDir $ProjectRoot -Version $Version
             }
         } else {
             # Limpeza segura de traduções e plugins não utilizados no modo --onedir
@@ -215,45 +339,25 @@ try {
                     Remove-Item $d -Force -ErrorAction SilentlyContinue
                 }
             }
-            $DistMacrosDir = Join-Path $ProjectRoot "dist\Macker\macros"
             New-Item -ItemType Directory -Path $DistMacrosDir -Force | Out-Null
             Write-Host "Build concluída: dist\Macker\Macker.exe" -ForegroundColor Green
 
             if ($Zip) {
-                $zipName = "Macker-v$Version-win64.zip"
-                $zipPath = Join-Path $ProjectRoot "dist\$zipName"
-                $shaPath = "$zipPath.sha256"
-                if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-                Add-Type -AssemblyName System.IO.Compression.FileSystem
-                [System.IO.Compression.ZipFile]::CreateFromDirectory(
-                    (Join-Path $ProjectRoot "dist\Macker"),
-                    $zipPath,
-                    [System.IO.Compression.CompressionLevel]::Optimal,
-                    $false
-                )
-                $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-                "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
-                Write-Host "Pacote Release gerado: dist\$zipName (SHA-256 salvo, sem macros pessoais)" -ForegroundColor Green
+                New-CleanReleaseZip -SourceDir (Join-Path $ProjectRoot "dist\Macker") -ProjectRootDir $ProjectRoot -Version $Version
             }
 
-            if ($MacrosBackup -and (Test-Path $MacrosBackup)) {
-                Copy-Item -Path (Join-Path $MacrosBackup "*") -Destination $DistMacrosDir -Recurse -Force
-                Write-Host "Macros restauradas em dist\Macker\macros." -ForegroundColor DarkCyan
-            }
-            $ProjectMacrosDir = Join-Path $ProjectRoot "macros"
-            if (Test-Path $ProjectMacrosDir) {
-                Get-ChildItem -Path $ProjectMacrosDir -Filter "*.json" -File -ErrorAction SilentlyContinue | ForEach-Object {
-                    $destFile = Join-Path $DistMacrosDir $_.Name
-                    if (-not (Test-Path $destFile)) {
-                        Copy-Item -Path $_.FullName -Destination $destFile -Force
-                    }
-                }
-            }
+            $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $DistMacrosDir
+            [void](Invoke-MacroConsolidation `
+                -TargetMacrosDir $DistMacrosDir `
+                -ProjectRootDir $ProjectRoot `
+                -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
+                -WriteInitMarker $true)
         }
     }
     elseif ($Mode -eq "nuitka") {
-        Write-Host "Gerando Macker.exe v$Version otimizado com Nuitka..." -ForegroundColor Cyan
+        Write-Host "Gerando Macker.exe v$Version ($Version4) otimizado com Nuitka..." -ForegroundColor Cyan
         $env:PYTHONPATH = Join-Path $ProjectRoot "src"
+        $NuitkaOutDir = Join-Path $ProjectRoot "dist\nuitka"
 
         $args = @(
             "-m", "nuitka",
@@ -264,8 +368,8 @@ try {
             "--include-data-file=assets\macker.ico=assets/macker.ico",
             "--product-name=Macker",
             "--file-description=Macker - Macro Recorder & Auto Clicker",
-            "--file-version=$Version.0",
-            "--product-version=$Version.0",
+            "--file-version=$Version4",
+            "--product-version=$Version4",
             "--output-dir=dist\nuitka",
             "--output-filename=Macker.exe",
             "--include-package=macker"
@@ -273,18 +377,80 @@ try {
         if ($UseOneFile) {
             $args += "--onefile"
         }
-        $args += "src\macker\main.py"
+        $args += (Join-Path $ProjectRoot "src\macker\main.py")
 
         & $Python @args
         if ($LASTEXITCODE -ne 0) {
             throw "Nuitka falhou com código $LASTEXITCODE"
         }
-        Write-Host "Build Nuitka concluída em dist\nuitka" -ForegroundColor Green
+
+        if ($UseOneFile) {
+            $BuiltExe = Join-Path $NuitkaOutDir "Macker.exe"
+            if (-not (Test-Path $BuiltExe)) {
+                throw "Executável não encontrado após Nuitka: $BuiltExe"
+            }
+
+            New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $AppMacrosDir -Force | Out-Null
+
+            $AppInternal = Join-Path $AppDir "_internal"
+            if (Test-Path $AppInternal) {
+                Remove-Item -Path $AppInternal -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+            Copy-Item -Path $BuiltExe -Destination $AppExe -Force
+            $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $AppMacrosDir
+            $consolidated = Invoke-MacroConsolidation `
+                -TargetMacrosDir $AppMacrosDir `
+                -ProjectRootDir $ProjectRoot `
+                -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
+                -WriteInitMarker $true
+
+            Write-Host "Build Nuitka concluído em app\Macker.exe ($consolidated macro(s) *.macker.json consolidada(s) em app\macros\)" -ForegroundColor Green
+
+            if ($Zip) {
+                $ReleaseStage = Join-Path $BuildRoot ("_release_stage_" + [guid]::NewGuid().ToString("N"))
+                New-Item -ItemType Directory -Path $ReleaseStage -Force | Out-Null
+                New-Item -ItemType Directory -Path (Join-Path $ReleaseStage "macros") -Force | Out-Null
+                Copy-Item -Path $AppExe -Destination (Join-Path $ReleaseStage "Macker.exe") -Force
+                New-CleanReleaseZip -SourceDir $ReleaseStage -ProjectRootDir $ProjectRoot -Version $Version
+            }
+        } else {
+            $NuitkaDistDir = Get-ChildItem -Path $NuitkaOutDir -Directory -Filter "*.dist" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $NuitkaDistDir) {
+                throw "Diretório .dist do Nuitka não encontrado em $NuitkaOutDir"
+            }
+            $DistTarget = Join-Path $ProjectRoot "dist\Macker"
+            if (Test-Path $DistTarget) {
+                Remove-Item -Path $DistTarget -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $DistTarget -Force | Out-Null
+            foreach ($entry in (Get-ChildItem -Path $NuitkaDistDir.FullName -Force)) {
+                Copy-Item -Path $entry.FullName -Destination $DistTarget -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $DistMacrosDir -Force | Out-Null
+            Write-Host "Build Nuitka --onedir concluído em dist\Macker\Macker.exe" -ForegroundColor Green
+
+            if ($Zip) {
+                New-CleanReleaseZip -SourceDir $DistTarget -ProjectRootDir $ProjectRoot -Version $Version
+            }
+
+            $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $DistMacrosDir
+            [void](Invoke-MacroConsolidation `
+                -TargetMacrosDir $DistMacrosDir `
+                -ProjectRootDir $ProjectRoot `
+                -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
+                -WriteInitMarker $true)
+        }
     }
 }
 finally {
     if ($MacrosBackup -and (Test-Path $MacrosBackup)) {
-        Remove-Item -Path $MacrosBackup -Recurse -Force -ErrorAction SilentlyContinue
+        if ($RestoreSucceeded) {
+            Remove-Item -Path $MacrosBackup -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Warning "Build interrompido antes da restauração das macros. Backup preservado para recuperação manual em: $MacrosBackup"
+        }
     }
     if ($ReleaseStage -and (Test-Path $ReleaseStage)) {
         Remove-Item -Path $ReleaseStage -Recurse -Force -ErrorAction SilentlyContinue

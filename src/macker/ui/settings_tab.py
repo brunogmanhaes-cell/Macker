@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QHideEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFormLayout,
@@ -41,13 +41,16 @@ class _HotkeyCaptureButton(QPushButton):
         *,
         hotkey_manager: GlobalHotkeyManager | None = None,
         use_hook_capture: bool = False,
+        on_before_start_capture: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._binding = binding
         self._hotkey_manager = hotkey_manager
         self._use_hook_capture = bool(use_hook_capture and hotkey_manager is not None)
+        self._on_before_start_capture = on_before_start_capture
         self._capturing = False
+        self._capture_session_id: int | None = None
 
         self.setObjectName("hotkeyBtn")
         self.setCheckable(True)
@@ -77,20 +80,24 @@ class _HotkeyCaptureButton(QPushButton):
     def _set_capturing(self, active: bool) -> None:
         if self._capturing == active:
             return
+        if active and self._on_before_start_capture is not None:
+            self._on_before_start_capture()
+
         self._capturing = active
         self.setChecked(active)
 
         if active:
             self.setText("Pressione combinação...")
             if self._use_hook_capture and self._hotkey_manager is not None:
-                self._hotkey_manager.start_binding_capture(
+                self._capture_session_id = self._hotkey_manager.start_binding_capture(
                     lambda b: self._hook_binding_ready.emit(b)
                 )
             else:
                 self.grabKeyboard()
         else:
             if self._use_hook_capture and self._hotkey_manager is not None:
-                self._hotkey_manager.cancel_capture()
+                self._hotkey_manager.cancel_capture(self._capture_session_id)
+                self._capture_session_id = None
             else:
                 self.releaseKeyboard()
             self._refresh_label()
@@ -99,6 +106,7 @@ class _HotkeyCaptureButton(QPushButton):
 
     def _apply_captured_binding(self, binding: HotkeyBinding) -> None:
         self._capturing = False
+        self._capture_session_id = None
         self.setChecked(False)
         self._binding = binding
         self._refresh_label()
@@ -158,6 +166,7 @@ class SettingsTab(QWidget):
         self._theme: ThemeName = theme
         self._hotkeys = HotkeyConfig()
         self._on_capture_state_changed = on_capture_state_changed
+        self._busy = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -289,6 +298,7 @@ class SettingsTab(QWidget):
                 None,
                 hotkey_manager=hotkey_manager,
                 use_hook_capture=use_hook_capture,
+                on_before_start_capture=self.cancel_active_captures,
             )
             btn.setToolTip("Clique e pressione uma tecla ou combinação (ex.: Ctrl+F1).")
             btn.binding_captured.connect(
@@ -442,6 +452,24 @@ class SettingsTab(QWidget):
         self.theme_changed.emit(theme)
         self.options_changed.emit()
 
+    def cancel_active_captures(self) -> None:
+        for _fname, btn, _ in self._rows:
+            if btn._capturing or btn.isChecked():
+                btn._set_capturing(False)
+
+    def set_operations_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        if self._busy:
+            self.cancel_active_captures()
+        self._clear_all_btn.setEnabled(not self._busy)
+        for _fname, btn, clear_btn in self._rows:
+            btn.setEnabled(not self._busy)
+            clear_btn.setEnabled(not self._busy)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self.cancel_active_captures()
+        super().hideEvent(event)
+
     def _on_btn_capture_toggled(
         self, source_btn: _HotkeyCaptureButton, active: bool
     ) -> None:
@@ -449,8 +477,12 @@ class SettingsTab(QWidget):
             for _fname, btn, _ in self._rows:
                 if btn is not source_btn and btn.isChecked():
                     btn._set_capturing(False)
-        if self._on_capture_state_changed is not None:
-            self._on_capture_state_changed(active)
+            if self._on_capture_state_changed is not None:
+                self._on_capture_state_changed(True)
+        else:
+            still_capturing = any(btn._capturing for _fname, btn, _ in self._rows)
+            if not still_capturing and self._on_capture_state_changed is not None:
+                self._on_capture_state_changed(False)
 
     def _on_binding_captured(
         self,

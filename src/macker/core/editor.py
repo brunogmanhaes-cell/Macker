@@ -34,13 +34,18 @@ class TimelineItem:
 
 
 class MacroEditorService:
-    """Aplica edições completas em KeyboardAction mantendo MouseEvent estritamente imutável."""
+    """Aplica edições completas em KeyboardAction mantendo MouseEvent estritamente somente leitura.
+
+    Observação: `trim_leading_silence()` é a única operação global que desloca
+    uniformemente `timestamp_ms` de mouse junto com o início da macro.
+    """
 
     def __init__(self, document: MacroDocument | None = None) -> None:
         self._document = document or MacroDocument()
         self._undo_stack: list[tuple[list[KeyboardAction], list[MouseEvent]]] = []
         self._redo_stack: list[tuple[list[KeyboardAction], list[MouseEvent]]] = []
         self._dirty = False
+        self._saved_undo_depth: int | None = 0
 
     @property
     def document(self) -> MacroDocument:
@@ -60,16 +65,38 @@ class MacroEditorService:
 
     def mark_dirty(self) -> None:
         self._dirty = True
+        self._saved_undo_depth = None
 
     def mark_saved(self) -> None:
         self._dirty = False
+        self._saved_undo_depth = len(self._undo_stack)
 
     def set_document(self, document: MacroDocument, *, dirty: bool = False) -> None:
         self._document = document
         self._normalize_keyboard_order()
         self._undo_stack.clear()
         self._redo_stack.clear()
-        self._dirty = dirty
+        self._dirty = bool(dirty)
+        self._saved_undo_depth = None if self._dirty else 0
+
+    def replace_document_undoable(
+        self, document: MacroDocument, *, dirty: bool = True
+    ) -> None:
+        """Substitui o documento atual preservando o estado anterior na pilha de Undo."""
+        self._push_undo()
+        self._document.name = document.name
+        self._document.version = document.version
+        self._document.capture_filters = document.capture_filters
+        self._document.keyboard_actions = [a.clone() for a in document.keyboard_actions]
+        self._document.mouse_events = [
+            MouseEvent.from_dict(m.to_dict()) for m in document.mouse_events
+        ]
+        self._document.playback_repeat = document.playback_repeat
+        self._document.infinite_repeat = document.infinite_repeat
+        self._document.playback_speed = document.playback_speed
+        self._document.cycle_delay_ms = document.cycle_delay_ms
+        self._normalize_keyboard_order()
+        self._dirty = bool(dirty)
 
     def _snapshot(self) -> tuple[list[KeyboardAction], list[MouseEvent]]:
         kb_copy = [a.clone() for a in self._document.keyboard_actions]
@@ -77,9 +104,18 @@ class MacroEditorService:
         return kb_copy, ms_copy
 
     def _push_undo(self) -> None:
+        if (
+            self._saved_undo_depth is not None
+            and len(self._undo_stack) < self._saved_undo_depth
+        ):
+            self._saved_undo_depth = None
         self._undo_stack.append(self._snapshot())
         if len(self._undo_stack) > _MAX_HISTORY:
             self._undo_stack.pop(0)
+            if self._saved_undo_depth is not None:
+                self._saved_undo_depth -= 1
+                if self._saved_undo_depth < 0:
+                    self._saved_undo_depth = None
         self._redo_stack.clear()
         self._dirty = True
 
@@ -90,7 +126,10 @@ class MacroEditorService:
         kb_prev, ms_prev = self._undo_stack.pop()
         self._document.keyboard_actions = kb_prev
         self._document.mouse_events = ms_prev
-        self._dirty = True
+        self._dirty = (
+            self._saved_undo_depth is None
+            or len(self._undo_stack) != self._saved_undo_depth
+        )
         return True
 
     def redo(self) -> bool:
@@ -100,7 +139,10 @@ class MacroEditorService:
         kb_next, ms_next = self._redo_stack.pop()
         self._document.keyboard_actions = kb_next
         self._document.mouse_events = ms_next
-        self._dirty = True
+        self._dirty = (
+            self._saved_undo_depth is None
+            or len(self._undo_stack) != self._saved_undo_depth
+        )
         return True
 
     def _is_mouse_event_id(self, event_id: str) -> bool:
@@ -124,6 +166,25 @@ class MacroEditorService:
         _, action = self._find_keyboard_action(action_id)
         return action
 
+    @staticmethod
+    def _validate_keyboard_fields(
+        *,
+        vk_code: int,
+        scan_code: int,
+        extended: bool,
+        key_name: str,
+        start_ms: int,
+        duration_ms: int,
+    ) -> KeyboardAction:
+        return KeyboardAction(
+            vk_code=vk_code,
+            scan_code=scan_code,
+            extended=extended,
+            key_name=key_name,
+            start_ms=start_ms,
+            duration_ms=duration_ms,
+        )
+
     def add_keyboard_action(
         self,
         *,
@@ -134,13 +195,7 @@ class MacroEditorService:
         start_ms: int,
         duration_ms: int,
     ) -> KeyboardAction:
-        if start_ms < 0:
-            raise ValueError("start_ms deve ser >= 0.")
-        if duration_ms < 1:
-            raise ValueError("duration_ms deve ser >= 1.")
-
-        self._push_undo()
-        action = KeyboardAction(
+        action = self._validate_keyboard_fields(
             vk_code=vk_code,
             scan_code=scan_code,
             extended=extended,
@@ -148,6 +203,7 @@ class MacroEditorService:
             start_ms=start_ms,
             duration_ms=duration_ms,
         )
+        self._push_undo()
         self._document.keyboard_actions.append(action)
         self._normalize_keyboard_order()
         return action
@@ -173,11 +229,19 @@ class MacroEditorService:
         key_name: str,
     ) -> KeyboardAction:
         _, action = self._find_keyboard_action(action_id)
+        validated = self._validate_keyboard_fields(
+            vk_code=vk_code,
+            scan_code=scan_code,
+            extended=extended,
+            key_name=key_name,
+            start_ms=action.start_ms,
+            duration_ms=action.duration_ms,
+        )
         self._push_undo()
-        action.vk_code = int(vk_code)
-        action.scan_code = int(scan_code)
-        action.extended = bool(extended)
-        action.key_name = str(key_name)
+        action.vk_code = validated.vk_code
+        action.scan_code = validated.scan_code
+        action.extended = validated.extended
+        action.key_name = validated.key_name
         return action
 
     def update_timing(
@@ -187,15 +251,18 @@ class MacroEditorService:
         start_ms: int,
         duration_ms: int,
     ) -> KeyboardAction:
-        if start_ms < 0:
-            raise ValueError("start_ms deve ser >= 0.")
-        if duration_ms < 1:
-            raise ValueError("duration_ms deve ser >= 1.")
-
         _, action = self._find_keyboard_action(action_id)
+        validated = self._validate_keyboard_fields(
+            vk_code=action.vk_code,
+            scan_code=action.scan_code,
+            extended=action.extended,
+            key_name=action.key_name,
+            start_ms=start_ms,
+            duration_ms=duration_ms,
+        )
         self._push_undo()
-        action.start_ms = int(start_ms)
-        action.duration_ms = int(duration_ms)
+        action.start_ms = validated.start_ms
+        action.duration_ms = validated.duration_ms
         self._normalize_keyboard_order()
         return action
 
@@ -210,19 +277,22 @@ class MacroEditorService:
         start_ms: int,
         duration_ms: int,
     ) -> KeyboardAction:
-        if start_ms < 0:
-            raise ValueError("start_ms deve ser >= 0.")
-        if duration_ms < 1:
-            raise ValueError("duration_ms deve ser >= 1.")
-
         _, action = self._find_keyboard_action(action_id)
+        validated = self._validate_keyboard_fields(
+            vk_code=vk_code,
+            scan_code=scan_code,
+            extended=extended,
+            key_name=key_name,
+            start_ms=start_ms,
+            duration_ms=duration_ms,
+        )
         self._push_undo()
-        action.vk_code = int(vk_code)
-        action.scan_code = int(scan_code)
-        action.extended = bool(extended)
-        action.key_name = str(key_name)
-        action.start_ms = int(start_ms)
-        action.duration_ms = int(duration_ms)
+        action.vk_code = validated.vk_code
+        action.scan_code = validated.scan_code
+        action.extended = validated.extended
+        action.key_name = validated.key_name
+        action.start_ms = validated.start_ms
+        action.duration_ms = validated.duration_ms
         self._normalize_keyboard_order()
         return action
 
@@ -252,13 +322,17 @@ class MacroEditorService:
         self._document.keyboard_actions = remaining
         return removed
 
-    def delete_actions_by_vk(self, vk_code: int) -> list[KeyboardAction]:
+    def delete_actions_by_vk(
+        self, vk_code: int, *, extended: bool | None = None
+    ) -> list[KeyboardAction]:
         """Remove todas as ocorrências de uma tecla específica (nunca altera mouse)."""
         target_vk = int(vk_code)
+        target_ext = None if extended is None else bool(extended)
         matching = [
             action
             for action in self._document.keyboard_actions
             if action.vk_code == target_vk
+            and (target_ext is None or bool(action.extended) == target_ext)
         ]
         if not matching:
             return []
@@ -267,7 +341,10 @@ class MacroEditorService:
         self._document.keyboard_actions = [
             action
             for action in self._document.keyboard_actions
-            if action.vk_code != target_vk
+            if not (
+                action.vk_code == target_vk
+                and (target_ext is None or bool(action.extended) == target_ext)
+            )
         ]
         return matching
 

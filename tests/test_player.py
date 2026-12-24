@@ -141,13 +141,17 @@ def test_player_safe_focus_pauses_with_safety_release_and_resumes() -> None:
     )
     player.play_blocking(doc, repeat=1, speed=1.0, target_window=target)
 
-    # Deve ter entrado em paused_focus, aplicado Safety Release em W, retomado e finalizado
+    # Deve ter entrado em paused_focus, aplicado Safety Release em W, retomado e finalizado (AUD-73)
     assert "paused_focus" in states
     assert states[-1] == "idle"
-    assert ("key_down", 0x57, 17, False) in backend.calls
-    assert ("key_up", 0x57, 17, False) in backend.calls
-    assert ("key_down", 0x20, 57, False) in backend.calls
-    assert ("key_up", 0x20, 57, False) in backend.calls
+    assert backend.calls == [
+        ("key_down", 0x57, 17, False),
+        ("key_up", 0x57, 17, False),
+        ("key_down", 0x57, 17, False),
+        ("key_up", 0x57, 17, False),
+        ("key_down", 0x20, 57, False),
+        ("key_up", 0x20, 57, False),
+    ]
 
 
 def test_player_safety_release_frees_held_key_and_mouse_button_on_abort() -> None:

@@ -65,15 +65,18 @@ class AutoClickerService:
 
     @property
     def state(self) -> ClickerState:
-        return self._state
+        with self._lock:
+            return self._state
 
     @property
     def is_running(self) -> bool:
-        return self._state != "idle"
+        with self._lock:
+            return self._state != "idle"
 
     @property
     def clicks_performed(self) -> int:
-        return self._clicks_performed
+        with self._lock:
+            return self._clicks_performed
 
     def _emit_state(self, run_id: int, new_state: ClickerState) -> None:
         with self._lock:
@@ -134,6 +137,8 @@ class AutoClickerService:
             else TargetWindowConfig()
         )
         with self._lock:
+            if self._state != "idle":
+                return 0
             self._run_id += 1
             run_id = self._run_id
             stop_event = threading.Event()
@@ -141,8 +146,11 @@ class AutoClickerService:
             self._clicks_performed = 0
             self._state = "running"
 
+        if self._on_state_changed is not None:
+            self._on_state_changed("running")
+
         self._run_worker(run_id, stop_event, cfg_copy, target)
-        return self._clicks_performed
+        return self.clicks_performed
 
     def stop(self, *, wait: bool = False) -> None:
         with self._lock:
@@ -249,19 +257,32 @@ class AutoClickerService:
                         break
 
                     cycle_start = self._clock()
+                    delay_s = self._next_interval_seconds(config)
                     pos_x, pos_y = self._resolve_position(config)
-                    self._perform_click(config, pos_x, pos_y, stop_event, held_ref)
+                    clicked = self._perform_click(
+                        config,
+                        pos_x,
+                        pos_y,
+                        stop_event,
+                        held_ref,
+                        effective_interval_s=delay_s,
+                        target=target,
+                    )
                     if stop_event.is_set():
                         break
+                    if not clicked:
+                        continue
 
                     count += 1
-                    self._clicks_performed = count
+                    with self._lock:
+                        self._clicks_performed = count
 
                     if max_clicks is not None and count >= max_clicks:
                         break
 
-                    delay_s = self._next_interval_seconds(config)
                     end_wait = cycle_start + delay_s
+                    if config.click_hold_ms > 0:
+                        end_wait = max(end_wait, self._clock() + 0.002)
                     if target.is_window_targeted:
                         while not stop_event.is_set() and self._clock() < end_wait:
                             if not self._ensure_focus(
@@ -293,9 +314,33 @@ class AutoClickerService:
                 pos_x, pos_y = self._resolve_position(config)
                 self._input.mouse_down(config.button, pos_x, pos_y)
                 held_ref[0] = config.button
-                self._clicks_performed += 1
+                with self._lock:
+                    self._clicks_performed += 1
             if not self._wait_fn(self._clock() + 0.050, stop_event):
                 return
+
+    def _wait_with_focus_abort(
+        self,
+        duration_s: float,
+        stop_event: threading.Event,
+        target: TargetWindowConfig | None,
+    ) -> bool:
+        if duration_s <= 0.0:
+            return not stop_event.is_set()
+        end_t = self._clock() + duration_s
+        if target is None or not target.is_window_targeted:
+            return self._wait_fn(end_t, stop_event)
+
+        while not stop_event.is_set():
+            now = self._clock()
+            if now >= end_t:
+                return self._focus_checker(target)
+            step = min(end_t, now + 0.050)
+            if not self._wait_fn(step, stop_event):
+                return False
+            if not self._focus_checker(target):
+                return False
+        return False
 
     def _single_pulse(
         self,
@@ -305,17 +350,24 @@ class AutoClickerService:
         hold_s: float,
         stop_event: threading.Event,
         held_ref: list[str | None],
-    ) -> None:
+        *,
+        target: TargetWindowConfig | None = None,
+    ) -> bool:
+        if target is not None and target.is_window_targeted:
+            if not self._focus_checker(target):
+                return False
         if hold_s <= 0.0:
             batch_click = getattr(self._input, "mouse_click", None)
             if callable(batch_click):
                 batch_click(button, x, y)
-                return
+                return True
         self._input.mouse_down(button, x, y)
         held_ref[0] = button
+        ok = True
         if hold_s > 0.0:
-            self._wait_fn(self._clock() + hold_s, stop_event)
+            ok = self._wait_with_focus_abort(hold_s, stop_event, target)
         self._release_button(held_ref)
+        return ok
 
     def _perform_click(
         self,
@@ -324,18 +376,54 @@ class AutoClickerService:
         y: int | None,
         stop_event: threading.Event,
         held_ref: list[str | None],
-    ) -> None:
-        max_hold_s = max(0.0, (config.base_interval_ms - 1) / 1000.0)
+        *,
+        effective_interval_s: float | None = None,
+        target: TargetWindowConfig | None = None,
+    ) -> bool:
+        eff_s = (
+            effective_interval_s
+            if effective_interval_s is not None
+            else (config.base_interval_ms / 1000.0)
+        )
+        max_hold_s = max(0.0, eff_s - 0.002)
         hold_s = min(config.click_hold_ms / 1000.0, max_hold_s) if config.click_hold_ms > 0 else 0.0
 
         if config.click_type == "single":
-            self._single_pulse(config.button, x, y, hold_s, stop_event, held_ref)
-        elif config.click_type == "double":
-            double_hold_s = min(hold_s, max_hold_s / 3.0) if hold_s > 0 else 0.0
-            self._single_pulse(config.button, x, y, double_hold_s, stop_event, held_ref)
+            return self._single_pulse(
+                config.button, x, y, hold_s, stop_event, held_ref, target=target
+            )
+        if config.click_type == "double":
+            double_max = max(0.0, (eff_s - 0.004) / 3.0)
+            double_hold_s = min(hold_s, double_max) if hold_s > 0 else 0.0
+            if not self._single_pulse(
+                config.button,
+                x,
+                y,
+                double_hold_s,
+                stop_event,
+                held_ref,
+                target=target,
+            ):
+                return False
             if stop_event.is_set():
-                return
-            gap_s = min(0.025, (config.base_interval_ms / 1000.0) / 4.0)
-            if gap_s > 0 and not self._wait_fn(self._clock() + gap_s, stop_event):
-                return
-            self._single_pulse(config.button, x, y, double_hold_s, stop_event, held_ref)
+                return False
+            gap_s = (
+                min(0.025, max(0.002, eff_s / 4.0))
+                if config.click_hold_ms > 0
+                else min(0.025, eff_s / 4.0)
+            )
+            if gap_s > 0 and not self._wait_with_focus_abort(gap_s, stop_event, target):
+                return False
+            if target is not None and target.is_window_targeted:
+                if not self._focus_checker(target):
+                    return False
+            return self._single_pulse(
+                config.button,
+                x,
+                y,
+                double_hold_s,
+                stop_event,
+                held_ref,
+                target=target,
+            )
+        return True

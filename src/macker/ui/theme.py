@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -327,7 +329,7 @@ THEMES: dict[ThemeName, ThemeSpec] = {
 DARK_TOKENS: dict[str, str] = THEMES["dark"].tokens
 LIGHT_TOKENS: dict[str, str] = THEMES["light"].tokens
 
-_QSS_ICON_CACHE: dict[tuple[str, str], str] = {}
+_QSS_ICON_CACHE: dict[tuple[str, str, str], str] = {}
 
 
 def normalize_theme(theme: str | None) -> ThemeName:
@@ -353,17 +355,24 @@ def list_themes() -> list[ThemeSpec]:
 
 
 def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
-    """Gera PNGs leves em cache temporário para checkmark e seta de QComboBox (sem QtSvg)."""
+    """Gera PNGs leves em cache privado e atômico para checkmark e seta de QComboBox (sem QtSvg)."""
     if QGuiApplication.instance() is None:
         return {}
 
+    import macker.core.storage as _storage
+
     t = get_tokens(theme)
-    cache_dir = Path(tempfile.gettempdir()) / "macker_qss_icons"
     try:
+        cache_dir = _storage.get_default_config_path().parent / "cache" / "qss_icons"
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        return {}
+        cache_dir = Path(tempfile.gettempdir()) / "macker_qss_icons"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return {}
 
+    cache_root_key = str(cache_dir)
     specs = (
         ("check", t["accent_fg"]),
         ("chevron", t["text_muted"]),
@@ -373,7 +382,7 @@ def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
     )
     paths: dict[str, str] = {}
     for kind, color in specs:
-        key = (kind, color)
+        key = (cache_root_key, kind, color)
         cached = _QSS_ICON_CACHE.get(key)
         if cached and Path(cached).exists():
             paths[kind] = cached
@@ -381,6 +390,15 @@ def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
 
         slug = color.lstrip("#").lower()
         target = cache_dir / f"macker_{kind}_{slug}.png"
+        try:
+            if target.exists() and target.stat().st_size > 0:
+                posix = target.as_posix()
+                _QSS_ICON_CACHE[key] = posix
+                paths[kind] = posix
+                continue
+        except OSError:
+            pass
+
         pm = QPixmap(24, 24)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
@@ -420,10 +438,21 @@ def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
             p.drawLine(QPointF(12.0, 15.0), QPointF(17.5, 9.5))
         p.end()
 
-        if pm.save(str(target), "PNG"):
-            posix = target.as_posix()
-            _QSS_ICON_CACHE[key] = posix
-            paths[kind] = posix
+        tmp_file = cache_dir / f"macker_{kind}_{slug}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            if pm.save(str(tmp_file), "PNG"):
+                os.replace(tmp_file, target)
+                posix = target.as_posix()
+                _QSS_ICON_CACHE[key] = posix
+                paths[kind] = posix
+        except OSError:
+            pass
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
 
     return paths
 

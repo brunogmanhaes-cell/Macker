@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -27,6 +28,16 @@ ScheduledKind = Literal[
 ]
 PlaybackState = Literal["idle", "running", "paused_focus"]
 WaitFn = Callable[[float, threading.Event | None], bool]
+MIN_PLAYBACK_CYCLE_MS = 10
+
+
+def _sanitize_speed(speed: float) -> float:
+    if isinstance(speed, bool):
+        raise ValueError(f"Velocidade inválida: {speed!r}")
+    val = float(speed)
+    if not math.isfinite(val):
+        raise ValueError(f"Velocidade não finita: {speed!r}")
+    return max(0.1, min(10.0, val))
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,54 +58,65 @@ class ScheduledInput:
 
 
 def build_schedule(document: MacroDocument) -> list[ScheduledInput]:
-    """Achata KeyboardAction (Down+Up) e MouseEvent em uma linha do tempo ordenada."""
+    """Achata KeyboardAction (fundindo sobreposições da mesma tecla física) e MouseEvent em ordem cronológica."""
     items: list[ScheduledInput] = []
     seq = 0
 
+    grouped_keys: dict[tuple[int, int, bool], list[tuple[int, int]]] = {}
     for action in document.keyboard_actions:
-        items.append(
-            ScheduledInput(
-                time_ms=action.start_ms,
-                priority=2,
-                order=seq,
-                kind="key_down",
-                vk_code=action.vk_code,
-                scan_code=action.scan_code,
-                extended=action.extended,
+        key_sig = (action.vk_code, action.scan_code, action.extended)
+        grouped_keys.setdefault(key_sig, []).append((action.start_ms, action.end_ms))
+
+    for (vk_code, scan_code, extended), intervals in grouped_keys.items():
+        intervals.sort(key=lambda pair: (pair[0], pair[1]))
+        merged: list[tuple[int, int]] = []
+        for st, en in intervals:
+            if merged and st < merged[-1][1]:
+                prev_st, prev_en = merged[-1]
+                merged[-1] = (prev_st, max(prev_en, en))
+            else:
+                merged.append((st, en))
+
+        for st, en in merged:
+            items.append(
+                ScheduledInput(
+                    time_ms=st,
+                    priority=2,
+                    order=seq,
+                    kind="key_down",
+                    vk_code=vk_code,
+                    scan_code=scan_code,
+                    extended=extended,
+                )
             )
-        )
-        seq += 1
-        items.append(
-            ScheduledInput(
-                time_ms=action.end_ms,
-                priority=0,
-                order=seq,
-                kind="key_up",
-                vk_code=action.vk_code,
-                scan_code=action.scan_code,
-                extended=action.extended,
+            seq += 1
+            items.append(
+                ScheduledInput(
+                    time_ms=en,
+                    priority=0,
+                    order=seq,
+                    kind="key_up",
+                    vk_code=vk_code,
+                    scan_code=scan_code,
+                    extended=extended,
+                )
             )
-        )
-        seq += 1
+            seq += 1
 
     for ev in document.mouse_events:
         if ev.event_type == "move":
             kind: ScheduledKind = "mouse_move"
-            priority = 1
         elif ev.event_type == "down":
             kind = "mouse_down"
-            priority = 2
         elif ev.event_type == "up":
             kind = "mouse_up"
-            priority = 0
         else:
             kind = "mouse_wheel"
-            priority = 3
 
         items.append(
             ScheduledInput(
                 time_ms=ev.timestamp_ms,
-                priority=priority,
+                priority=1,
                 order=seq,
                 kind=kind,
                 x=ev.x,
@@ -146,19 +168,23 @@ class MacroPlayerService:
 
     @property
     def state(self) -> PlaybackState:
-        return self._state
+        with self._lock:
+            return self._state
 
     @property
     def is_playing(self) -> bool:
-        return self._state != "idle"
+        with self._lock:
+            return self._state != "idle"
 
     @property
     def current_cycle(self) -> int:
-        return self._current_cycle
+        with self._lock:
+            return self._current_cycle
 
     @property
     def total_cycles(self) -> int:
-        return self._total_cycles
+        with self._lock:
+            return self._total_cycles
 
     def _emit_state(self, run_id: int, new_state: PlaybackState) -> None:
         with self._lock:
@@ -184,7 +210,7 @@ class MacroPlayerService:
             return False
 
         cycles = document.effective_cycles if repeat is None else max(0, int(repeat))
-        rate = document.playback_speed if speed is None else max(0.1, float(speed))
+        rate = _sanitize_speed(document.playback_speed if speed is None else speed)
         delay_ms = (
             document.cycle_delay_ms
             if cycle_delay_ms is None
@@ -233,7 +259,7 @@ class MacroPlayerService:
         if document.is_empty:
             return
         cycles = document.effective_cycles if repeat is None else max(0, int(repeat))
-        rate = document.playback_speed if speed is None else max(0.1, float(speed))
+        rate = _sanitize_speed(document.playback_speed if speed is None else speed)
         delay_ms = (
             document.cycle_delay_ms
             if cycle_delay_ms is None
@@ -247,6 +273,8 @@ class MacroPlayerService:
         schedule = build_schedule(document)
 
         with self._lock:
+            if self._state != "idle":
+                return
             self._run_id += 1
             run_id = self._run_id
             stop_event = threading.Event()
@@ -254,6 +282,9 @@ class MacroPlayerService:
             self._current_cycle = 0
             self._total_cycles = cycles
             self._state = "running"
+
+        if self._on_state_changed is not None:
+            self._on_state_changed("running")
 
         self._run_worker(run_id, stop_event, schedule, cycles, rate, delay_ms, target)
 
@@ -294,11 +325,13 @@ class MacroPlayerService:
         active_keys: list[tuple[int, int, bool]],
         active_mouse_buttons: set[str],
     ) -> tuple[bool, float]:
-        """Se perder foco da janela alvo, solta inputs, pausa e aguarda retorno do foco."""
+        """Se perder foco da janela alvo, solta inputs, pausa e ao retomar reengaja teclas/botões suspensos."""
         if not target.is_window_targeted or self._focus_checker(target):
             return True, 0.0
 
         pause_started = self._clock()
+        suspended_keys = list(active_keys)
+        suspended_buttons = list(active_mouse_buttons)
         self._safety_release(active_keys, active_mouse_buttons)
         self._emit_state(run_id, "paused_focus")
 
@@ -311,6 +344,17 @@ class MacroPlayerService:
                     if not self._focus_checker(target):
                         continue
                 self._emit_state(run_id, "running")
+                for vk, sc, ext in suspended_keys:
+                    if stop_event.is_set():
+                        return False, self._clock() - pause_started
+                    self._input.key_down(vk, sc, ext)
+                    if (vk, sc, ext) not in active_keys:
+                        active_keys.append((vk, sc, ext))
+                for btn in suspended_buttons:
+                    if stop_event.is_set():
+                        return False, self._clock() - pause_started
+                    self._input.mouse_down(btn)
+                    active_mouse_buttons.add(btn)
                 return True, self._clock() - pause_started
             if not self._wait_fn(self._clock() + 0.050, stop_event):
                 return False, self._clock() - pause_started
@@ -391,7 +435,8 @@ class MacroPlayerService:
                         return
 
                     cycle += 1
-                    self._current_cycle = cycle
+                    with self._lock:
+                        self._current_cycle = cycle
                     cycle_start = self._clock()
 
                     for item in schedule:
@@ -422,19 +467,29 @@ class MacroPlayerService:
 
                         self._dispatch(item, active_keys, active_mouse_buttons)
 
+                    self._safety_release(active_keys, active_mouse_buttons)
+
                     has_more = total_cycles == 0 or cycle < total_cycles
-                    if has_more and cycle_delay_ms > 0:
-                        delay_target = self._clock() + (cycle_delay_ms / 1000.0)
-                        ok, _ = self._wait_until_with_focus(
-                            run_id,
-                            stop_event,
-                            delay_target,
-                            target_window,
-                            active_keys,
-                            active_mouse_buttons,
+                    if has_more:
+                        now = self._clock()
+                        min_next_start = cycle_start + (MIN_PLAYBACK_CYCLE_MS / 1000.0)
+                        delay_target = (
+                            now + (cycle_delay_ms / 1000.0)
+                            if cycle_delay_ms > 0
+                            else now
                         )
-                        if not ok:
-                            return
+                        wait_target = max(delay_target, min_next_start)
+                        if wait_target > now:
+                            ok, _ = self._wait_until_with_focus(
+                                run_id,
+                                stop_event,
+                                wait_target,
+                                target_window,
+                                active_keys,
+                                active_mouse_buttons,
+                            )
+                            if not ok:
+                                return
         finally:
             self._safety_release(active_keys, active_mouse_buttons)
             self._emit_state(run_id, "idle")

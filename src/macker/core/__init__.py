@@ -10,6 +10,7 @@ from .editor import (
 from .hotkeys import GlobalHotkeyManager
 from .library import (
     LibraryMacroEntry,
+    clear_default_macros_dir_cache,
     delete_library_macro,
     duplicate_library_macro,
     ensure_macros_dir,
@@ -51,6 +52,7 @@ __all__ = [
     "SoundEvent",
     "TimelineItem",
     "build_schedule",
+    "clear_default_macros_dir_cache",
     "delete_library_macro",
     "duplicate_library_macro",
     "ensure_macros_dir",

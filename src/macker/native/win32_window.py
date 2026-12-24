@@ -13,6 +13,7 @@ from macker.models import TargetWindowConfig
 from .win32_types import kernel32, shell32, user32
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
 GW_OWNER = 4
@@ -40,6 +41,13 @@ user32.BringWindowToTop.restype = wintypes.BOOL
 
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
+
+user32.AttachThreadInput.argtypes = [
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.BOOL,
+]
+user32.AttachThreadInput.restype = wintypes.BOOL
 
 user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetWindow.restype = wintypes.HWND
@@ -76,8 +84,18 @@ kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
 try:
     dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
     dwmapi.DwmSetWindowAttribute.argtypes = [
         wintypes.HWND,
         wintypes.DWORD,
@@ -139,6 +157,44 @@ def is_window_valid(hwnd: int) -> bool:
     return bool(hwnd and user32.IsWindow(int(hwnd)))
 
 
+def is_window_cloaked(hwnd: int) -> bool:
+    """Retorna True se a janela estiver oculta (cloaked) pelo DWM (ex.: apps UWP suspensos)."""
+    if dwmapi is None or not hwnd:
+        return False
+    cloaked = wintypes.DWORD(0)
+    try:
+        hr = dwmapi.DwmGetWindowAttribute(
+            int(hwnd),
+            DWMWA_CLOAKED,
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+    except (AttributeError, OSError):
+        return False
+    return hr == 0 and int(cloaked.value) != 0
+
+
+def get_process_name_for_hwnd(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    pid = _get_window_pid(int(hwnd))
+    return _get_process_name(pid) if pid > 0 else ""
+
+
+def get_owner_hwnd(hwnd: int) -> int:
+    if not hwnd:
+        return 0
+    return int(user32.GetWindow(int(hwnd), GW_OWNER) or 0)
+
+
+def _title_matches(target_title: str, candidate_title: str) -> bool:
+    t = target_title.strip().lower()
+    c = candidate_title.strip().lower()
+    if not t or not c:
+        return False
+    return t == c or t in c
+
+
 def list_visible_windows(*, exclude_pid: int | None = None) -> list[WindowInfo]:
     """Lista janelas top-level visíveis com título, ordenadas alfabeticamente."""
     results: list[WindowInfo] = []
@@ -146,6 +202,8 @@ def list_visible_windows(*, exclude_pid: int | None = None) -> list[WindowInfo]:
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
+            return True
+        if is_window_cloaked(hwnd):
             return True
         # Ignora janelas auxiliares pertencentes a outra janela
         if user32.GetWindow(hwnd, GW_OWNER):
@@ -182,6 +240,8 @@ def matches_target_window(
     fg: WindowInfo | None,
     *,
     hwnd_exists_fn=is_window_valid,
+    hwnd_process_fn=None,
+    owner_hwnd_fn=get_owner_hwnd,
 ) -> bool:
     """Verifica passivamente se a janela em foco corresponde ao alvo configurado."""
     if not target.is_window_targeted:
@@ -189,17 +249,39 @@ def matches_target_window(
     if fg is None:
         return False
 
-    # Se o HWND selecionado ainda existir no Windows, exige correspondência exata
+    target_proc = target.process_name.strip().lower()
+    target_title = target.window_title.strip().lower()
+
+    # Se target.hwnd ainda existir no Windows, valida também o dono do HWND contra reciclagem
     if target.hwnd > 0 and hwnd_exists_fn(target.hwnd):
-        return fg.hwnd == target.hwnd
+        if fg.hwnd == target.hwnd:
+            if not target_proc:
+                return True
+            return fg.process_name.strip().lower() == target_proc
 
-    # Fallback quando o jogo/app foi reiniciado (novo HWND com mesmo executável)
-    if target.process_name and fg.process_name:
-        if fg.process_name.lower() == target.process_name.lower():
-            return True
+        if hwnd_process_fn is not None:
+            hwnd_proc = str(hwnd_process_fn(target.hwnd) or "").strip().lower()
+        elif hwnd_exists_fn is is_window_valid:
+            hwnd_proc = get_process_name_for_hwnd(target.hwnd).strip().lower()
+        else:
+            hwnd_proc = target_proc
 
-    if target.window_title and fg.title:
-        return fg.title.lower() == target.window_title.lower()
+        hwnd_still_belongs = (not target_proc) or (hwnd_proc == target_proc)
+        if hwnd_still_belongs:
+            return int(owner_hwnd_fn(fg.hwnd) or 0) == target.hwnd
+
+    # Fallback quando o app foi reiniciado ou o HWND antigo foi reciclado para outro processo
+    fg_proc = fg.process_name.strip().lower()
+    fg_title = fg.title.strip().lower()
+    if target_proc:
+        if fg_proc != target_proc:
+            return False
+        if target_title:
+            return _title_matches(target_title, fg_title)
+        return True
+
+    if target_title:
+        return _title_matches(target_title, fg_title)
 
     return False
 
@@ -208,21 +290,26 @@ def find_target_hwnd(target: TargetWindowConfig) -> int:
     """Localiza o HWND atual da janela alvo (exato ou por processo/título)."""
     if not target.is_window_targeted:
         return 0
+
+    target_proc = target.process_name.strip().lower()
+    target_title = target.window_title.strip().lower()
+
     if target.hwnd > 0 and is_window_valid(target.hwnd):
-        return target.hwnd
+        if not target_proc:
+            return target.hwnd
+        hwnd_proc = get_process_name_for_hwnd(target.hwnd).strip().lower()
+        if hwnd_proc == target_proc:
+            return target.hwnd
 
     for win in list_visible_windows():
-        if (
-            target.process_name
-            and win.process_name
-            and win.process_name.lower() == target.process_name.lower()
-        ):
-            return win.hwnd
-        if (
-            target.window_title
-            and win.title
-            and win.title.lower() == target.window_title.lower()
-        ):
+        win_proc = win.process_name.strip().lower()
+        win_title = win.title.strip().lower()
+        if target_proc:
+            if win_proc != target_proc:
+                continue
+            if not target_title or _title_matches(target_title, win_title):
+                return win.hwnd
+        elif target_title and _title_matches(target_title, win_title):
             return win.hwnd
     return 0
 
@@ -236,7 +323,22 @@ def focus_target_window(target: TargetWindowConfig) -> bool:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         user32.BringWindowToTop(hwnd)
-        return bool(user32.SetForegroundWindow(hwnd))
+        if user32.SetForegroundWindow(hwnd):
+            return True
+
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        ref_hwnd = fg_hwnd if fg_hwnd > 0 else hwnd
+        ref_tid = int(user32.GetWindowThreadProcessId(ref_hwnd, None) or 0)
+        cur_tid = int(kernel32.GetCurrentThreadId() or 0)
+        if cur_tid > 0 and ref_tid > 0 and cur_tid != ref_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, ref_tid, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                return bool(user32.SetForegroundWindow(hwnd))
+            finally:
+                if attached:
+                    user32.AttachThreadInput(cur_tid, ref_tid, False)
+        return False
     except OSError:
         return False
 

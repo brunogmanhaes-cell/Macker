@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import struct
 from pathlib import Path
@@ -72,11 +73,15 @@ def render_icon_image(size: int) -> QImage:
 
 def _image_to_png_bytes(img: QImage) -> bytes:
     buf = QBuffer()
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    img.save(buf, "PNG")
-    data = bytes(buf.data())
-    buf.close()
-    return data
+    if not buf.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise RuntimeError("Falha ao abrir buffer PNG para o ícone.")
+    try:
+        ok = img.save(buf, "PNG")
+        if not ok or buf.size() == 0:
+            raise RuntimeError("Falha ao codificar frame PNG do ícone.")
+        return bytes(buf.data())
+    finally:
+        buf.close()
 
 
 def build_ico(output_path: Path) -> Path:
@@ -117,5 +122,13 @@ def build_ico(output_path: Path) -> Path:
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
-    out = build_ico(root / "assets" / "macker.ico")
+    parser = argparse.ArgumentParser(description="Gera ícone multi-resolução Macker ICO.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=root / "assets" / "macker.ico",
+        help="Caminho do arquivo .ico de saída.",
+    )
+    ns = parser.parse_args()
+    out = build_ico(ns.output)
     print(f"Ícone gerado: {out} ({out.stat().st_size} bytes)")

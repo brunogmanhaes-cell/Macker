@@ -13,10 +13,24 @@ from .config import (
     ThemeMode,
 )
 from .events import CaptureFilters, KeyboardAction, MacroDocument, MouseEvent
+from .key_names import (
+    ALT_VKS,
+    CTRL_VKS,
+    MODIFIER_VKS,
+    SHIFT_VKS,
+    VK_NAMES,
+    format_static_key_name,
+    get_static_key_name,
+)
 
 __all__ = [
+    "ALT_VKS",
+    "CTRL_VKS",
     "MIN_AUTOCLICKER_INTERVAL_MS",
+    "MODIFIER_VKS",
+    "SHIFT_VKS",
     "VALID_THEMES",
+    "VK_NAMES",
     "AppConfig",
     "AutoClickerConfig",
     "AutoClickerPreset",
@@ -29,4 +43,6 @@ __all__ = [
     "PipMode",
     "TargetWindowConfig",
     "ThemeMode",
+    "format_static_key_name",
+    "get_static_key_name",
 ]

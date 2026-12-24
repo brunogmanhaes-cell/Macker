@@ -9,19 +9,39 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Type check with mypy
+        run: mypy src
+
+      - name: Verify icon generation (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: pwsh
+        run: |
+          $tmpIco = Join-Path $env:RUNNER_TEMP "macker_ci_test.ico"
+          python scripts/generate_assets.py --output "$tmpIco"
+          python -c "from pathlib import Path; data = Path(r'$tmpIco').read_bytes(); assert data[:4] == b'\x00\x00\x01\x00' and len(data) > 1000; ref = Path('assets/macker.ico').read_bytes(); assert ref[:4] == b'\x00\x00\x01\x00'"
 
       - name: Run pytest
         env:

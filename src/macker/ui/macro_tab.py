@@ -29,7 +29,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from macker.core.editor import MacroEditorService, ReadOnlyEventError, TimelineItem
+from macker.core.editor import (
+    EventNotFoundError,
+    MacroEditorService,
+    ReadOnlyEventError,
+    TimelineItem,
+)
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.core.library import LibraryMacroEntry
 from macker.core.player import PlaybackState
@@ -102,6 +107,7 @@ class MacroTab(QWidget):
         self._countdown_kind: str | None = None
         self._countdown_left = 0
         self._playback_state: PlaybackState = "idle"
+        self._external_busy = False
         self._is_busy = False
         self._cards_stacked: bool | None = None
         self._cards_collapsed = False
@@ -496,10 +502,25 @@ class MacroTab(QWidget):
 
         root.addWidget(timeline_card, 1)
 
-        # Atalhos locais do editor
-        QShortcut(QKeySequence.StandardKey.Undo, self, activated=self._on_undo)
-        QShortcut(QKeySequence.StandardKey.Redo, self, activated=self._on_redo)
-        QShortcut(QKeySequence("Delete"), self._table, activated=self._on_delete_selected)
+        # Atalhos locais do editor (escopo restrito à MacroTab / tabela)
+        self._undo_shortcut = QShortcut(
+            QKeySequence.StandardKey.Undo,
+            self,
+            activated=self._on_undo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
+        self._redo_shortcut = QShortcut(
+            QKeySequence.StandardKey.Redo,
+            self,
+            activated=self._on_redo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
+        self._delete_shortcut = QShortcut(
+            QKeySequence("Delete"),
+            self._table,
+            activated=self._on_delete_shortcut,
+            context=Qt.ShortcutContext.WidgetShortcut,
+        )
 
         self.apply_theme(theme)
         self._refresh_action_buttons()
@@ -776,7 +797,10 @@ class MacroTab(QWidget):
         self._cb_keyboard.setChecked(filters.record_keyboard)
         self._cb_mouse_buttons.setChecked(filters.record_mouse_buttons)
         self._cb_mouse_move.setChecked(filters.record_mouse_movement)
-        self._throttle_spin.setValue(filters.mouse_move_throttle_ms)
+        thr_val = max(0, int(filters.mouse_move_throttle_ms))
+        if thr_val > self._throttle_spin.maximum():
+            self._throttle_spin.setMaximum(min(2_147_483_647, thr_val))
+        self._throttle_spin.setValue(thr_val)
         self._throttle_spin.setEnabled(filters.record_mouse_movement)
         for w in widgets:
             w.blockSignals(False)
@@ -794,9 +818,21 @@ class MacroTab(QWidget):
         self._infinity_btn.setChecked(bool(enabled))
 
     def load_document_into_ui(
-        self, document: MacroDocument, *, dirty: bool = False
+        self,
+        document: MacroDocument,
+        *,
+        dirty: bool = False,
+        undoable: bool = False,
     ) -> None:
-        self._editor.set_document(document, dirty=dirty)
+        if undoable:
+            self._editor.replace_document_undoable(document, dirty=dirty)
+        else:
+            self._editor.set_document(document, dirty=dirty)
+
+        self._search_edit.blockSignals(True)
+        self._search_edit.clear()
+        self._search_edit.blockSignals(False)
+
         for w in (
             self._name_edit,
             self._speed_spin,
@@ -808,10 +844,17 @@ class MacroTab(QWidget):
 
         self._name_edit.setText(document.name)
         self._speed_spin.setValue(document.playback_speed)
-        self._repeat_spin.setValue(max(1, document.playback_repeat))
+        rep_val = max(1, int(document.playback_repeat))
+        if rep_val > self._repeat_spin.maximum():
+            self._repeat_spin.setMaximum(min(2_147_483_647, rep_val))
+        self._repeat_spin.setValue(rep_val)
         self._infinity_btn.setChecked(document.infinite_repeat)
         self._repeat_spin.setEnabled(not self._is_busy and not document.infinite_repeat)
-        self._cycle_delay_spin.setValue(document.cycle_delay_ms)
+
+        delay_val = max(0, int(document.cycle_delay_ms))
+        if delay_val > self._cycle_delay_spin.maximum():
+            self._cycle_delay_spin.setMaximum(min(2_147_483_647, delay_val))
+        self._cycle_delay_spin.setValue(delay_val)
 
         for w in (
             self._name_edit,
@@ -832,22 +875,28 @@ class MacroTab(QWidget):
         playback_state: PlaybackState,
         countdown_kind: str | None = None,
         countdown_left: int = 0,
+        external_busy: bool | None = None,
     ) -> None:
         self._recording = recording
         self._playback_state = playback_state
         self._countdown_kind = countdown_kind
         self._countdown_left = countdown_left
+        if external_busy is not None:
+            self._external_busy = bool(external_busy)
 
         playing_active = playback_state != "idle"
         counting = countdown_kind is not None
-        busy = recording or playing_active or counting
+        busy = recording or playing_active or counting or self._external_busy
         self._is_busy = busy
 
         self._record_btn.setEnabled(
-            (not playing_active) and (countdown_kind in (None, "record"))
+            (not playing_active)
+            and (not self._external_busy)
+            and (countdown_kind in (None, "record"))
         )
         self._play_btn.setEnabled(
             (not recording)
+            and (not self._external_busy)
             and (countdown_kind in (None, "play"))
             and (playing_active or counting or not self._editor.document.is_empty)
         )
@@ -911,6 +960,7 @@ class MacroTab(QWidget):
         )
         self._play_btn.setEnabled(
             (not self._recording)
+            and (not self._external_busy)
             and (self._countdown_kind in (None, "play"))
             and (self._playback_state != "idle" or not doc.is_empty)
         )
@@ -961,7 +1011,8 @@ class MacroTab(QWidget):
             (not self._is_busy) and (not self._editor.document.is_empty)
         )
 
-        if (not self._is_busy) and single_kb is not None:
+        search_active = bool(self._search_edit.text().strip())
+        if (not self._is_busy) and (not search_active) and single_kb is not None:
             kb_ids = [a.id for a in self._editor.document.keyboard_actions]
             idx = kb_ids.index(single_kb.item_id) if single_kb.item_id in kb_ids else -1
             self._up_btn.setEnabled(idx > 0)
@@ -1064,7 +1115,7 @@ class MacroTab(QWidget):
                     start_ms=int(vals["start_ms"]),
                     duration_ms=int(vals["duration_ms"]),
                 )
-            except ReadOnlyEventError as exc:
+            except (ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
                 self.status_hint.emit(str(exc))
                 return
             self.refresh_timeline(select_item_id=item.item_id)
@@ -1074,7 +1125,12 @@ class MacroTab(QWidget):
         selected = self._selected_items()
         if self._is_busy or len(selected) != 1 or not selected[0].editable:
             return
-        if self._editor.move_action_up(selected[0].item_id):
+        try:
+            moved = self._editor.move_action_up(selected[0].item_id)
+        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        if moved:
             self.refresh_timeline(select_item_id=selected[0].item_id)
             self.document_changed.emit()
 
@@ -1082,9 +1138,18 @@ class MacroTab(QWidget):
         selected = self._selected_items()
         if self._is_busy or len(selected) != 1 or not selected[0].editable:
             return
-        if self._editor.move_action_down(selected[0].item_id):
+        try:
+            moved = self._editor.move_action_down(selected[0].item_id)
+        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        if moved:
             self.refresh_timeline(select_item_id=selected[0].item_id)
             self.document_changed.emit()
+
+    def _on_delete_shortcut(self) -> None:
+        if self.isVisible():
+            self._on_delete_selected()
 
     def _on_delete_selected(self) -> None:
         selected = self._selected_items()
@@ -1095,7 +1160,7 @@ class MacroTab(QWidget):
             return
         try:
             self._editor.delete_actions([item.item_id for item in selected])
-        except ReadOnlyEventError as exc:
+        except (ReadOnlyEventError, EventNotFoundError) as exc:
             self.status_hint.emit(str(exc))
             return
         self.refresh_timeline()
@@ -1120,7 +1185,9 @@ class MacroTab(QWidget):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        removed = self._editor.delete_actions_by_vk(action.vk_code)
+        removed = self._editor.delete_actions_by_vk(
+            action.vk_code, extended=action.extended
+        )
         self.refresh_timeline()
         self.document_changed.emit()
         self.status_hint.emit(
@@ -1145,12 +1212,24 @@ class MacroTab(QWidget):
         )
         if not ok or delta == 0:
             return
-        count = self._editor.shift_actions_timing(
-            [item.item_id for item in selected], delta
-        )
+        try:
+            count = self._editor.shift_actions_timing(
+                [item.item_id for item in selected], delta
+            )
+        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            self.status_hint.emit(str(exc))
+            return
         self.refresh_timeline()
         self.document_changed.emit()
         self.status_hint.emit(f"{count} teclas deslocadas em {delta:+d} ms.")
+
+    def _on_undo_shortcut(self) -> None:
+        if self.isVisible():
+            self._on_undo()
+
+    def _on_redo_shortcut(self) -> None:
+        if self.isVisible():
+            self._on_redo()
 
     def _on_undo(self) -> None:
         if not self._is_busy and self._editor.undo():

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -74,6 +75,7 @@ class AutoClickerTab(QWidget):
         super().__init__(parent)
         self._theme: ThemeName = theme
         self._state: ClickerState = "idle"
+        self._other_busy = False
         self._hotkeys = HotkeyConfig()
         self._presets: list[AutoClickerPreset] = []
         self._pending_presets: tuple[list[AutoClickerPreset], str] | None = None
@@ -443,34 +445,39 @@ class AutoClickerTab(QWidget):
         sel_idx = 0
         for p in self._presets:
             self._preset_combo.addItem(p.name, p.name)
-            if select_name and p.name == select_name:
+            if select_name and p.name.lower() == select_name.lower():
                 sel_idx = self._preset_combo.count() - 1
         self._preset_combo.setCurrentIndex(sel_idx)
         self._preset_combo.blockSignals(False)
         self._del_preset_btn.setEnabled(
-            self._state == "idle" and sel_idx > 0
+            (self._state == "idle" and not self._other_busy) and sel_idx > 0
         )
 
     def apply_preset_by_name(self, name: str) -> bool:
+        target_name = name.strip().lower()
         for idx, preset in enumerate(self._presets):
-            if preset.name == name:
+            if preset.name.strip().lower() == target_name:
                 self.set_config(preset.config)
                 self._preset_combo.blockSignals(True)
                 self._preset_combo.setCurrentIndex(idx + 1)
                 self._preset_combo.blockSignals(False)
-                self._del_preset_btn.setEnabled(self._state == "idle")
+                self._del_preset_btn.setEnabled(
+                    self._state == "idle" and not self._other_busy
+                )
                 self.config_changed.emit()
                 return True
         return False
 
     def _on_preset_selected(self, index: int) -> None:
         name = str(self._preset_combo.itemData(index) or "")
-        self._del_preset_btn.setEnabled(self._state == "idle" and bool(name))
+        self._del_preset_btn.setEnabled(
+            (self._state == "idle" and not self._other_busy) and bool(name)
+        )
         if name:
             self.apply_preset_by_name(name)
 
     def _on_save_preset(self) -> None:
-        if self._state != "idle":
+        if self._state != "idle" or self._other_busy:
             return
         name, ok = QInputDialog.getText(
             self,
@@ -482,27 +489,38 @@ class AutoClickerTab(QWidget):
         if not ok or not name:
             return
 
+        existing = next(
+            (p for p in self._presets if p.name.lower() == name.lower()), None
+        )
+        if existing is not None:
+            ans = QMessageBox.question(
+                self,
+                "Sobrescrever preset",
+                f"Já existe um preset chamado '{existing.name}'. Deseja sobrescrever?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
         cfg = self.get_config()
-        updated = False
-        for p in self._presets:
-            if p.name.lower() == name.lower():
-                p.name = name
-                p.config = cfg
-                updated = True
-                break
-        if not updated:
+        if existing is not None:
+            existing.name = name
+            existing.config = cfg
+        else:
             self._presets.append(AutoClickerPreset(name=name, config=cfg))
 
         self.set_presets(self._presets, select_name=name)
         self.presets_changed.emit()
 
     def _on_delete_preset(self) -> None:
-        if self._state != "idle":
+        if self._state != "idle" or self._other_busy:
             return
         name = str(self._preset_combo.currentData() or "")
         if not name:
             return
-        self._presets = [p for p in self._presets if p.name != name]
+        target = name.strip().lower()
+        self._presets = [p for p in self._presets if p.name.strip().lower() != target]
         self.set_presets(self._presets)
         self.presets_changed.emit()
 
@@ -615,15 +633,20 @@ class AutoClickerTab(QWidget):
         self._y_spin.setValue(int(y))
         self._update_dynamic_controls()
 
-    def set_runtime_state(self, state: ClickerState) -> None:
+    def set_runtime_state(
+        self, state: ClickerState, *, other_busy: bool = False
+    ) -> None:
         self._state = state
-        active = state != "idle"
+        self._other_busy = bool(other_busy)
+        clicker_active = state != "idle"
+        active = clicker_active or self._other_busy
         self._pick_btn.setEnabled(not active)
         self._preset_combo.setEnabled(not active)
         self._save_preset_btn.setEnabled(not active)
         self._del_preset_btn.setEnabled(
             (not active) and bool(self._preset_combo.currentData())
         )
+        self._toggle_btn.setEnabled(clicker_active or not self._other_busy)
 
         for w in (
             self._hours_spin,
@@ -653,11 +676,22 @@ class AutoClickerTab(QWidget):
         self._clicks_label.setText(f"Cliques: {count}")
 
     def _on_any_value_changed(self) -> None:
+        if self._preset_combo.currentIndex() > 0:
+            cur_name = str(self._preset_combo.currentData() or "").strip().lower()
+            cur_preset = next(
+                (p for p in self._presets if p.name.strip().lower() == cur_name),
+                None,
+            )
+            if cur_preset is None or self.get_config() != cur_preset.config:
+                self._preset_combo.blockSignals(True)
+                self._preset_combo.setCurrentIndex(0)
+                self._preset_combo.blockSignals(False)
+                self._del_preset_btn.setEnabled(False)
         self._update_dynamic_controls()
         self.config_changed.emit()
 
     def _update_dynamic_controls(self) -> None:
-        if self._state == "idle":
+        if self._state == "idle" and not self._other_busy:
             is_hold = self._type_combo.currentData() == "hold"
             self._repeat_count_spin.setEnabled(
                 self._rb_count.isChecked() and not is_hold
@@ -669,6 +703,15 @@ class AutoClickerTab(QWidget):
             self._x_spin.setEnabled(fixed)
             self._y_spin.setEnabled(fixed)
             self._pos_jitter_spin.setEnabled(fixed)
+
+        if int(self._hold_ms_spin.value()) == 0:
+            self._hold_ms_spin.setToolTip(
+                "0 ms dispara clique em lote único [S2]. Jogos 3D/60 Hz (ex.: Roblox/Unity) recomendam >= 10 ms."
+            )
+        else:
+            self._hold_ms_spin.setToolTip(
+                "Tempo que o botão fica pressionado em cada clique (jogos 60 Hz)."
+            )
 
         cfg = self.get_config()
         if cfg.click_type == "hold":
@@ -697,7 +740,17 @@ class AutoClickerTab(QWidget):
                 self._ms_spin.setToolTip(NORMAL_MS_TOOLTIP)
                 if self._ms_label is not None:
                     self._ms_label.setToolTip(NORMAL_MS_TOOLTIP)
-                self._effective_label.setToolTip(NORMAL_EFFECTIVE_TOOLTIP)
+                if (
+                    cfg.jitter_ms > 0
+                    and (cfg.base_interval_ms - cfg.jitter_ms)
+                    < MIN_AUTOCLICKER_INTERVAL_MS
+                ):
+                    self._effective_label.setToolTip(
+                        f"Com jitter ±{cfg.jitter_ms} ms, intervalos sorteados abaixo de "
+                        f"{MIN_AUTOCLICKER_INTERVAL_MS} ms são limitados para {MIN_AUTOCLICKER_INTERVAL_MS} ms."
+                    )
+                else:
+                    self._effective_label.setToolTip(NORMAL_EFFECTIVE_TOOLTIP)
 
         _repolish(self._effective_label)
         _repolish(self._ms_spin)

@@ -47,7 +47,7 @@ def wait_until(
 
     Retorna True se chegou ao alvo ou False se interrompido por `stop_event`.
     """
-    spin_window = max(0.0, float(spin_window_s))
+    spin_window = min(0.005, max(0.0, float(spin_window_s)))
     while True:
         if stop_event is not None and stop_event.is_set():
             return False
@@ -64,15 +64,21 @@ def wait_until(
             else:
                 time.sleep(sleep_chunk)
         elif remaining > spin_window:
-            lead = min(spin_window * 0.67, 0.002)
-            sleep_chunk = min(remaining - lead, 0.020)
-            if stop_event is not None:
-                if stop_event.wait(sleep_chunk):
+            sleep_chunk = min(remaining - spin_window, 0.020)
+            if sleep_chunk >= 0.0015:
+                if stop_event is not None:
+                    if stop_event.wait(sleep_chunk):
+                        return False
+                else:
+                    time.sleep(sleep_chunk)
+                continue
+            # Gap < 1.5 ms antes da janela de spin: entra direto no spin-wait
+            while clock() < target_time:
+                if stop_event is not None and stop_event.is_set():
                     return False
-            else:
-                time.sleep(sleep_chunk)
+            return True
         else:
-            # Micro spin-wait nos últimos ~2-3 ms para precisão real no Windows
+            # Micro spin-wait nos últimos <= 5 ms para precisão real no Windows
             while clock() < target_time:
                 if stop_event is not None and stop_event.is_set():
                     return False

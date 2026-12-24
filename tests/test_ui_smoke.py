@@ -13,7 +13,11 @@ from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QWidget
 
-from macker.core.library import LibraryMacroEntry, save_macro_to_library
+from macker.core.library import (
+    LibraryMacroEntry,
+    clear_default_macros_dir_cache,
+    save_macro_to_library,
+)
 from macker.core.recorder import LiveKeyHold, LiveRecordingSnapshot
 from macker.models import (
     VALID_THEMES,
@@ -35,6 +39,16 @@ def qt_app():
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
+    app.setStyle("Fusion")
+    base_name = app.style().objectName().lower()
+    if not base_name:
+        from PySide6.QtWidgets import QStyleFactory
+
+        fusion = QStyleFactory.create("Fusion")
+        if fusion is not None:
+            app.setStyle(fusion)
+            base_name = fusion.objectName().lower()
+    app.setProperty("macker_base_style", base_name)
     return app
 
 
@@ -535,5 +549,41 @@ def test_v2_3_autoclicker_10ms_hover_tooltip_and_multi_themes(
         dlg = KeyEditDialog(win, theme=win._theme)
         dlg.close()
     finally:
+        win._force_quit = True
         win.shutdown()
         win.close()
+
+
+def test_ui_smoke_fusion_and_watcher_no_probe_loop(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert qt_app.property("macker_base_style") == "fusion"
+
+    cfg_file = tmp_path / "config.json"
+    legacy_dir = tmp_path / "legacy_macros"
+    monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
+    monkeypatch.setattr("macker.core.library.get_app_base_dir", lambda: tmp_path)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
+    clear_default_macros_dir_cache()
+
+    win = MainWindow(enable_hooks=False)
+    try:
+        dir_changes: list[str] = []
+        win._macros_watcher.directoryChanged.connect(dir_changes.append)
+
+        win._refresh_macro_library()
+        qt_app.processEvents()
+        from PySide6.QtTest import QTest
+
+        QTest.qWait(150)
+        qt_app.processEvents()
+
+        assert dir_changes == []
+        macros_dir = tmp_path / "macros"
+        assert macros_dir.is_dir()
+        assert list(macros_dir.glob(".macker_write_probe*")) == []
+    finally:
+        win._force_quit = True
+        win.shutdown()
+        win.close()
+        clear_default_macros_dir_cache()

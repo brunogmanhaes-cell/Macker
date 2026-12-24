@@ -1,12 +1,17 @@
-"""Modelos de configuração v2.1: atalhos compostos, foco seguro, presets, PiP e tema."""
+"""Modelos de configuração v2.3: atalhos compostos, foco seguro, presets, PiP, tema e migração."""
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .events import CaptureFilters
+from .key_names import ALT_VKS, CTRL_VKS, SHIFT_VKS, format_static_key_name
+
+_logger = logging.getLogger(__name__)
 
 AutoClickerButton = Literal["left", "middle", "right"]
 AutoClickerType = Literal["single", "double", "hold"]
@@ -38,6 +43,30 @@ PipMode = Literal["macro", "autoclicker"]
 MIN_AUTOCLICKER_INTERVAL_MS = 10
 
 
+def _strict_int(value: Any, field_name: str, min_val: int, max_val: int) -> int:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field_name} inválido: {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{field_name} inválido: {value!r}")
+    try:
+        num = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} inválido: {value!r}") from exc
+    return max(min_val, min(max_val, num))
+
+
+def _safe_int(value: Any, default: int, min_val: int, max_val: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, min(max_val, num))
+
+
 @dataclass
 class HotkeyBinding:
     """Combinação de atalho global (ex.: Ctrl+F1, Shift+Esc, ou tecla simples F8)."""
@@ -48,12 +77,27 @@ class HotkeyBinding:
     alt: bool = False
 
     def __post_init__(self) -> None:
-        self.vk_code = int(self.vk_code)
-        if self.vk_code <= 0:
-            raise ValueError("vk_code deve ser positivo.")
+        if isinstance(self.vk_code, bool) or self.vk_code is None:
+            raise ValueError(f"vk_code inválido: {self.vk_code!r}")
+        if isinstance(self.vk_code, float) and not math.isfinite(self.vk_code):
+            raise ValueError(f"vk_code inválido: {self.vk_code!r}")
+        try:
+            vk = int(self.vk_code)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"vk_code inválido: {self.vk_code!r}") from exc
+        if not (1 <= vk <= 0xFF):
+            raise ValueError(f"vk_code deve estar entre 1 e 255: {vk}")
+        self.vk_code = vk
         self.ctrl = bool(self.ctrl)
         self.shift = bool(self.shift)
         self.alt = bool(self.alt)
+
+        if vk in CTRL_VKS:
+            self.ctrl = False
+        if vk in SHIFT_VKS:
+            self.shift = False
+        if vk in ALT_VKS:
+            self.alt = False
 
     def signature(self) -> tuple[int, bool, bool, bool]:
         return (self.vk_code, self.ctrl, self.shift, self.alt)
@@ -76,11 +120,6 @@ class HotkeyBinding:
     def format_label(
         self, key_name_resolver: Callable[[int], str] | None = None
     ) -> str:
-        if key_name_resolver is None:
-            from macker.native.win32_types import get_key_name
-
-            key_name_resolver = get_key_name
-
         parts: list[str] = []
         if self.ctrl:
             parts.append("Ctrl")
@@ -88,7 +127,10 @@ class HotkeyBinding:
             parts.append("Shift")
         if self.alt:
             parts.append("Alt")
-        parts.append(key_name_resolver(self.vk_code))
+        if key_name_resolver is None:
+            parts.append(format_static_key_name(self.vk_code))
+        else:
+            parts.append(key_name_resolver(self.vk_code))
         return "+".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
@@ -103,15 +145,25 @@ class HotkeyBinding:
     def from_dict(cls, data: dict[str, Any] | None) -> HotkeyBinding | None:
         if not data or not isinstance(data, dict):
             return None
-        vk = int(data.get("vk_code", 0))
-        if vk <= 0:
+        raw_vk = data.get("vk_code")
+        if isinstance(raw_vk, bool) or raw_vk is None:
+            if raw_vk is not None:
+                _logger.warning("Ignorando HotkeyBinding com vk_code inválido: %r", raw_vk)
             return None
-        return cls(
-            vk_code=vk,
-            ctrl=bool(data.get("ctrl", False)),
-            shift=bool(data.get("shift", False)),
-            alt=bool(data.get("alt", False)),
-        )
+        try:
+            vk = int(raw_vk)
+            if not (1 <= vk <= 0xFF):
+                _logger.warning("Ignorando HotkeyBinding com vk_code fora da faixa: %r", vk)
+                return None
+            return cls(
+                vk_code=vk,
+                ctrl=bool(data.get("ctrl", False)),
+                shift=bool(data.get("shift", False)),
+                alt=bool(data.get("alt", False)),
+            )
+        except (TypeError, ValueError) as exc:
+            _logger.warning("Ignorando HotkeyBinding inválido (%s): %r", exc, data)
+            return None
 
 
 @dataclass
@@ -122,6 +174,28 @@ class HotkeyConfig:
     play_toggle: HotkeyBinding | None = None
     autoclicker_toggle: HotkeyBinding | None = None
     emergency_stop: HotkeyBinding | None = None
+
+    def __post_init__(self) -> None:
+        seen: set[tuple[int, bool, bool, bool]] = set()
+        for slot_name in (
+            "record_toggle",
+            "play_toggle",
+            "autoclicker_toggle",
+            "emergency_stop",
+        ):
+            binding = getattr(self, slot_name)
+            if binding is None:
+                continue
+            sig = binding.signature()
+            if sig in seen:
+                _logger.warning(
+                    "Atalho duplicado removido do slot '%s': %s",
+                    slot_name,
+                    binding.format_label(),
+                )
+                setattr(self, slot_name, None)
+            else:
+                seen.add(sig)
 
     def all_bindings(self) -> list[HotkeyBinding]:
         return [
@@ -149,17 +223,22 @@ class HotkeyConfig:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> HotkeyConfig:
+    def from_dict(cls, data: dict[str, Any] | None) -> HotkeyConfig:
         if not isinstance(data, dict):
             return cls()
 
         def _parse_slot(v2_key: str, v1_key: str) -> HotkeyBinding | None:
             if v2_key in data:
                 return HotkeyBinding.from_dict(data.get(v2_key))
-            if v1_key in data and data[v1_key]:
-                vk = int(data[v1_key])
-                if vk > 0:
-                    return HotkeyBinding(vk_code=vk)
+            if v1_key in data and data[v1_key] is not None:
+                raw_v1 = data[v1_key]
+                if not isinstance(raw_v1, bool):
+                    try:
+                        vk = int(raw_v1)
+                        if 1 <= vk <= 0xFF:
+                            return HotkeyBinding(vk_code=vk)
+                    except (TypeError, ValueError):
+                        pass
             return None
 
         return cls(
@@ -185,10 +264,10 @@ class TargetWindowConfig:
     def __post_init__(self) -> None:
         if self.mode not in ("any", "window"):
             self.mode = "any"
-        self.hwnd = max(0, int(self.hwnd))
+        self.hwnd = _safe_int(self.hwnd, 0, 0, 0x7FFF_FFFF_FFFF_FFFF)
         self.process_name = str(self.process_name or "")
         self.window_title = str(self.window_title or "")
-        self.resume_delay_ms = max(0, min(5000, int(self.resume_delay_ms)))
+        self.resume_delay_ms = _safe_int(self.resume_delay_ms, 200, 0, 5000)
 
     @property
     def is_window_targeted(self) -> bool:
@@ -203,25 +282,25 @@ class TargetWindowConfig:
             return f"{self.window_title} ({self.process_name})"
         return self.window_title or self.process_name or "Nenhuma janela selecionada"
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_hwnd: bool = True) -> dict[str, Any]:
         return {
             "mode": self.mode,
-            "hwnd": self.hwnd,
+            "hwnd": self.hwnd if include_hwnd else 0,
             "process_name": self.process_name,
             "window_title": self.window_title,
             "resume_delay_ms": self.resume_delay_ms,
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> TargetWindowConfig:
+    def from_dict(cls, data: dict[str, Any] | None) -> TargetWindowConfig:
         if not isinstance(data, dict):
             return cls()
         return cls(
             mode=data.get("mode", "any"),
-            hwnd=int(data.get("hwnd", 0)),
-            process_name=str(data.get("process_name", "")),
-            window_title=str(data.get("window_title", "")),
-            resume_delay_ms=int(data.get("resume_delay_ms", 200)),
+            hwnd=_safe_int(data.get("hwnd", 0), 0, 0, 0x7FFF_FFFF_FFFF_FFFF),
+            process_name=str(data.get("process_name") or ""),
+            window_title=str(data.get("window_title") or ""),
+            resume_delay_ms=_safe_int(data.get("resume_delay_ms", 200), 200, 0, 5000),
         )
 
 
@@ -253,16 +332,18 @@ class AutoClickerConfig:
             raise ValueError(f"Modo de repetição inválido: {self.repeat_mode}")
         if self.position_mode not in ("current", "fixed"):
             raise ValueError(f"Modo de posição inválido: {self.position_mode}")
-        self.hours = max(0, int(self.hours))
-        self.minutes = max(0, int(self.minutes))
-        self.seconds = max(0, int(self.seconds))
-        self.milliseconds = max(0, int(self.milliseconds))
-        self.jitter_ms = max(0, int(self.jitter_ms))
-        self.click_hold_ms = max(0, min(1000, int(self.click_hold_ms)))
-        self.repeat_count = max(1, int(self.repeat_count))
-        self.fixed_x = int(self.fixed_x)
-        self.fixed_y = int(self.fixed_y)
-        self.position_jitter_px = max(0, min(100, int(self.position_jitter_px)))
+        self.hours = _strict_int(self.hours, "hours", 0, 999)
+        self.minutes = _strict_int(self.minutes, "minutes", 0, 59)
+        self.seconds = _strict_int(self.seconds, "seconds", 0, 59)
+        self.milliseconds = _strict_int(self.milliseconds, "milliseconds", 0, 999)
+        self.jitter_ms = _strict_int(self.jitter_ms, "jitter_ms", 0, 60_000)
+        self.click_hold_ms = _strict_int(self.click_hold_ms, "click_hold_ms", 0, 1_000)
+        self.repeat_count = _strict_int(self.repeat_count, "repeat_count", 1, 10_000_000)
+        self.fixed_x = _strict_int(self.fixed_x, "fixed_x", -32_768, 32_767)
+        self.fixed_y = _strict_int(self.fixed_y, "fixed_y", -32_768, 32_767)
+        self.position_jitter_px = _strict_int(
+            self.position_jitter_px, "position_jitter_px", 0, 100
+        )
 
     @property
     def raw_interval_ms(self) -> int:
@@ -306,22 +387,26 @@ class AutoClickerConfig:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> AutoClickerConfig:
+    def from_dict(cls, data: dict[str, Any] | None) -> AutoClickerConfig:
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError("AutoClickerConfig deve ser um objeto JSON.")
         return cls(
             button=data.get("button", "left"),
             click_type=data.get("click_type", "single"),
-            hours=int(data.get("hours", 0)),
-            minutes=int(data.get("minutes", 0)),
-            seconds=int(data.get("seconds", 0)),
-            milliseconds=int(data.get("milliseconds", 100)),
-            jitter_ms=int(data.get("jitter_ms", 0)),
-            click_hold_ms=int(data.get("click_hold_ms", 10)),
+            hours=data.get("hours", 0),
+            minutes=data.get("minutes", 0),
+            seconds=data.get("seconds", 0),
+            milliseconds=data.get("milliseconds", 100),
+            jitter_ms=data.get("jitter_ms", 0),
+            click_hold_ms=data.get("click_hold_ms", 10),
             repeat_mode=data.get("repeat_mode", "infinite"),
-            repeat_count=int(data.get("repeat_count", 100)),
+            repeat_count=data.get("repeat_count", 100),
             position_mode=data.get("position_mode", "current"),
-            fixed_x=int(data.get("fixed_x", 0)),
-            fixed_y=int(data.get("fixed_y", 0)),
-            position_jitter_px=int(data.get("position_jitter_px", 0)),
+            fixed_x=data.get("fixed_x", 0),
+            fixed_y=data.get("fixed_y", 0),
+            position_jitter_px=data.get("position_jitter_px", 0),
         )
 
 
@@ -333,7 +418,7 @@ class AutoClickerPreset:
     config: AutoClickerConfig = field(default_factory=AutoClickerConfig)
 
     def __post_init__(self) -> None:
-        self.name = str(self.name).strip() or "Preset"
+        self.name = str(self.name or "").strip() or "Preset"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -343,15 +428,17 @@ class AutoClickerPreset:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AutoClickerPreset:
+        if not isinstance(data, dict):
+            raise ValueError("AutoClickerPreset deve ser um objeto JSON.")
         return cls(
-            name=str(data.get("name", "Preset")),
+            name=str(data.get("name") or "Preset"),
             config=AutoClickerConfig.from_dict(data.get("config", {})),
         )
 
 
 @dataclass
 class AppConfig:
-    """Configurações persistentes da aplicação Macker v2.2."""
+    """Configurações persistentes da aplicação Macker v2.3."""
 
     config_version: int = 2
     theme: ThemeMode = "dark"
@@ -375,18 +462,27 @@ class AppConfig:
     pip_focus_target_on_start: bool = True
     last_macro_path: str = ""
     macro_cards_collapsed: bool = False
+    legacy_macros_migrated: bool = False
 
     def __post_init__(self) -> None:
         if self.theme not in VALID_THEMES:
             self.theme = "dark"
         if self.pip_last_mode not in ("macro", "autoclicker"):
             self.pip_last_mode = "macro"
-        self.countdown_s = max(0, min(10, int(self.countdown_s)))
-        self.pip_opacity = max(55, min(100, int(self.pip_opacity)))
-        self.pip_x = int(self.pip_x) if self.pip_x is not None else None
-        self.pip_y = int(self.pip_y) if self.pip_y is not None else None
+        self.config_version = _safe_int(self.config_version, 2, 1, 100)
+        self.countdown_s = _safe_int(self.countdown_s, 0, 0, 10)
+        self.pip_opacity = _safe_int(self.pip_opacity, 85, 55, 100)
+        if self.pip_x is not None and not isinstance(self.pip_x, bool):
+            self.pip_x = _safe_int(self.pip_x, 0, -32_768, 32_767)
+        else:
+            self.pip_x = None
+        if self.pip_y is not None and not isinstance(self.pip_y, bool):
+            self.pip_y = _safe_int(self.pip_y, 0, -32_768, 32_767)
+        else:
+            self.pip_y = None
         self.last_macro_path = str(self.last_macro_path or "")
         self.macro_cards_collapsed = bool(self.macro_cards_collapsed)
+        self.legacy_macros_migrated = bool(self.legacy_macros_migrated)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -396,7 +492,7 @@ class AppConfig:
             "capture_filters": self.capture_filters.to_dict(),
             "autoclicker": self.autoclicker.to_dict(),
             "autoclicker_presets": [p.to_dict() for p in self.autoclicker_presets],
-            "target_window": self.target_window.to_dict(),
+            "target_window": self.target_window.to_dict(include_hwnd=False),
             "show_keyboard_only_in_editor": bool(self.show_keyboard_only_in_editor),
             "minimize_to_tray": bool(self.minimize_to_tray),
             "show_hud": bool(self.show_hud),
@@ -414,43 +510,89 @@ class AppConfig:
             "pip_focus_target_on_start": bool(self.pip_focus_target_on_start),
             "last_macro_path": self.last_macro_path,
             "macro_cards_collapsed": bool(self.macro_cards_collapsed),
+            "legacy_macros_migrated": bool(self.legacy_macros_migrated),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> AppConfig:
-        raw_presets = data.get("autoclicker_presets", [])
-        presets = [
-            AutoClickerPreset.from_dict(item)
-            for item in raw_presets
-            if isinstance(item, dict)
-        ]
+    def from_dict(cls, data: dict[str, Any] | None) -> AppConfig:
+        if not isinstance(data, dict):
+            return cls()
+
+        raw_presets = data.get("autoclicker_presets")
+        presets: list[AutoClickerPreset] = []
+        seen_preset_names: set[str] = set()
+        if isinstance(raw_presets, list):
+            for item in raw_presets:
+                if not isinstance(item, dict):
+                    _logger.warning("Descartando preset não-objeto em config.json: %r", item)
+                    continue
+                try:
+                    preset = AutoClickerPreset.from_dict(item)
+                except (ValueError, TypeError, KeyError) as exc:
+                    _logger.warning("Descartando preset corrompido em config.json: %s", exc)
+                    continue
+                key = preset.name.strip().lower()
+                if key in seen_preset_names:
+                    _logger.warning("Descartando preset duplicado em config.json: %s", preset.name)
+                    continue
+                seen_preset_names.add(key)
+                presets.append(preset)
+
+        raw_ac = data.get("autoclicker")
+        try:
+            autoclicker = (
+                AutoClickerConfig.from_dict(raw_ac)
+                if isinstance(raw_ac, dict)
+                else AutoClickerConfig()
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            _logger.warning("AutoClickerConfig inválido em config.json, usando padrão: %s", exc)
+            autoclicker = AutoClickerConfig()
+
+        raw_pip_x = data.get("pip_x")
+        raw_pip_y = data.get("pip_y")
+        pip_x = _safe_int(raw_pip_x, 0, -32_768, 32_767) if (raw_pip_x is not None and not isinstance(raw_pip_x, bool)) else None
+        pip_y = _safe_int(raw_pip_y, 0, -32_768, 32_767) if (raw_pip_y is not None and not isinstance(raw_pip_y, bool)) else None
+
+        target_window = TargetWindowConfig.from_dict(data.get("target_window"))
+        target_window.hwnd = 0
+
         return cls(
-            config_version=int(data.get("config_version", 2)),
+            config_version=_safe_int(data.get("config_version", 2), 2, 1, 100),
             theme=data.get("theme", "dark"),
-            hotkeys=HotkeyConfig.from_dict(data.get("hotkeys", {})),
-            capture_filters=CaptureFilters.from_dict(data.get("capture_filters", {})),
-            autoclicker=AutoClickerConfig.from_dict(data.get("autoclicker", {})),
+            hotkeys=HotkeyConfig.from_dict(data.get("hotkeys")),
+            capture_filters=CaptureFilters.from_dict(data.get("capture_filters")),
+            autoclicker=autoclicker,
             autoclicker_presets=presets,
-            target_window=TargetWindowConfig.from_dict(data.get("target_window", {})),
+            target_window=target_window,
             show_keyboard_only_in_editor=bool(
                 data.get("show_keyboard_only_in_editor", False)
             ),
             minimize_to_tray=bool(data.get("minimize_to_tray", False)),
             show_hud=bool(data.get("show_hud", False)),
-            countdown_s=int(data.get("countdown_s", 0)),
+            countdown_s=_safe_int(data.get("countdown_s", 0), 0, 0, 10),
             ignore_macker_window_on_record=bool(
-                data.get("ignore_macker_window_on_record", True)
+                True
+                if data.get("ignore_macker_window_on_record") is None
+                else data.get("ignore_macker_window_on_record", True)
             ),
             always_on_top=bool(data.get("always_on_top", False)),
             beep_feedback=bool(data.get("beep_feedback", False)),
-            pip_x=data.get("pip_x"),
-            pip_y=data.get("pip_y"),
+            pip_x=pip_x,
+            pip_y=pip_y,
             pip_last_mode=data.get("pip_last_mode", "macro"),
-            pip_opacity=int(data.get("pip_opacity", 85)),
-            pip_auto_fade=bool(data.get("pip_auto_fade", True)),
-            pip_focus_target_on_start=bool(
-                data.get("pip_focus_target_on_start", True)
+            pip_opacity=_safe_int(data.get("pip_opacity", 85), 85, 55, 100),
+            pip_auto_fade=bool(
+                True
+                if data.get("pip_auto_fade") is None
+                else data.get("pip_auto_fade", True)
             ),
-            last_macro_path=str(data.get("last_macro_path", "") or ""),
+            pip_focus_target_on_start=bool(
+                True
+                if data.get("pip_focus_target_on_start") is None
+                else data.get("pip_focus_target_on_start", True)
+            ),
+            last_macro_path=str(data.get("last_macro_path") or ""),
             macro_cards_collapsed=bool(data.get("macro_cards_collapsed", False)),
+            legacy_macros_migrated=bool(data.get("legacy_macros_migrated", False)),
         )

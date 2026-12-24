@@ -2,16 +2,41 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
 MouseEventType = Literal["move", "down", "up", "wheel"]
 MouseButton = Literal["left", "middle", "right", "x1", "x2"]
+_VALID_MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "middle", "right", "x1", "x2"})
 
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid4().hex[:8]}"
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field_name} inválido: {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{field_name} inválido: {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} inválido: {value!r}") from exc
+
+
+def _require_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field_name} inválido: {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} inválido: {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name} deve ser finito: {value!r}")
+    return num
 
 
 @dataclass
@@ -24,7 +49,11 @@ class CaptureFilters:
     mouse_move_throttle_ms: int = 10
 
     def __post_init__(self) -> None:
-        self.mouse_move_throttle_ms = max(0, int(self.mouse_move_throttle_ms))
+        throttle = _require_int(self.mouse_move_throttle_ms, "mouse_move_throttle_ms")
+        self.mouse_move_throttle_ms = max(0, min(60_000, throttle))
+        self.record_keyboard = bool(self.record_keyboard)
+        self.record_mouse_buttons = bool(self.record_mouse_buttons)
+        self.record_mouse_movement = bool(self.record_mouse_movement)
 
     @property
     def needs_mouse_hook(self) -> bool:
@@ -40,12 +69,31 @@ class CaptureFilters:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> CaptureFilters:
+    def from_dict(cls, data: dict[str, Any] | None) -> CaptureFilters:
+        if not isinstance(data, dict):
+            return cls()
+        raw_throttle = data.get("mouse_move_throttle_ms", 10)
+        if raw_throttle is None or isinstance(raw_throttle, bool):
+            raw_throttle = 10
+        try:
+            throttle = int(raw_throttle)
+        except (TypeError, ValueError):
+            throttle = 10
         return cls(
-            record_keyboard=bool(data.get("record_keyboard", True)),
-            record_mouse_buttons=bool(data.get("record_mouse_buttons", True)),
-            record_mouse_movement=bool(data.get("record_mouse_movement", True)),
-            mouse_move_throttle_ms=int(data.get("mouse_move_throttle_ms", 10)),
+            record_keyboard=bool(
+                True if data.get("record_keyboard") is None else data.get("record_keyboard", True)
+            ),
+            record_mouse_buttons=bool(
+                True
+                if data.get("record_mouse_buttons") is None
+                else data.get("record_mouse_buttons", True)
+            ),
+            record_mouse_movement=bool(
+                True
+                if data.get("record_mouse_movement") is None
+                else data.get("record_mouse_movement", True)
+            ),
+            mouse_move_throttle_ms=throttle,
         )
 
 
@@ -63,11 +111,31 @@ class KeyboardAction:
     editable: bool = True
 
     def __post_init__(self) -> None:
-        self.vk_code = int(self.vk_code)
-        self.scan_code = int(self.scan_code)
+        self.vk_code = _require_int(self.vk_code, "vk_code")
+        self.scan_code = _require_int(self.scan_code, "scan_code")
+        if not (0 <= self.vk_code <= 0xFF):
+            raise ValueError(f"vk_code fora do intervalo [0..255]: {self.vk_code}")
+        if not (0 <= self.scan_code <= 0xFFFF):
+            raise ValueError(f"scan_code fora do intervalo [0..65535]: {self.scan_code}")
+        if self.vk_code == 0 and self.scan_code == 0:
+            raise ValueError("vk_code e scan_code não podem ser ambos zero.")
+
+        if not isinstance(self.key_name, str) or not self.key_name.strip():
+            raise ValueError("key_name deve ser uma string não vazia.")
+        self.key_name = self.key_name.strip()
+
+        self.start_ms = _require_int(self.start_ms, "start_ms")
+        if self.start_ms < 0:
+            raise ValueError(f"start_ms não pode ser negativo: {self.start_ms}")
+
+        self.duration_ms = _require_int(self.duration_ms, "duration_ms")
+        if self.duration_ms < 1:
+            raise ValueError(f"duration_ms deve ser >= 1: {self.duration_ms}")
+
         self.extended = bool(self.extended)
-        self.start_ms = max(0, int(self.start_ms))
-        self.duration_ms = max(1, int(self.duration_ms))
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("kb")
         self.editable = True
 
     @property
@@ -100,14 +168,32 @@ class KeyboardAction:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> KeyboardAction:
+        if not isinstance(data, dict):
+            raise ValueError("KeyboardAction deve ser um objeto JSON.")
+        try:
+            vk = _require_int(data["vk_code"], "vk_code")
+            raw_sc = data.get("scan_code", 0)
+            sc = _require_int(0 if raw_sc is None else raw_sc, "scan_code")
+            raw_key_name = data.get("key_name")
+            if raw_key_name is None:
+                key_name = f"VK_{vk}"
+            elif isinstance(raw_key_name, str):
+                key_name = raw_key_name
+            else:
+                raise ValueError(f"key_name inválido: {raw_key_name!r}")
+            start_ms = _require_int(data["start_ms"], "start_ms")
+            duration_ms = _require_int(data["duration_ms"], "duration_ms")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"KeyboardAction inválida: {exc}") from exc
+
         return cls(
             id=str(data.get("id") or _new_id("kb")),
-            vk_code=int(data["vk_code"]),
-            scan_code=int(data.get("scan_code", 0)),
+            vk_code=vk,
+            scan_code=sc,
             extended=bool(data.get("extended", False)),
-            key_name=str(data.get("key_name", f"VK_{data['vk_code']}")),
-            start_ms=int(data["start_ms"]),
-            duration_ms=int(data["duration_ms"]),
+            key_name=key_name,
+            start_ms=start_ms,
+            duration_ms=duration_ms,
             editable=True,
         )
 
@@ -128,10 +214,28 @@ class MouseEvent:
     def __post_init__(self) -> None:
         if self.event_type not in ("move", "down", "up", "wheel"):
             raise ValueError(f"Tipo de evento de mouse inválido: {self.event_type}")
-        self.timestamp_ms = max(0, int(self.timestamp_ms))
-        self.x = int(self.x)
-        self.y = int(self.y)
-        self.wheel_delta = int(self.wheel_delta)
+
+        self.timestamp_ms = _require_int(self.timestamp_ms, "timestamp_ms")
+        if self.timestamp_ms < 0:
+            raise ValueError(f"timestamp_ms não pode ser negativo: {self.timestamp_ms}")
+
+        self.x = _require_int(self.x, "x")
+        self.y = _require_int(self.y, "y")
+        self.wheel_delta = _require_int(self.wheel_delta, "wheel_delta")
+
+        if self.event_type in ("down", "up"):
+            if not isinstance(self.button, str):
+                raise ValueError(f"Botão inválido para '{self.event_type}': {self.button!r}")
+            btn = self.button.strip().lower()
+            if btn not in _VALID_MOUSE_BUTTONS:
+                raise ValueError(f"Botão de mouse inválido: {self.button!r}")
+            self.button = btn  # type: ignore[assignment]
+        else:
+            self.button = None
+
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("ms")
         # Regra arquitetural: eventos de mouse nunca são editáveis.
         self.editable = False
 
@@ -145,7 +249,9 @@ class MouseEvent:
         if self.event_type == "up":
             btn = (self.button or "?").capitalize()
             return f"{btn} Up ({self.x}, {self.y})"
-        direction = "Cima" if self.wheel_delta >= 0 else "Baixo"
+        if self.wheel_delta == 0:
+            return "Scroll (0)"
+        direction = "Cima" if self.wheel_delta > 0 else "Baixo"
         return f"Scroll {direction} ({self.wheel_delta})"
 
     def to_dict(self) -> dict[str, Any]:
@@ -162,16 +268,23 @@ class MouseEvent:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MouseEvent:
-        return cls(
-            id=str(data.get("id") or _new_id("ms")),
-            event_type=data["event_type"],
-            timestamp_ms=int(data["timestamp_ms"]),
-            x=int(data["x"]),
-            y=int(data["y"]),
-            button=data.get("button"),
-            wheel_delta=int(data.get("wheel_delta", 0)),
-            editable=False,
-        )
+        if not isinstance(data, dict):
+            raise ValueError("MouseEvent deve ser um objeto JSON.")
+        try:
+            raw_wheel = data.get("wheel_delta", 0)
+            wheel_delta = _require_int(0 if raw_wheel is None else raw_wheel, "wheel_delta")
+            return cls(
+                id=str(data.get("id") or _new_id("ms")),
+                event_type=data["event_type"],
+                timestamp_ms=_require_int(data["timestamp_ms"], "timestamp_ms"),
+                x=_require_int(data["x"], "x"),
+                y=_require_int(data["y"], "y"),
+                button=data.get("button"),
+                wheel_delta=wheel_delta,
+                editable=False,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"MouseEvent inválido: {exc}") from exc
 
 
 @dataclass
@@ -189,16 +302,32 @@ class MacroDocument:
     cycle_delay_ms: int = 0
 
     def __post_init__(self) -> None:
-        raw_repeat = int(self.playback_repeat)
-        if raw_repeat == 0:
-            # Retrocompatibilidade v1: playback_repeat == 0 significava infinito
-            self.infinite_repeat = True
-            self.playback_repeat = 1
-        else:
-            self.playback_repeat = max(1, raw_repeat)
+        self.name = str(self.name or "Nova Macro")
+        self.version = str(self.version or "2.0")
+
+        raw_repeat = _require_int(self.playback_repeat, "playback_repeat")
+        self.playback_repeat = max(1, raw_repeat)
         self.infinite_repeat = bool(self.infinite_repeat)
-        self.playback_speed = max(0.1, min(10.0, float(self.playback_speed)))
-        self.cycle_delay_ms = max(0, int(self.cycle_delay_ms))
+
+        speed = _require_finite_float(self.playback_speed, "playback_speed")
+        self.playback_speed = max(0.1, min(10.0, speed))
+
+        delay = _require_int(self.cycle_delay_ms, "cycle_delay_ms")
+        self.cycle_delay_ms = max(0, delay)
+
+        seen_ids: set[str] = set()
+        for action in self.keyboard_actions:
+            if not action.id or action.id in seen_ids:
+                action.id = _new_id("kb")
+                while action.id in seen_ids:
+                    action.id = _new_id("kb")
+            seen_ids.add(action.id)
+        for ev in self.mouse_events:
+            if not ev.id or ev.id in seen_ids:
+                ev.id = _new_id("ms")
+                while ev.id in seen_ids:
+                    ev.id = _new_id("ms")
+            seen_ids.add(ev.id)
 
     @property
     def effective_cycles(self) -> int:
@@ -230,25 +359,56 @@ class MacroDocument:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MacroDocument:
-        raw_repeat = int(data.get("playback_repeat", 1))
-        has_infinite = "infinite_repeat" in data
+        if not isinstance(data, dict):
+            raise ValueError("MacroDocument deve ser um objeto JSON.")
+
+        raw_filters = data.get("capture_filters")
+        if raw_filters is None:
+            capture_filters = CaptureFilters()
+        elif isinstance(raw_filters, dict):
+            capture_filters = CaptureFilters.from_dict(raw_filters)
+        else:
+            raise ValueError("capture_filters inválido: esperado objeto JSON ou null.")
+
+        raw_kb = data.get("keyboard_actions")
+        if raw_kb is None:
+            kb_list: list[Any] = []
+        elif isinstance(raw_kb, list):
+            kb_list = raw_kb
+        else:
+            raise ValueError("keyboard_actions inválido: esperado lista JSON ou null.")
+
+        raw_ms = data.get("mouse_events")
+        if raw_ms is None:
+            ms_list: list[Any] = []
+        elif isinstance(raw_ms, list):
+            ms_list = raw_ms
+        else:
+            raise ValueError("mouse_events inválido: esperado lista JSON ou null.")
+
+        raw_repeat_val = data.get("playback_repeat", 1)
+        raw_repeat = _require_int(
+            1 if raw_repeat_val is None else raw_repeat_val, "playback_repeat"
+        )
+        has_infinite = "infinite_repeat" in data and data["infinite_repeat"] is not None
         infinite_repeat = (
             bool(data["infinite_repeat"]) if has_infinite else (raw_repeat == 0)
         )
+
+        raw_speed = data.get("playback_speed", 1.0)
+        speed = _require_finite_float(1.0 if raw_speed is None else raw_speed, "playback_speed")
+
+        raw_delay = data.get("cycle_delay_ms", 0)
+        delay = _require_int(0 if raw_delay is None else raw_delay, "cycle_delay_ms")
+
         return cls(
-            version=str(data.get("version", "2.0")),
-            name=str(data.get("name", "Macro Sem Nome")),
-            capture_filters=CaptureFilters.from_dict(data.get("capture_filters", {})),
+            version=str(data.get("version") or "2.0"),
+            name=str(data.get("name") or "Macro Sem Nome"),
+            capture_filters=capture_filters,
             playback_repeat=1 if raw_repeat <= 0 else raw_repeat,
             infinite_repeat=infinite_repeat,
-            playback_speed=float(data.get("playback_speed", 1.0)),
-            cycle_delay_ms=int(data.get("cycle_delay_ms", 0)),
-            keyboard_actions=[
-                KeyboardAction.from_dict(item)
-                for item in data.get("keyboard_actions", [])
-            ],
-            mouse_events=[
-                MouseEvent.from_dict(item)
-                for item in data.get("mouse_events", [])
-            ],
+            playback_speed=speed,
+            cycle_delay_ms=delay,
+            keyboard_actions=[KeyboardAction.from_dict(item) for item in kb_list],
+            mouse_events=[MouseEvent.from_dict(item) for item in ms_list],
         )

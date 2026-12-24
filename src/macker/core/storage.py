@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import shutil
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -27,14 +30,22 @@ def _write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
     tmp_path = target.with_name(f".{target.name}.{uuid4().hex[:6]}.tmp")
     content = json.dumps(payload, indent=2, ensure_ascii=False)
     try:
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, target)
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.015)
     except Exception:
         if tmp_path.exists():
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            except OSError:
-                pass
         raise
     return target
 
@@ -45,9 +56,9 @@ def save_macro(document: MacroDocument, path: str | Path) -> Path:
 
 
 def load_macro(path: str | Path) -> MacroDocument:
-    """Carrega e valida um arquivo .macker.json (v1 ou v2)."""
+    """Carrega e valida um arquivo .macker.json (v1 ou v2), inclusive com UTF-8 BOM."""
     source = Path(path)
-    raw = json.loads(source.read_text(encoding="utf-8"))
+    raw = json.loads(source.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError("Arquivo de macro inválido: raiz JSON deve ser um objeto.")
     if "keyboard_actions" not in raw and "mouse_events" not in raw:
@@ -63,15 +74,25 @@ def save_config(config: AppConfig, path: str | Path | None = None) -> Path:
     return _write_json_atomic(target, config.to_dict())
 
 
+def _backup_corrupt_config(source: Path) -> None:
+    if not source.exists() or not source.is_file():
+        return
+    backup = source.with_name(f"{source.name}.corrupt.bak")
+    with contextlib.suppress(OSError):
+        shutil.copy2(source, backup)
+
+
 def load_config(path: str | Path | None = None) -> AppConfig:
-    """Carrega config.json (migrando v1 se existir) ou retorna AppConfig padrão."""
+    """Carrega config.json (com suporte a UTF-8 BOM e backup em caso de corrupção)."""
     source = Path(path) if path is not None else get_default_config_path()
     if not source.exists():
         return AppConfig()
     try:
-        raw = json.loads(source.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return AppConfig.from_dict(raw)
-    except (OSError, ValueError, TypeError) as exc:
-        logger.warning("Falha ao ler %s, usando configuração padrão: %s", source, exc)
+        raw = json.loads(source.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError("Raiz de config.json deve ser um objeto JSON.")
+        return AppConfig.from_dict(raw)
+    except Exception as exc:
+        logger.warning("Falha ao ler %s, criando backup e usando padrão: %s", source, exc)
+        _backup_corrupt_config(source)
     return AppConfig()

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QMouseEvent
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
     QComboBox,
@@ -55,6 +55,8 @@ class MiniPipWindow(QWidget):
         self._auto_fade = True
         self._hovered = False
         self._drag_offset: QPoint | None = None
+        self._allow_close = False
+        self._any_busy = False
 
         self._recording = False
         self._playback_state: PlaybackState = "idle"
@@ -284,13 +286,22 @@ class MiniPipWindow(QWidget):
         h = max(120, self.height())
 
         if x is not None and y is not None:
+            candidate = QRect(int(x), int(y), w, h)
+            best_geo: QRect | None = None
+            best_area = 0
             for screen in QGuiApplication.screens():
                 geo = screen.availableGeometry()
-                if geo.contains(QPoint(x + 20, y + 20)):
-                    clamped_x = max(geo.left(), min(x, geo.right() - w))
-                    clamped_y = max(geo.top(), min(y, geo.bottom() - h))
-                    self.move(clamped_x, clamped_y)
-                    return
+                inter = geo.intersected(candidate)
+                if inter.width() >= 40 and inter.height() >= 30:
+                    area = inter.width() * inter.height()
+                    if area > best_area:
+                        best_area = area
+                        best_geo = geo
+            if best_geo is not None:
+                clamped_x = max(best_geo.left(), min(int(x), best_geo.right() - w + 1))
+                clamped_y = max(best_geo.top(), min(int(y), best_geo.bottom() - h + 1))
+                self.move(clamped_x, clamped_y)
+                return
 
         primary = QGuiApplication.primaryScreen()
         if primary is not None:
@@ -400,20 +411,27 @@ class MiniPipWindow(QWidget):
         has_events: bool,
         countdown_kind: str | None = None,
         countdown_left: int = 0,
+        any_busy: bool = False,
     ) -> None:
         self._recording = recording
         self._playback_state = playback_state
         self._countdown_kind = countdown_kind
         self._countdown_left = countdown_left
+        self._any_busy = bool(any_busy)
 
         playing_active = playback_state != "idle"
-        busy = recording or playing_active or (countdown_kind is not None)
+        macro_active = recording or playing_active or (countdown_kind is not None)
+        other_active = self._any_busy and not macro_active
+        busy = macro_active or other_active
 
         self._rec_btn.setEnabled(
-            (not playing_active) and (countdown_kind in (None, "record"))
+            (not playing_active)
+            and (not other_active)
+            and (countdown_kind in (None, "record"))
         )
         self._play_btn.setEnabled(
             (not recording)
+            and (not other_active)
             and (countdown_kind in (None, "play"))
             and (playing_active or countdown_kind == "play" or has_events)
         )
@@ -464,9 +482,13 @@ class MiniPipWindow(QWidget):
         config: AutoClickerConfig,
         clicks: int,
         target_label: str,
+        any_busy: bool = False,
     ) -> None:
         self._clicker_state = state
-        self._preset_combo.setEnabled(state == "idle")
+        clicker_active = state != "idle"
+        other_active = bool(any_busy) and not clicker_active
+        self._preset_combo.setEnabled(not clicker_active and not other_active)
+        self._clicker_btn.setEnabled(clicker_active or not other_active)
         self._clicker_summary.setText(config.summary_label())
         is_clamped = config.click_type != "hold" and config.is_interval_clamped
         self._clicker_summary.setProperty("clamped", "true" if is_clamped else "false")
@@ -591,6 +613,13 @@ class MiniPipWindow(QWidget):
             event.accept()
             return
         super().mouseMoveEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._allow_close:
+            event.ignore()
+            self.expand_requested.emit(self._mode)
+            return
+        super().closeEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:

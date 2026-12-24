@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "macker"
-version = "2.3.0"
+version = "2.3.1"
 description = "Macro Recorder e Auto Clicker nativo para Windows em Python com PySide6 e Win32 ctypes."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,6 +16,8 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "pyinstaller>=6.0.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
 ]
 release = [
     "nuitka>=2.4.0",
@@ -30,3 +32,19 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E402", "E501"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["macker"]
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = false

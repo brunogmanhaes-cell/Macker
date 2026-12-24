@@ -2,6 +2,31 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [2.3.1] — 2026-12-05
+
+### Corrigido
+- **Estabilidade & Ciclo de Vida (Fase 1):**
+  - `app.setQuitOnLastWindowClosed(False)` e identificador `Macker.App` em `main.py`, evitando fechamento inesperado ao minimizar para PiP/Bandeja; `SingleInstanceGuard` com mutex Win32 e handoff `--restarting` na elevação UAC.
+  - Logging de exceções em threads (`threading.excepthook`), worker único com fila limitada (`maxsize=2`) para feedback sonoro e carga resiliente de JSON (`utf-8-sig`, `fsync` + retry em `os.replace`, backup `.corrupt.bak`).
+  - Cache em `get_default_macros_dir()`, probe com UUID único, nomes DOS bloqueados em `sanitize_macro_filename()`, flag `legacy_macros_migrated` impedindo recriação de macros excluídas ("macros zumbis"), e desacoplamento de `models/key_names.py`.
+  - Validações estritas e limites seguros (`int32`, rejeição de `NaN`/`Inf`/`bool`, unicidade global de IDs) em `KeyboardAction`, `MouseEvent`, `MacroDocument`, `HotkeyBinding`, `HotkeyConfig` e `AutoClickerConfig`.
+- **Camada Nativa Win32 (Fase 2):**
+  - Retorno seguro em `ShellExecuteW` (`c_ssize_t`), distinção de `"NumEnter"` (`0x0D` estendido), envio `wVk` para Pause/Mídia e remoção de `VK_MENU` sintético ao focar janelas via `AttachThreadInput`.
+  - Inicialização segura da thread de hooks (`PeekMessageW` antes de publicar `_hook_thread_id`, status real de `SetWindowsHookExW`), troca atômica da configuração de mouse, rejeição estrita de `XButton` inválido (`xbtn not in (1, 2)`), e encaminhamento de `KeyUp` durante captura.
+  - Detecção e throttle de bloqueios UIPI em `SendInput`, TTL de `2.0 s` no cache do Virtual Desktop, proteção contra reciclagem de `HWND` (não persistindo `hwnd` em `config.json`), filtro de superfícies UWP `DWMWA_CLOAKED` e limite seguro de `spin_window_s <= 0.005` em `wait_until`.
+- **Motor Core, Hotkeys, Playback & Auto Clicker (Fase 3):**
+  - Reconciliação de modificadores presos via `GetAsyncKeyState`, captura tokenizada com filtro de `AltGr` ABNT2 (`0x21D`) e guarda de estado ativo em `emergency_stop`.
+  - Fechamento automático de botões do mouse pendentes em `recorder.stop()`, proteção de modificadores longos (`> 600 ms`), supressão de auto-repeat inicial pós-gatilho, `_lifecycle_lock` e `_saved_undo_depth` no editor.
+  - Mesma prioridade para eventos do mouse em `build_schedule()`, fusão segura de intervalos estritamente sobrepostos, restauração de teclas/botões suspensos após pausa do Modo Foco Seguro, `_safety_release()` entre ciclos repetidos e piso cancelável de `10 ms` para macros `0 ms` repetidas.
+  - Monitoramento de foco em fatias de `50 ms` no Auto Clicker (`Double` e `Hold`), folga mínima de `2 ms` solto e checagem de reentrância em `play_blocking`/`run_blocking`.
+- **Interface & Widgets (Fase 4):**
+  - Propagação global de bloqueio `any_busy` durante execução/gravação, escopo local de `QShortcut` na timeline, parada ativa antes do diálogo de descarte no fechamento e proteção `try/except OSError` no flush da configuração ao encerrar.
+  - Diálogos com pai visível no modo PiP, restauração segura do `MainWindow` ao fechar PiP e clamp de posição nos monitores, confirmação de sobrescrita/descarte, limpeza automática da busca ao carregar nova macro, comparação canônica de caminhos ao renomear e filtro `(vk_code, extended)` na remoção em lote.
+  - Cancelamento automático de captura de atalho ao trocar foco/aba/PiP, estabilização de `StableComboBox` (`Alt+Tab`), `FlowContainer.sync_height()`, `PositionPickerOverlay` multi-monitor, `LiveHudOverlay` na tela ativa e cache atômico por usuário de ícones de tema.
+- **Build, CI, Scripts & Cobertura de Testes (Fase 5):**
+  - Proteção de `$MacrosBackup` no `finally` de `build_exe.ps1` com `$RestoreSucceeded`, exclusividade `-OneFile`/`-OneDir`, `--specpath build`, filtro estrito `*.macker.json`, checagem de sincronia de versão e paridade para `-Mode nuitka` + `-Zip`.
+  - Checagem de erro PNG em `scripts/generate_assets.py`, configuração `ruff` + `mypy` em `pyproject.toml`, matriz Python `3.11`/`3.12`/`3.13` no CI e nova suíte de regressão/unidade para hooks, logging, som, picker e smoke `Fusion`.
+
 ## [2.3.0] — 2026-12-05
 
 ### Adicionado

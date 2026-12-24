@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import (
+    QCloseEvent,
     QColor,
+    QCursor,
     QFont,
     QGuiApplication,
+    QHideEvent,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -37,24 +40,78 @@ class PositionPickerOverlay(QWidget):
 
         self._local_pos = QPoint(0, 0)
         self._phys_x, self._phys_y = get_cursor_pos()
+        self._active_pick = False
+        self._resolved = False
+        self._mirror_overlays: list[QWidget] = []
+
+    def _clear_mirrors(self) -> None:
+        for mirror in self._mirror_overlays:
+            mirror.hide()
+            mirror.deleteLater()
+        self._mirror_overlays.clear()
 
     def open_fullscreen(self) -> None:
+        self._clear_mirrors()
+        self._active_pick = True
+        self._resolved = False
+
+        screens = QGuiApplication.screens()
         virtual_rect = QRect()
-        for screen in QGuiApplication.screens():
+        for screen in screens:
             virtual_rect = virtual_rect.united(screen.geometry())
         if virtual_rect.isNull():
             virtual_rect = QRect(0, 0, 1920, 1080)
 
         self.setGeometry(virtual_rect)
         self._phys_x, self._phys_y = get_cursor_pos()
+        self._local_pos = self.mapFromGlobal(QCursor.pos())
         self.show()
         self.raise_()
         self.activateWindow()
         self.grabKeyboard()
 
+        # Em multi-monitor com DPIs distintos, cobre monitores adicionais sem vazar cliques
+        if len(screens) > 1:
+            primary = QGuiApplication.primaryScreen()
+            for screen in screens:
+                if screen is primary:
+                    continue
+                if not virtual_rect.contains(screen.geometry()):
+                    mirror = QWidget()
+                    mirror.setWindowFlags(
+                        Qt.WindowType.FramelessWindowHint
+                        | Qt.WindowType.WindowStaysOnTopHint
+                        | Qt.WindowType.Tool
+                    )
+                    mirror.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+                    mirror.setGeometry(screen.geometry())
+                    mirror.show()
+                    mirror.raise_()
+                    self._mirror_overlays.append(mirror)
+
     def _finish_close(self) -> None:
+        self._resolved = True
+        self._active_pick = False
+        self._clear_mirrors()
         self.releaseKeyboard()
-        self.hide()
+        if self.isVisible():
+            self.hide()
+
+    def _emit_cancelled_if_unresolved(self) -> None:
+        if self._active_pick and not self._resolved:
+            self._resolved = True
+            self._active_pick = False
+            self._clear_mirrors()
+            self.releaseKeyboard()
+            self.cancelled.emit()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._emit_cancelled_if_unresolved()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._emit_cancelled_if_unresolved()
+        super().closeEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._local_pos = event.position().toPoint()

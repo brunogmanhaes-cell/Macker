@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from macker.core.library import (
+    clear_default_macros_dir_cache,
     delete_library_macro,
     duplicate_library_macro,
     get_default_macros_dir,
@@ -66,30 +67,37 @@ def test_macro_library_save_list_load_rename_and_delete(tmp_path: Path) -> None:
     assert [e.name for e in list_library_macros(directory=tmp_path)] == ["Farm VIP"]
 
 
-def test_default_macros_dir_and_legacy_migration(tmp_path: Path) -> None:
-    # Em desenvolvimento aponta para <raiz do projeto>/macros
-    default_dir = get_default_macros_dir()
-    assert default_dir.name == "macros"
+def test_default_macros_dir_and_legacy_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("macker.core.library.get_app_base_dir", lambda: tmp_path)
+    clear_default_macros_dir_cache()
+    try:
+        # Isolado em tmp_path para nunca escrever em E:\Macro\macros durante testes (AUD-72)
+        default_dir = get_default_macros_dir()
+        assert default_dir == tmp_path / "macros"
 
-    legacy_dir = tmp_path / "legacy_appdata_macros"
-    target_dir = tmp_path / "app_macros"
-    legacy_dir.mkdir()
-    target_dir.mkdir()
+        legacy_dir = tmp_path / "legacy_appdata_macros"
+        target_dir = tmp_path / "app_macros"
+        legacy_dir.mkdir()
+        target_dir.mkdir()
 
-    legacy_doc = MacroDocument(name="JogarComidaClubex")
-    save_macro_to_library(legacy_doc, directory=legacy_dir)
-    (legacy_dir / "config.json").write_text("{}", encoding="utf-8")
+        legacy_doc = MacroDocument(name="JogarComidaClubex")
+        save_macro_to_library(legacy_doc, directory=legacy_dir)
+        (legacy_dir / "config.json").write_text("{}", encoding="utf-8")
 
-    # Já existe uma macro com mesmo nome na pasta destino -> não deve sobrescrever
-    existing = target_dir / "JaExiste.macker.json"
-    existing.write_text('{"marker": "destino"}', encoding="utf-8")
-    (legacy_dir / "JaExiste.macker.json").write_text('{"marker": "legado"}', encoding="utf-8")
+        # Já existe uma macro com mesmo nome na pasta destino -> não deve sobrescrever
+        existing = target_dir / "JaExiste.macker.json"
+        existing.write_text('{"marker": "destino"}', encoding="utf-8")
+        (legacy_dir / "JaExiste.macker.json").write_text('{"marker": "legado"}', encoding="utf-8")
 
-    migrated = migrate_legacy_macros(target_dir=target_dir, legacy_dir=legacy_dir)
-    assert [p.name for p in migrated] == ["JogarComidaClubex.macker.json"]
-    assert (target_dir / "JogarComidaClubex.macker.json").exists()
-    assert not (target_dir / "config.json").exists()
-    assert existing.read_text(encoding="utf-8") == '{"marker": "destino"}'
+        migrated = migrate_legacy_macros(target_dir=target_dir, legacy_dir=legacy_dir)
+        assert [p.name for p in migrated] == ["JogarComidaClubex.macker.json"]
+        assert (target_dir / "JogarComidaClubex.macker.json").exists()
+        assert not (target_dir / "config.json").exists()
+        assert existing.read_text(encoding="utf-8") == '{"marker": "destino"}'
+    finally:
+        clear_default_macros_dir_cache()
 
 
 def test_config_v2_2_presets_pip_and_flags_roundtrip(tmp_path: Path) -> None:

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor, QCursor, QGuiApplication
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 from macker.ui.theme import ThemeName, get_tokens, is_dark_theme, normalize_theme
@@ -73,12 +73,15 @@ class LiveHudOverlay(QWidget):
         self._pill.setText(text)
         self.adjustSize()
 
-    def show_status(self, text: str, state: str) -> None:
+    def show_status(
+        self, text: str, state: str, *, anchor_point: QPoint | None = None
+    ) -> None:
         self._last_text = text
         self._last_state = state
         self._render_pill(text, state)
 
-        screen = QGuiApplication.primaryScreen()
+        ref_point = anchor_point if anchor_point is not None else QCursor.pos()
+        screen = QGuiApplication.screenAt(ref_point) or QGuiApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
             self.move(geo.right() - self.width() - 16, geo.top() + 16)

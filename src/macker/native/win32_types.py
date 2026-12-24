@@ -227,6 +227,9 @@ user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.GetKeyNameTextW.argtypes = [wintypes.LONG, wintypes.LPWSTR, ctypes.c_int]
 user32.GetKeyNameTextW.restype = ctypes.c_int
 
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -247,69 +250,22 @@ shell32.ShellExecuteW.argtypes = [
     wintypes.LPCWSTR,
     ctypes.c_int,
 ]
-shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+shell32.ShellExecuteW.restype = ctypes.c_ssize_t
 
-# Mapa legível de Virtual Key codes comuns no Windows
-VK_NAMES: dict[int, str] = {
-    0x08: "Backspace",
-    0x09: "Tab",
-    0x0D: "Enter",
-    0x10: "Shift",
-    0x11: "Ctrl",
-    0x12: "Alt",
-    0x13: "Pause",
-    0x14: "CapsLock",
-    0x1B: "Esc",
-    0x20: "Space",
-    0x21: "PageUp",
-    0x22: "PageDown",
-    0x23: "End",
-    0x24: "Home",
-    0x25: "Left",
-    0x26: "Up",
-    0x27: "Right",
-    0x28: "Down",
-    0x2C: "PrintScreen",
-    0x2D: "Insert",
-    0x2E: "Delete",
-    0x5B: "LWin",
-    0x5C: "RWin",
-    0x5D: "Apps",
-    0x6A: "Num*",
-    0x6B: "Num+",
-    0x6D: "Num-",
-    0x6E: "Num.",
-    0x6F: "Num/",
-    0x90: "NumLock",
-    0x91: "ScrollLock",
-    0xA0: "LShift",
-    0xA1: "RShift",
-    0xA2: "LCtrl",
-    0xA3: "RCtrl",
-    0xA4: "LAlt",
-    0xA5: "RAlt",
-    0xBA: ";",
-    0xBB: "=",
-    0xBC: ",",
-    0xBD: "-",
-    0xBE: ".",
-    0xBF: "/",
-    0xC0: "`",
-    0xDB: "[",
-    0xDC: "\\",
-    0xDD: "]",
-    0xDE: "'",
-}
+from macker.models.key_names import (
+    ALT_VKS as _MODEL_ALT_VKS,
+    CTRL_VKS as _MODEL_CTRL_VKS,
+    MODIFIER_VKS as _MODEL_MODIFIER_VKS,
+    SHIFT_VKS as _MODEL_SHIFT_VKS,
+    VK_NAMES,
+)
 
-for _digit in range(10):
-    VK_NAMES[0x30 + _digit] = str(_digit)
-    VK_NAMES[0x60 + _digit] = f"Num{_digit}"
+ALTGR_SYNTHETIC_LCTRL_SCANCODE = 0x21D
 
-for _letter in range(26):
-    VK_NAMES[0x41 + _letter] = chr(ord("A") + _letter)
 
-for _fn in range(1, 25):
-    VK_NAMES[0x6F + _fn] = f"F{_fn}"
+def is_vk_physically_down(vk_code: int) -> bool:
+    """Consulta o estado físico atual da tecla via GetAsyncKeyState."""
+    return bool(int(user32.GetAsyncKeyState(int(vk_code))) & 0x8000)
 
 # Teclas que exigem KEYEVENTF_EXTENDEDKEY ao enviar Scan Code
 EXTENDED_VKS: set[int] = {
@@ -333,12 +289,11 @@ EXTENDED_VKS: set[int] = {
     0xA5,  # RAlt
 }
 
-
-# Grupos de teclas modificadoras (Left/Right + genéricos)
-CTRL_VKS: set[int] = {0x11, 0xA2, 0xA3}
-SHIFT_VKS: set[int] = {0x10, 0xA0, 0xA1}
-ALT_VKS: set[int] = {0x12, 0xA4, 0xA5}
-MODIFIER_VKS: set[int] = CTRL_VKS | SHIFT_VKS | ALT_VKS
+# Grupos de teclas modificadoras (reexportados do módulo puro)
+CTRL_VKS: set[int] = set(_MODEL_CTRL_VKS)
+SHIFT_VKS: set[int] = set(_MODEL_SHIFT_VKS)
+ALT_VKS: set[int] = set(_MODEL_ALT_VKS)
+MODIFIER_VKS: set[int] = set(_MODEL_MODIFIER_VKS)
 
 
 def is_modifier_vk(vk_code: int) -> bool:
@@ -358,7 +313,11 @@ def is_extended_vk(vk_code: int) -> bool:
 
 def get_key_name(vk_code: int, scan_code: int = 0, extended: bool = False) -> str:
     """Retorna um nome legível para uma tecla Win32."""
+    from macker.models.key_names import get_static_key_name
+
     vk = int(vk_code)
+    if vk == 0x0D:
+        return get_static_key_name(vk, extended=extended)
     if vk in VK_NAMES:
         return VK_NAMES[vk]
 
@@ -407,15 +366,18 @@ def is_running_as_admin() -> bool:
         return False
 
 
-def restart_as_admin() -> bool:
+def restart_as_admin(extra_args: tuple[str, ...] = ()) -> bool:
     """Relança o Macker solicitando elevação UAC ao Windows preservando cwd e argumentos."""
+    extra = [str(arg) for arg in extra_args]
     if getattr(sys, "frozen", False):
         executable = sys.executable
-        params = subprocess.list2cmdline(sys.argv[1:])
+        params = subprocess.list2cmdline([*sys.argv[1:], *extra])
+        work_dir = os.path.dirname(os.path.abspath(sys.executable)) or os.getcwd()
     else:
         executable = sys.executable
-        params = subprocess.list2cmdline(["-m", "macker.main", *sys.argv[1:]])
+        params = subprocess.list2cmdline(["-m", "macker.main", *sys.argv[1:], *extra])
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        work_dir = repo_root if os.path.isdir(os.path.join(repo_root, "src", "macker")) else os.getcwd()
 
-    work_dir = os.getcwd()
     result = shell32.ShellExecuteW(None, "runas", executable, params, work_dir, 1)
-    return int(result) > 32
+    return int(result or 0) > 32

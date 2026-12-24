@@ -174,7 +174,7 @@ class FlowContainer(QWidget):
         return QSize(min_sz.width(), max(min_sz.height(), h))
 
     def sync_height(self) -> None:
-        if self.isHidden():
+        if not self.isVisible():
             return
         w = self.width()
         if w <= 1:

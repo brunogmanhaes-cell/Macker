@@ -85,7 +85,7 @@ class Win32HookManager:
       diálogos de edição de tecla e configuração de atalhos compostos.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, ignore_external_injected: bool = False) -> None:
         self._event_queue: queue.Queue[RawKeyboardEvent | RawMouseEvent | None] = (
             queue.Queue()
         )
@@ -93,12 +93,11 @@ class Win32HookManager:
         self._keyboard_listeners: list[KeyboardListener] = []
         self._mouse_listeners: list[MouseListener] = []
         self._key_capture_callback: KeyboardListener | None = None
+        self._ignore_external_injected = bool(ignore_external_injected)
 
-        # Estado de instalação e filtro na origem (lido diretamente no callback)
+        # Estado de instalação e filtro na origem (tupla imutável lida atomicamente no callback)
         self._want_mouse_hook = False
-        self._capture_mouse_buttons = False
-        self._capture_mouse_movement = False
-        self._mouse_move_throttle_s = 0.010
+        self._mouse_cfg: tuple[bool, bool, float] = (False, False, 0.010)
         self._last_move_perf = 0.0
 
         self._kb_hook: wintypes.HHOOK | None = None
@@ -109,12 +108,18 @@ class Win32HookManager:
         self._hook_thread: threading.Thread | None = None
         self._dispatch_thread: threading.Thread | None = None
         self._hook_thread_id: int = 0
+        self._kb_hook_installed = False
+        self._last_error = ""
         self._ready_event = threading.Event()
         self._running = False
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     def add_keyboard_listener(self, callback: KeyboardListener) -> None:
         with self._listeners_lock:
@@ -149,19 +154,21 @@ class Win32HookManager:
         throttle_ms: int = 10,
     ) -> None:
         """Instala ou desinstala WH_MOUSE_LL dinamicamente conforme os filtros."""
-        self._capture_mouse_buttons = bool(buttons)
-        self._capture_mouse_movement = bool(movement)
-        self._mouse_move_throttle_s = max(0, int(throttle_ms)) / 1000.0
-        self._want_mouse_hook = self._capture_mouse_buttons or self._capture_mouse_movement
-        self._last_move_perf = 0.0
+        cap_buttons = bool(buttons)
+        cap_movement = bool(movement)
+        throttle_s = max(0, int(throttle_ms)) / 1000.0
+        self._mouse_cfg = (cap_buttons, cap_movement, throttle_s)
+        self._want_mouse_hook = cap_buttons or cap_movement
 
         if self._running and self._hook_thread_id:
             user32.PostThreadMessageW(self._hook_thread_id, WM_MACKER_SYNC_HOOKS, 0, 0)
 
-    def start(self) -> None:
+    def start(self) -> bool:
         if self._running:
-            return
+            return True
         self._running = True
+        self._last_error = ""
+        self._kb_hook_installed = False
         self._ready_event.clear()
 
         self._dispatch_thread = threading.Thread(
@@ -177,27 +184,54 @@ class Win32HookManager:
             daemon=True,
         )
         self._hook_thread.start()
-        self._ready_event.wait(timeout=3.0)
+
+        if not self._ready_event.wait(timeout=3.0):
+            self._last_error = "Timeout ao aguardar inicialização da thread de hooks Win32."
+            self.stop()
+            return False
+
+        if not self._kb_hook_installed:
+            if not self._last_error:
+                self._last_error = "Falha ao instalar hook global de teclado (WH_KEYBOARD_LL)."
+            self.stop()
+            return False
+
+        return True
 
     def stop(self) -> None:
-        if not self._running:
+        was_running = self._running
+        has_threads = (
+            self._hook_thread is not None or self._dispatch_thread is not None
+        )
+        if not was_running and not has_threads and not self._hook_thread_id:
             return
+
         self._running = False
         self._want_mouse_hook = False
-        self._capture_mouse_buttons = False
-        self._capture_mouse_movement = False
+        self._mouse_cfg = (False, False, self._mouse_cfg[2])
+        self._kb_hook_installed = False
         self.set_key_capture_callback(None)
 
         if self._hook_thread_id:
             user32.PostThreadMessageW(self._hook_thread_id, WM_QUIT, 0, 0)
 
-        if self._hook_thread is not None and self._hook_thread.is_alive():
+        if (
+            self._hook_thread is not None
+            and self._hook_thread is not threading.current_thread()
+            and self._hook_thread.is_alive()
+        ):
             self._hook_thread.join(timeout=2.0)
 
         self._event_queue.put_nowait(None)
-        if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
+        if (
+            self._dispatch_thread is not None
+            and self._dispatch_thread is not threading.current_thread()
+            and self._dispatch_thread.is_alive()
+        ):
             self._dispatch_thread.join(timeout=2.0)
 
+        self._hook_thread = None
+        self._dispatch_thread = None
         self._hook_thread_id = 0
 
     def _sync_mouse_hook_on_thread(self) -> None:
@@ -216,10 +250,9 @@ class Win32HookManager:
             self._mouse_hook = None
 
     def _hook_loop(self) -> None:
-        self._hook_thread_id = int(kernel32.GetCurrentThreadId())
-
         msg = wintypes.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+        self._hook_thread_id = int(kernel32.GetCurrentThreadId())
 
         self._kb_proc = HOOKPROC(self._keyboard_callback)
         self._mouse_proc = HOOKPROC(self._mouse_callback)
@@ -228,16 +261,22 @@ class Win32HookManager:
             WH_KEYBOARD_LL, self._kb_proc, None, 0
         )
         if not self._kb_hook:
-            logger.error(
-                "Falha ao instalar WH_KEYBOARD_LL (GetLastError=%s)",
-                ctypes.get_last_error(),
-            )
+            err = int(ctypes.get_last_error())
+            self._last_error = f"Falha ao instalar WH_KEYBOARD_LL (GetLastError={err})"
+            logger.error("%s", self._last_error)
+            self._kb_hook_installed = False
+            self._ready_event.set()
+            return
+
+        self._kb_hook_installed = True
+        self._last_move_perf = 0.0
         self._sync_mouse_hook_on_thread()
         self._ready_event.set()
 
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_MACKER_SYNC_HOOKS:
+                    self._last_move_perf = 0.0
                     self._sync_mouse_hook_on_thread()
                     continue
                 user32.TranslateMessage(ctypes.byref(msg))
@@ -250,14 +289,24 @@ class Win32HookManager:
                 user32.UnhookWindowsHookEx(self._kb_hook)
                 self._kb_hook = None
 
+    def _should_ignore_injected(
+        self, dw_extra_info: int, flags: int, injected_mask: int
+    ) -> bool:
+        if int(dw_extra_info) == MACKER_EXTRA_INFO:
+            return True
+        if self._ignore_external_injected and bool(flags & injected_mask):
+            return True
+        return False
+
     def _keyboard_callback(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code >= 0 and l_param:
             if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
                 info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                is_injected = bool(
-                    info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)
-                )
-                if not is_injected and info.dwExtraInfo != MACKER_EXTRA_INFO:
+                if not self._should_ignore_injected(
+                    info.dwExtraInfo,
+                    int(info.flags),
+                    LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
+                ):
                     self._event_queue.put_nowait(
                         RawKeyboardEvent(
                             is_down=w_param in (WM_KEYDOWN, WM_SYSKEYDOWN),
@@ -271,15 +320,17 @@ class Win32HookManager:
 
     def _mouse_callback(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code >= 0 and l_param:
+            cap_buttons, cap_movement, throttle_s = self._mouse_cfg
             if w_param == WM_MOUSEMOVE:
-                if self._capture_mouse_movement:
+                if cap_movement:
                     info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    is_injected = bool(
-                        info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)
-                    )
-                    if not is_injected and info.dwExtraInfo != MACKER_EXTRA_INFO:
+                    if not self._should_ignore_injected(
+                        info.dwExtraInfo,
+                        int(info.flags),
+                        LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
+                    ):
                         now = time.perf_counter()
-                        if (now - self._last_move_perf) >= self._mouse_move_throttle_s:
+                        if (now - self._last_move_perf) >= throttle_s:
                             self._last_move_perf = now
                             self._event_queue.put_nowait(
                                 RawMouseEvent(
@@ -289,12 +340,13 @@ class Win32HookManager:
                                     perf_time=now,
                                 )
                             )
-            elif self._capture_mouse_buttons:
+            elif cap_buttons:
                 info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                is_injected = bool(
-                    info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)
-                )
-                if not is_injected and info.dwExtraInfo != MACKER_EXTRA_INFO:
+                if not self._should_ignore_injected(
+                    info.dwExtraInfo,
+                    int(info.flags),
+                    LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
+                ):
                     ev = self._parse_mouse_button_event(w_param, info)
                     if ev is not None:
                         self._event_queue.put_nowait(ev)
@@ -323,7 +375,12 @@ class Win32HookManager:
             return RawMouseEvent("up", x, y, now, button="middle")
         if w_param in (WM_XBUTTONDOWN, WM_XBUTTONUP):
             xbtn = (int(info.mouseData) >> 16) & 0xFFFF
-            btn = "x1" if xbtn == 1 else "x2"
+            if xbtn == 1:
+                btn = "x1"
+            elif xbtn == 2:
+                btn = "x2"
+            else:
+                return None
             etype = "down" if w_param == WM_XBUTTONDOWN else "up"
             return RawMouseEvent(etype, x, y, now, button=btn)
         if w_param == WM_MOUSEWHEEL:
@@ -353,7 +410,8 @@ class Win32HookManager:
                     capture_cb(event)
                 except Exception:
                     logger.exception("Erro no callback de captura de tecla")
-                continue
+                if isinstance(event, RawKeyboardEvent) and event.is_down:
+                    continue
 
             for listener in listeners:
                 try:
