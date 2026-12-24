@@ -2,6 +2,19 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.0.0] — 2026-12-24
+
+### Adicionado
+- **Instalador nativo Windows (`Inno Setup 6`):** novo assistente em Português (Brasil) gerando `dist\Macker-Setup-v3.0.0-win64.exe` (+ `.sha256`), instalação por usuário por padrão (`%LOCALAPPDATA%\Programs\Macker`, sem UAC) com opção de instalar para todos os usuários (`C:\Program Files\Macker`), motor interno `--onedir` (abertura 3–5× mais rápida), `AppMutex=Local\MackerSingleInstanceMutex`, upgrades in-place e desinstalação segura que preserva `%APPDATA%\Macker` por padrão.
+- **Arquitetura dual de armazenamento (`core/app_paths.py`):** detecção determinística entre modos **Instalado** (`installed.manifest`), **Portátil** (`portable.flag`, 100% autocontido em `macros\` + `data\`) e **Desenvolvimento**. No modo Instalado, as macros ficam sempre em `%APPDATA%\Macker\macros`, eliminando *split-brain* ao elevar UAC sob `Program Files`.
+- **Associação nativa `.macker` + menu de contexto `.json`:** ícone próprio `assets/macker_doc.ico` para arquivos `.macker` (abrir com duplo clique) e ação não-intrusiva *"Abrir com Macker"* em `SystemFileAssociations\.json` (sem alterar o editor padrão de `.json` do Windows).
+- **IPC de instância única via Win32 Named Pipe (`native/win32_ipc.py`):** JSON UTF-8 puro (limite `16 KB`, zero `pickle`, sem `Qt6Network.dll`) com SDDL de integridade média compatível com duplo clique no Explorer → instância elevada via UAC, Bandeja e PiP.
+- **Pipeline de release completo (`build_exe.ps1`):** novas flags `-Installer`, `-Portable` e `-ReleaseAll` gerando `Macker-Setup-v3.0.0-win64.exe` e `Macker-Portable-v3.0.0-win64.zip` com seus `.sha256` e proteção automática contra vazamento de macros pessoais.
+- **Identidade visual do instalador (`scripts/generate_assets.py`):** geradores determinísticos para `macker_doc.ico`, `installer_sidebar.bmp` (`164×314`) e `installer_header.bmp` (`55×58`).
+
+### Corrigido
+- **Cancelamento de UAC em `MainWindow._on_restart_as_admin()`:** reaquisição automática de Mutex/IPC, reabertura dos hooks/hotkeys e limpeza de argumentos posicionais antigos de arquivo em `restart_as_admin()`.
+
 ## [2.3.1] — 2026-12-05
 
 ### Corrigido

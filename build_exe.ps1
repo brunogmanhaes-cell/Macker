@@ -1,13 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Compila o executável Macker.exe v2.3.1 em app\Macker.exe (ou dist\Macker\ com -OneDir),
-    com ícone próprio, metadados Windows, preservação/consolidação segura de app\macros\ e
-    empacotamento opcional limpo para GitHub Releases (-Zip).
+    Compila o Macker v3.0.0: executável local (app\Macker.exe), Instalador nativo
+    Inno Setup 6 (-Installer), pacote Portátil autocontido (-Portable) ou ambos (-ReleaseAll).
 
 .EXAMPLE
     .\build_exe.ps1
     .\build_exe.ps1 -Zip
     .\build_exe.ps1 -OneDir
+    .\build_exe.ps1 -Installer
+    .\build_exe.ps1 -Portable
+    .\build_exe.ps1 -ReleaseAll
     .\build_exe.ps1 -Mode nuitka -Zip
 #>
 param(
@@ -16,7 +18,10 @@ param(
     [switch]$OneFile,
     [switch]$OneDir,
     [switch]$Zip,
-    [switch]$ConsolidateLegacy
+    [switch]$ConsolidateLegacy,
+    [switch]$Installer,
+    [switch]$Portable,
+    [switch]$ReleaseAll
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,12 +31,21 @@ if ($OneFile -and $OneDir) {
     throw "Use -OneFile ou -OneDir, não ambos."
 }
 
+if ($ReleaseAll) {
+    $Installer = $true
+    $Portable = $true
+}
+
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-$IconPath = Join-Path $ProjectRoot "assets\macker.ico"
+$AssetsDir = Join-Path $ProjectRoot "assets"
+$IconPath = Join-Path $AssetsDir "macker.ico"
+$DocIconPath = Join-Path $AssetsDir "macker_doc.ico"
+$SidebarBmpPath = Join-Path $AssetsDir "installer_sidebar.bmp"
+$HeaderBmpPath = Join-Path $AssetsDir "installer_header.bmp"
 $VersionFile = Join-Path $ProjectRoot "version_info.txt"
 $PyProjectFile = Join-Path $ProjectRoot "pyproject.toml"
-$InitFile = Join-Path $ProjectRoot "src\macker\__init__.py"
+$InstallerScript = Join-Path $ProjectRoot "installer\macker.iss"
 
 if (-not (Test-Path $Python)) {
     throw "Ambiente virtual não encontrado em $Python. Crie a .venv e instale as dependências primeiro."
@@ -39,6 +53,7 @@ if (-not (Test-Path $Python)) {
 
 $UseOneFile = -not $OneDir
 $BuildRoot = Join-Path $ProjectRoot "build"
+$DistDir = Join-Path $ProjectRoot "dist"
 
 function Get-SynchronizedVersion {
     param(
@@ -85,6 +100,24 @@ function Get-SynchronizedVersion {
         Version = $initVer
         Version4 = $version4
     }
+}
+
+function Find-InnoSetupCompiler {
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+        "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) {
+            return $candidate
+        }
+    }
+    throw "Inno Setup 6 (ISCC.exe) não encontrado. Instale com: winget install JRSoftware.InnoSetup"
 }
 
 function Backup-TargetMacros {
@@ -141,6 +174,8 @@ function Invoke-MacroConsolidation {
     $initMarker = Join-Path $TargetMacrosDir ".macker_initialized"
     $hasInitialized = (Test-Path $initMarker) -or [bool](
         Get-ChildItem -Path $TargetMacrosDir -Filter "*.macker.json" -File -ErrorAction SilentlyContinue
+    ) -or [bool](
+        Get-ChildItem -Path $TargetMacrosDir -Filter "*.macker" -File -ErrorAction SilentlyContinue
     )
 
     $macroSources = @(
@@ -167,11 +202,13 @@ function Invoke-MacroConsolidation {
                 continue
             }
             if (-not (Test-Path $srcDir)) { continue }
-            Get-ChildItem -Path $srcDir -Filter "*.macker.json" -File -ErrorAction SilentlyContinue | ForEach-Object {
-                $destFile = Join-Path $TargetMacrosDir $_.Name
-                if (-not (Test-Path $destFile)) {
-                    Copy-Item -Path $_.FullName -Destination $destFile -Force
-                    $consolidated++
+            foreach ($pattern in @("*.macker.json", "*.macker")) {
+                Get-ChildItem -Path $srcDir -Filter $pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    $destFile = Join-Path $TargetMacrosDir $_.Name
+                    if (-not (Test-Path $destFile)) {
+                        Copy-Item -Path $_.FullName -Destination $destFile -Force
+                        $consolidated++
+                    }
                 }
             }
         } catch {
@@ -185,110 +222,248 @@ function Invoke-MacroConsolidation {
     return $consolidated
 }
 
+function Write-Sha256Sidecar {
+    param([string]$TargetPath)
+
+    $fileName = Split-Path -Leaf $TargetPath
+    $hash = (Get-FileHash -Path $TargetPath -Algorithm SHA256).Hash.ToLower()
+    $shaPath = "$TargetPath.sha256"
+    "$hash  $fileName" | Set-Content -Path $shaPath -Encoding ascii
+    return $shaPath
+}
+
+function Assert-NoPersonalMacrosInStage {
+    param([string]$StageDir)
+
+    $leaked = @(
+        Get-ChildItem -Path $StageDir -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object {
+                $n = $_.Name.ToLower()
+                $n.EndsWith(".macker.json") -or $n.EndsWith(".macker")
+            }
+    )
+    if ($leaked.Count -gt 0) {
+        $names = ($leaked | ForEach-Object { $_.FullName }) -join ", "
+        throw "Detectada(s) macro(s) pessoal(is) no staging de release: $names"
+    }
+}
+
 function New-CleanReleaseZip {
     param(
         [string]$SourceDir,
-        [string]$ProjectRootDir,
-        [string]$Version
+        [string]$ZipPath
     )
 
-    $distDir = Join-Path $ProjectRootDir "dist"
-    New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-    $zipName = "Macker-v$Version-win64.zip"
-    $zipPath = Join-Path $distDir $zipName
-    $shaPath = "$zipPath.sha256"
-    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+    Assert-NoPersonalMacrosInStage -StageDir $SourceDir
+    $parent = Split-Path -Parent $ZipPath
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $SourceDir,
-        $zipPath,
+        $ZipPath,
         [System.IO.Compression.CompressionLevel]::Optimal,
         $false
     )
-    $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-    "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
+    [void](Write-Sha256Sidecar -TargetPath $ZipPath)
+    $zipName = Split-Path -Leaf $ZipPath
     Write-Host "Pacote Release limpo gerado: dist\$zipName (SHA-256 salvo, sem macros pessoais)" -ForegroundColor Green
+}
+
+function Trim-QtOneDir {
+    param([string]$MackerDir)
+
+    $qtDir = Join-Path $MackerDir "_internal\PySide6"
+    $translationsDir = Join-Path $qtDir "translations"
+    if (Test-Path $translationsDir) {
+        Get-ChildItem $translationsDir -Filter "*.qm" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '^(qtbase_pt|qt_pt|qtbase_en|qt_en)' } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($unusedPlugin in @("sqldrivers", "tls", "networkinformation", "generic", "iconengines")) {
+        $p = Join-Path $qtDir "plugins\$unusedPlugin"
+        if (Test-Path $p) {
+            Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($unusedDll in @("opengl32sw.dll", "Qt6Pdf.dll", "Qt6Network.dll", "Qt6Svg.dll", "Qt6Qml.dll", "Qt6Quick.dll")) {
+        $d = Join-Path $qtDir $unusedDll
+        if (Test-Path $d) {
+            Remove-Item $d -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-PyInstallerBuild {
+    param(
+        [bool]$AsOneFile,
+        [string]$OutputDistDir
+    )
+
+    New-Item -ItemType Directory -Path $OutputDistDir -Force | Out-Null
+    $workSubDir = if ($AsOneFile) { "pyi_onefile" } else { "pyi_onedir" }
+    $pyiArgs = @(
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--windowed",
+        "--noupx",
+        "--name", "Macker",
+        "--specpath", $BuildRoot,
+        "--distpath", $OutputDistDir,
+        "--workpath", (Join-Path $BuildRoot $workSubDir),
+        "--icon", $IconPath,
+        "--version-file", $VersionFile,
+        "--add-data", "$IconPath;assets",
+        "--add-data", "$DocIconPath;assets",
+        "--paths", (Join-Path $ProjectRoot "src"),
+        # Exclui módulos pesados do PySide6 não utilizados pelo Macker (incl. QtNetwork!)
+        "--exclude-module", "PySide6.QtWebEngineCore",
+        "--exclude-module", "PySide6.QtWebEngineWidgets",
+        "--exclude-module", "PySide6.QtWebEngineQuick",
+        "--exclude-module", "PySide6.QtPdf",
+        "--exclude-module", "PySide6.QtPdfWidgets",
+        "--exclude-module", "PySide6.Qt3DCore",
+        "--exclude-module", "PySide6.Qt3DRender",
+        "--exclude-module", "PySide6.QtMultimedia",
+        "--exclude-module", "PySide6.QtMultimediaWidgets",
+        "--exclude-module", "PySide6.QtQuick",
+        "--exclude-module", "PySide6.QtQml",
+        "--exclude-module", "PySide6.QtCharts",
+        "--exclude-module", "PySide6.QtSql",
+        "--exclude-module", "PySide6.QtNetwork",
+        "--exclude-module", "PySide6.QtSvg",
+        "--exclude-module", "PySide6.QtOpenGL",
+        "--exclude-module", "PySide6.QtOpenGLWidgets"
+    )
+    if ($AsOneFile) {
+        $pyiArgs += "--onefile"
+    } else {
+        $pyiArgs += "--onedir"
+    }
+    $pyiArgs += (Join-Path $ProjectRoot "src\macker\main.py")
+    & $Python @pyiArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "PyInstaller falhou com código $LASTEXITCODE"
+    }
 }
 
 Push-Location $ProjectRoot
 $MacrosBackup = $null
 $ReleaseStage = $null
+$InstallerStage = $null
+$PortableStage = $null
 $RestoreSucceeded = $false
 try {
     $verInfo = Get-SynchronizedVersion -PyExe $Python -PyProjectPath $PyProjectFile -VersionInfoPath $VersionFile
     $Version = $verInfo.Version
     $Version4 = $verInfo.Version4
 
-    if (-not (Test-Path $IconPath)) {
-        Write-Host "Gerando assets\macker.ico..." -ForegroundColor Cyan
-        & $Python "scripts\generate_assets.py"
+    $requiredAssets = @($IconPath, $DocIconPath, $SidebarBmpPath, $HeaderBmpPath)
+    $missingAsset = $requiredAssets | Where-Object { -not (Test-Path $_) }
+    if ($missingAsset) {
+        Write-Host "Gerando assets em assets\..." -ForegroundColor Cyan
+        & $Python (Join-Path $ProjectRoot "scripts\generate_assets.py")
         if ($LASTEXITCODE -ne 0) {
-            throw "Falha ao gerar assets\macker.ico"
+            throw "Falha ao gerar assets em assets\"
         }
     }
 
     $AppDir = Join-Path $ProjectRoot "app"
     $AppMacrosDir = Join-Path $AppDir "macros"
     $AppExe = Join-Path $AppDir "Macker.exe"
-    $DistMacrosDir = Join-Path $ProjectRoot "dist\Macker\macros"
-    $TargetBackupSource = if ($UseOneFile) { $AppMacrosDir } else { $DistMacrosDir }
-    $MacrosBackup = Backup-TargetMacros -SourceDir $TargetBackupSource -BackupParentDir $BuildRoot
+    $DistMacrosDir = Join-Path $DistDir "Macker\macros"
+    $NeedLocalBackup = (-not $Installer) -or $Portable
+    if ($NeedLocalBackup) {
+        $TargetBackupSource = if ($Portable -or $UseOneFile) { $AppMacrosDir } else { $DistMacrosDir }
+        $MacrosBackup = Backup-TargetMacros -SourceDir $TargetBackupSource -BackupParentDir $BuildRoot
+    }
     if (-not $MacrosBackup) {
         $RestoreSucceeded = $true
     }
 
     New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
-    if ($Mode -eq "pyinstaller") {
+    if ($Installer -or $Portable) {
+        if ($Installer) {
+            $IsccPath = Find-InnoSetupCompiler
+            Write-Host "Compilando bundle --onedir limpo para o Instalador v$Version..." -ForegroundColor Cyan
+            $OneDirOut = Join-Path $BuildRoot "dist_onedir"
+            if (Test-Path $OneDirOut) {
+                Remove-Item -Path $OneDirOut -Recurse -Force
+            }
+            Invoke-PyInstallerBuild -AsOneFile $false -OutputDistDir $OneDirOut
+            $OneDirBundle = Join-Path $OneDirOut "Macker"
+            if (-not (Test-Path (Join-Path $OneDirBundle "Macker.exe"))) {
+                throw "Bundle --onedir não encontrado em $OneDirBundle"
+            }
+            Trim-QtOneDir -MackerDir $OneDirBundle
+
+            $InstallerStage = Join-Path $BuildRoot ("_installer_stage_" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $InstallerStage -Force | Out-Null
+            foreach ($entry in (Get-ChildItem -Path $OneDirBundle -Force)) {
+                if ($entry.Name.ToLower() -eq "macros") { continue }
+                Copy-Item -Path $entry.FullName -Destination $InstallerStage -Recurse -Force
+            }
+            Assert-NoPersonalMacrosInStage -StageDir $InstallerStage
+
+            Write-Host "Compilando instalador Inno Setup 6: Macker-Setup-v$Version-win64.exe..." -ForegroundColor Cyan
+            & $IsccPath `
+                "/DAppVersion=$Version" `
+                "/DSourceDir=$InstallerStage" `
+                "/DAssetsDir=$AssetsDir" `
+                "/DOutputDir=$DistDir" `
+                $InstallerScript
+            if ($LASTEXITCODE -ne 0) {
+                throw "ISCC.exe falhou com código $LASTEXITCODE"
+            }
+            $SetupExe = Join-Path $DistDir "Macker-Setup-v$Version-win64.exe"
+            if (-not (Test-Path $SetupExe)) {
+                throw "Instalador não encontrado após compilação: $SetupExe"
+            }
+            [void](Write-Sha256Sidecar -TargetPath $SetupExe)
+            Write-Host "Instalador gerado: dist\Macker-Setup-v$Version-win64.exe (SHA-256 salvo)" -ForegroundColor Green
+        }
+
+        if ($Portable) {
+            Write-Host "Compilando executável --onefile para app\Macker.exe e pacote Portátil v$Version..." -ForegroundColor Cyan
+            Invoke-PyInstallerBuild -AsOneFile $true -OutputDistDir $DistDir
+            $BuiltExe = Join-Path $DistDir "Macker.exe"
+            if (-not (Test-Path $BuiltExe)) {
+                throw "Executável não encontrado após PyInstaller: $BuiltExe"
+            }
+
+            New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $AppMacrosDir -Force | Out-Null
+            $AppInternal = Join-Path $AppDir "_internal"
+            if (Test-Path $AppInternal) {
+                Remove-Item -Path $AppInternal -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Copy-Item -Path $BuiltExe -Destination $AppExe -Force
+            $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $AppMacrosDir
+            [void](Invoke-MacroConsolidation `
+                -TargetMacrosDir $AppMacrosDir `
+                -ProjectRootDir $ProjectRoot `
+                -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
+                -WriteInitMarker $true)
+
+            $PortableStage = Join-Path $BuildRoot ("_portable_stage_" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $PortableStage -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $PortableStage "macros") -Force | Out-Null
+            Copy-Item -Path $AppExe -Destination (Join-Path $PortableStage "Macker.exe") -Force
+            "portable" | Set-Content -Path (Join-Path $PortableStage "portable.flag") -Encoding ascii
+
+            $PortableZip = Join-Path $DistDir "Macker-Portable-v$Version-win64.zip"
+            New-CleanReleaseZip -SourceDir $PortableStage -ZipPath $PortableZip
+        }
+    }
+    elseif ($Mode -eq "pyinstaller") {
         Write-Host "Gerando Macker.exe v$Version com PyInstaller (ícone próprio, metadados Windows, sem UPX)..." -ForegroundColor Cyan
-
-        $args = @(
-            "-m", "PyInstaller",
-            "--noconfirm",
-            "--clean",
-            "--windowed",
-            "--noupx",
-            "--name", "Macker",
-            "--specpath", $BuildRoot,
-            "--icon", $IconPath,
-            "--version-file", $VersionFile,
-            "--add-data", "$IconPath;assets",
-            "--paths", (Join-Path $ProjectRoot "src"),
-            # Exclui módulos pesados do PySide6 não utilizados pelo Macker
-            "--exclude-module", "PySide6.QtWebEngineCore",
-            "--exclude-module", "PySide6.QtWebEngineWidgets",
-            "--exclude-module", "PySide6.QtWebEngineQuick",
-            "--exclude-module", "PySide6.QtPdf",
-            "--exclude-module", "PySide6.QtPdfWidgets",
-            "--exclude-module", "PySide6.Qt3DCore",
-            "--exclude-module", "PySide6.Qt3DRender",
-            "--exclude-module", "PySide6.QtMultimedia",
-            "--exclude-module", "PySide6.QtMultimediaWidgets",
-            "--exclude-module", "PySide6.QtQuick",
-            "--exclude-module", "PySide6.QtQml",
-            "--exclude-module", "PySide6.QtCharts",
-            "--exclude-module", "PySide6.QtSql",
-            "--exclude-module", "PySide6.QtNetwork",
-            "--exclude-module", "PySide6.QtSvg",
-            "--exclude-module", "PySide6.QtOpenGL",
-            "--exclude-module", "PySide6.QtOpenGLWidgets"
-        )
+        Invoke-PyInstallerBuild -AsOneFile $UseOneFile -OutputDistDir $DistDir
 
         if ($UseOneFile) {
-            $args += "--onefile"
-        } else {
-            $args += "--onedir"
-        }
-
-        $args += (Join-Path $ProjectRoot "src\macker\main.py")
-        & $Python @args
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "PyInstaller falhou com código $LASTEXITCODE"
-        }
-
-        if ($UseOneFile) {
-            $BuiltExe = Join-Path $ProjectRoot "dist\Macker.exe"
+            $BuiltExe = Join-Path $DistDir "Macker.exe"
             if (-not (Test-Path $BuiltExe)) {
                 throw "Executável não encontrado após PyInstaller: $BuiltExe"
             }
@@ -309,41 +484,22 @@ try {
                 -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
                 -WriteInitMarker $true
 
-            Write-Host "Build único concluído: app\Macker.exe ($consolidated macro(s) *.macker.json consolidada(s) em app\macros\)" -ForegroundColor Green
+            Write-Host "Build único concluído: app\Macker.exe ($consolidated macro(s) *.macker.json/*.macker consolidada(s) em app\macros\)" -ForegroundColor Green
 
             if ($Zip) {
                 $ReleaseStage = Join-Path $BuildRoot ("_release_stage_" + [guid]::NewGuid().ToString("N"))
                 New-Item -ItemType Directory -Path $ReleaseStage -Force | Out-Null
                 New-Item -ItemType Directory -Path (Join-Path $ReleaseStage "macros") -Force | Out-Null
                 Copy-Item -Path $AppExe -Destination (Join-Path $ReleaseStage "Macker.exe") -Force
-                New-CleanReleaseZip -SourceDir $ReleaseStage -ProjectRootDir $ProjectRoot -Version $Version
+                New-CleanReleaseZip -SourceDir $ReleaseStage -ZipPath (Join-Path $DistDir "Macker-v$Version-win64.zip")
             }
         } else {
-            # Limpeza segura de traduções e plugins não utilizados no modo --onedir
-            $qtDir = Join-Path $ProjectRoot "dist\Macker\_internal\PySide6"
-            $translationsDir = Join-Path $qtDir "translations"
-            if (Test-Path $translationsDir) {
-                Get-ChildItem $translationsDir -Filter "*.qm" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -notmatch '^(qtbase_pt|qt_pt|qtbase_en|qt_en)' } |
-                    Remove-Item -Force -ErrorAction SilentlyContinue
-            }
-            foreach ($unusedPlugin in @("sqldrivers", "tls", "networkinformation", "generic", "iconengines")) {
-                $p = Join-Path $qtDir "plugins\$unusedPlugin"
-                if (Test-Path $p) {
-                    Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
-            foreach ($unusedDll in @("opengl32sw.dll", "Qt6Pdf.dll", "Qt6Network.dll", "Qt6Svg.dll", "Qt6Qml.dll", "Qt6Quick.dll")) {
-                $d = Join-Path $qtDir $unusedDll
-                if (Test-Path $d) {
-                    Remove-Item $d -Force -ErrorAction SilentlyContinue
-                }
-            }
+            Trim-QtOneDir -MackerDir (Join-Path $DistDir "Macker")
             New-Item -ItemType Directory -Path $DistMacrosDir -Force | Out-Null
             Write-Host "Build concluída: dist\Macker\Macker.exe" -ForegroundColor Green
 
             if ($Zip) {
-                New-CleanReleaseZip -SourceDir (Join-Path $ProjectRoot "dist\Macker") -ProjectRootDir $ProjectRoot -Version $Version
+                New-CleanReleaseZip -SourceDir (Join-Path $DistDir "Macker") -ZipPath (Join-Path $DistDir "Macker-v$Version-win64.zip")
             }
 
             $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $DistMacrosDir
@@ -357,15 +513,16 @@ try {
     elseif ($Mode -eq "nuitka") {
         Write-Host "Gerando Macker.exe v$Version ($Version4) otimizado com Nuitka..." -ForegroundColor Cyan
         $env:PYTHONPATH = Join-Path $ProjectRoot "src"
-        $NuitkaOutDir = Join-Path $ProjectRoot "dist\nuitka"
+        $NuitkaOutDir = Join-Path $DistDir "nuitka"
 
-        $args = @(
+        $nuitkaArgs = @(
             "-m", "nuitka",
             "--standalone",
             "--windows-console-mode=disable",
             "--enable-plugin=pyside6",
             "--windows-icon-from-ico=$IconPath",
-            "--include-data-file=assets\macker.ico=assets/macker.ico",
+            "--include-data-file=$IconPath=assets/macker.ico",
+            "--include-data-file=$DocIconPath=assets/macker_doc.ico",
             "--product-name=Macker",
             "--file-description=Macker - Macro Recorder & Auto Clicker",
             "--file-version=$Version4",
@@ -375,11 +532,11 @@ try {
             "--include-package=macker"
         )
         if ($UseOneFile) {
-            $args += "--onefile"
+            $nuitkaArgs += "--onefile"
         }
-        $args += (Join-Path $ProjectRoot "src\macker\main.py")
+        $nuitkaArgs += (Join-Path $ProjectRoot "src\macker\main.py")
 
-        & $Python @args
+        & $Python @nuitkaArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Nuitka falhou com código $LASTEXITCODE"
         }
@@ -406,21 +563,21 @@ try {
                 -IncludeAppDataLegacy ([bool]$ConsolidateLegacy) `
                 -WriteInitMarker $true
 
-            Write-Host "Build Nuitka concluído em app\Macker.exe ($consolidated macro(s) *.macker.json consolidada(s) em app\macros\)" -ForegroundColor Green
+            Write-Host "Build Nuitka concluído em app\Macker.exe ($consolidated macro(s) *.macker.json/*.macker consolidada(s) em app\macros\)" -ForegroundColor Green
 
             if ($Zip) {
                 $ReleaseStage = Join-Path $BuildRoot ("_release_stage_" + [guid]::NewGuid().ToString("N"))
                 New-Item -ItemType Directory -Path $ReleaseStage -Force | Out-Null
                 New-Item -ItemType Directory -Path (Join-Path $ReleaseStage "macros") -Force | Out-Null
                 Copy-Item -Path $AppExe -Destination (Join-Path $ReleaseStage "Macker.exe") -Force
-                New-CleanReleaseZip -SourceDir $ReleaseStage -ProjectRootDir $ProjectRoot -Version $Version
+                New-CleanReleaseZip -SourceDir $ReleaseStage -ZipPath (Join-Path $DistDir "Macker-v$Version-win64.zip")
             }
         } else {
             $NuitkaDistDir = Get-ChildItem -Path $NuitkaOutDir -Directory -Filter "*.dist" -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $NuitkaDistDir) {
                 throw "Diretório .dist do Nuitka não encontrado em $NuitkaOutDir"
             }
-            $DistTarget = Join-Path $ProjectRoot "dist\Macker"
+            $DistTarget = Join-Path $DistDir "Macker"
             if (Test-Path $DistTarget) {
                 Remove-Item -Path $DistTarget -Recurse -Force
             }
@@ -432,7 +589,7 @@ try {
             Write-Host "Build Nuitka --onedir concluído em dist\Macker\Macker.exe" -ForegroundColor Green
 
             if ($Zip) {
-                New-CleanReleaseZip -SourceDir $DistTarget -ProjectRootDir $ProjectRoot -Version $Version
+                New-CleanReleaseZip -SourceDir $DistTarget -ZipPath (Join-Path $DistDir "Macker-v$Version-win64.zip")
             }
 
             $RestoreSucceeded = Restore-MacroBackup -BackupDir $MacrosBackup -TargetDir $DistMacrosDir
@@ -452,8 +609,10 @@ finally {
             Write-Warning "Build interrompido antes da restauração das macros. Backup preservado para recuperação manual em: $MacrosBackup"
         }
     }
-    if ($ReleaseStage -and (Test-Path $ReleaseStage)) {
-        Remove-Item -Path $ReleaseStage -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($tmpDir in @($ReleaseStage, $InstallerStage, $PortableStage)) {
+        if ($tmpDir -and (Test-Path $tmpDir)) {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     Pop-Location
 }

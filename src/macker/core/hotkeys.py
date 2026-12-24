@@ -215,6 +215,13 @@ class GlobalHotkeyManager:
             cb, binding = binding_result
             cb(binding)
 
+    def reopen(self) -> None:
+        """Reanexa o listener de teclado após cancelamento de reinício elevado (UAC)."""
+        with self._lock:
+            self._paused = False
+            self._pressed_vks.clear()
+        self._hook_manager.add_keyboard_listener(self._handle_key)
+
     def close(self) -> None:
         self.cancel_capture()
         self._hook_manager.remove_keyboard_listener(self._handle_key)

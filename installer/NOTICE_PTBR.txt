@@ -1,0 +1,19 @@
+﻿Macker — Macro Recorder & Auto Clicker para Windows
+=====================================================
+
+Obrigado por instalar o Macker!
+
+1. Onde ficam suas macros e configurações:
+   No Modo Instalado, suas macros (.macker / .macker.json), configurações e logs
+   ficam salvos em %APPDATA%\Macker\ — preservados em atualizações e mesmo ao
+   elevar o Macker como Administrador (UAC).
+
+2. Associação de arquivos:
+   - Arquivos .macker abrem diretamente no Macker com duplo clique.
+   - O menu de contexto "Abrir com Macker" em arquivos .json não altera o seu
+     editor padrão do Windows.
+
+3. Uso responsável:
+   O Macker opera exclusivamente em user-mode por meio da API legítima SendInput
+   do Windows, sem injetar DLLs nem ler/modificar a memória de outros processos.
+   Respeite sempre os Termos de Serviço e regras dos aplicativos/jogos utilizados.

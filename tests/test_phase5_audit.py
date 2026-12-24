@@ -91,17 +91,20 @@ def test_version_synchronized_across_metadata_files() -> None:
     main_text = (ROOT / "src" / "macker" / "main.py").read_text(encoding="utf-8")
     arch_text = (ROOT / "Architecture.md").read_text(encoding="utf-8")
 
-    assert init_version == "2.3.1"
+    assert init_version == "3.0.0"
     assert pyproject_version == init_version
-    assert "filevers=(2, 3, 1, 0)" in version_info_text
-    assert "prodvers=(2, 3, 1, 0)" in version_info_text
-    assert 'StringStruct("FileVersion", "2.3.1.0")' in version_info_text
-    assert 'StringStruct("ProductVersion", "2.3.1.0")' in version_info_text
-    assert "## [2.3.1]" in changelog_text
+    parts = init_version.split(".")
+    tuple_str = f"({parts[0]}, {parts[1]}, {parts[2]}, 0)"
+    ver4 = f"{init_version}.0"
+    assert f"filevers={tuple_str}" in version_info_text
+    assert f"prodvers={tuple_str}" in version_info_text
+    assert f'StringStruct("FileVersion", "{ver4}")' in version_info_text
+    assert f'StringStruct("ProductVersion", "{ver4}")' in version_info_text
+    assert f"## [{init_version}]" in changelog_text
 
-    # AUD-06: AppUserModelID estável e Architecture.md atualizado para v2.3.1
+    # AUD-06: AppUserModelID estável e Architecture.md atualizado
     assert 'set_app_user_model_id("Macker.App")' in main_text
-    assert "v2.3.1" in arch_text or "2.3.1" in arch_text
+    assert f"v{init_version}" in arch_text or init_version in arch_text
     for expected_ref in (
         "10 ms",
         "SingleInstanceGuard",

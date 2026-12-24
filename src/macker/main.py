@@ -1,4 +1,4 @@
-"""Ponto de entrada da aplicação Macker v2.3.1."""
+"""Ponto de entrada da aplicação Macker v3.0.0."""
 
 from __future__ import annotations
 
@@ -6,11 +6,14 @@ import ctypes
 import sys
 import time
 from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 
 from macker.core.logging_setup import setup_logging
+from macker.native.win32_ipc import SingleInstanceIpcServer, send_ipc_command
 from macker.native.win32_types import enable_dpi_awareness, kernel32, user32
 from macker.native.win32_window import set_app_user_model_id
 
@@ -19,11 +22,66 @@ if TYPE_CHECKING:
 
 _ERROR_ALREADY_EXISTS = 183
 _ERROR_ACCESS_DENIED = 5
+_QT_FLAGS_WITH_VALUE = frozenset(
+    {
+        "-platform",
+        "-platformpluginpath",
+        "-platformtheme",
+        "-plugin",
+        "-display",
+        "-geometry",
+        "-style",
+        "-stylesheet",
+        "-widgetcount",
+        "-qwindowtitle",
+        "-qwindowicon",
+        "-qwindowgeometry",
+    }
+)
+_MACRO_SUFFIXES = (".macker", ".macker.json", ".json")
 
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
 kernel32.CreateMutexW.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+@dataclass(frozen=True, slots=True)
+class CliArgs:
+    """Argumentos de linha de comando suportados pelo Macker."""
+
+    restarting: bool = False
+    macro_file: Path | None = None
+
+
+def parse_cli_args(argv: list[str]) -> CliArgs:
+    """Interpreta flags conhecidas e captura o primeiro arquivo de macro posicional."""
+    restarting = False
+    macro_file: Path | None = None
+    skip_next = False
+
+    for raw in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        arg = raw.strip()
+        if not arg:
+            continue
+        if arg == "--restarting":
+            restarting = True
+            continue
+        if arg in _QT_FLAGS_WITH_VALUE:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if macro_file is None:
+            candidate = Path(arg)
+            lname = candidate.name.lower()
+            if candidate.exists() or any(lname.endswith(ext) for ext in _MACRO_SUFFIXES):
+                macro_file = candidate
+
+    return CliArgs(restarting=restarting, macro_file=macro_file)
 
 
 class SingleInstanceGuard:
@@ -88,11 +146,15 @@ def configure_application(app: QApplication) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    is_restarting = "--restarting" in args
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    cli = parse_cli_args(raw_args)
 
     guard = SingleInstanceGuard()
-    if not guard.acquire(wait_timeout_s=3.0 if is_restarting else 0.0):
+    if not guard.acquire(wait_timeout_s=3.0 if cli.restarting else 0.0):
+        action = "open_file" if cli.macro_file is not None else "activate"
+        target = str(cli.macro_file) if cli.macro_file is not None else None
+        if send_ipc_command(action, target):
+            return 0
         user32.MessageBoxW(
             None,
             "O Macker já está em execução.",
@@ -101,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    ipc_server: SingleInstanceIpcServer | None = None
     try:
         setup_logging()
         enable_dpi_awareness()
@@ -113,13 +176,39 @@ def main(argv: list[str] | None = None) -> int:
         app = QApplication(sys.argv)
         configure_application(app)
 
+        window_holder: list[MainWindow] = []
+
+        def _on_ipc_message(action: str, file_path: str | None) -> None:
+            if window_holder:
+                window_holder[0]._bridge.ipc_command_requested.emit(
+                    action, file_path or ""
+                )
+
+        ipc_server = SingleInstanceIpcServer(on_message=_on_ipc_message)
+        ipc_server.start()
+
+        def _release_single_instance() -> None:
+            if ipc_server is not None:
+                ipc_server.stop()
+            guard.release()
+
+        def _reacquire_single_instance() -> None:
+            guard.acquire(wait_timeout_s=0.0)
+            if ipc_server is not None:
+                ipc_server.start()
+
         window = MainWindow(
             enable_hooks=True,
-            on_release_single_instance=guard.release,
+            initial_macro_file=cli.macro_file,
+            on_release_single_instance=_release_single_instance,
+            on_reacquire_single_instance=_reacquire_single_instance,
         )
+        window_holder.append(window)
         window.show()
         return app.exec()
     finally:
+        if ipc_server is not None:
+            ipc_server.stop()
         guard.release()
 
 

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from macker.core.app_paths import get_runtime_summary
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.models import AppConfig, HotkeyBinding, HotkeyConfig
 from macker.native.win32_types import is_modifier_vk, is_running_as_admin
@@ -151,6 +152,7 @@ class SettingsTab(QWidget):
     theme_changed = Signal(str)
     options_changed = Signal()
     restart_admin_requested = Signal()
+    open_macros_folder_requested = Signal()
     status_hint = Signal(str)
 
     def __init__(
@@ -381,6 +383,28 @@ class SettingsTab(QWidget):
             admin_btn.clicked.connect(self.restart_admin_requested.emit)
             uac_host.addWidget(admin_btn)
         sys_layout.addWidget(uac_host)
+
+        env_info = get_runtime_summary()
+        env_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        mode_title = QLabel("Modo:")
+        mode_title.setObjectName("mutedLabel")
+        self._runtime_mode_lbl = QLabel(env_info["mode_label"])
+        macros_title = QLabel("Macros:")
+        macros_title.setObjectName("mutedLabel")
+        self._macros_dir_lbl = QLabel(env_info["macros_dir"])
+        self._macros_dir_lbl.setObjectName("mutedLabel")
+        self._macros_dir_lbl.setToolTip(
+            f"Pasta de macros: {env_info['macros_dir']}\nDados/config: {env_info['config_dir']}"
+        )
+        self._open_macros_btn = QPushButton("Abrir pasta")
+        self._open_macros_btn.setObjectName("ghostBtn")
+        self._open_macros_btn.clicked.connect(self.open_macros_folder_requested.emit)
+        env_host.addWidget(mode_title)
+        env_host.addWidget(self._runtime_mode_lbl)
+        env_host.addWidget(macros_title)
+        env_host.addWidget(self._macros_dir_lbl)
+        env_host.addWidget(self._open_macros_btn)
+        sys_layout.addWidget(env_host)
 
         root.addWidget(sys_card)
         root.addStretch(1)

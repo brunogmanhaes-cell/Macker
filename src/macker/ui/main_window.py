@@ -106,6 +106,7 @@ class _SignalBridge(QObject):
     emergency_stop_requested = Signal()
     player_state_changed = Signal(str)
     autoclicker_state_changed = Signal(str)
+    ipc_command_requested = Signal(str, str)
 
 
 class MainWindow(QMainWindow):
@@ -118,11 +119,15 @@ class MainWindow(QMainWindow):
         self,
         *,
         enable_hooks: bool = True,
+        initial_macro_file: Path | None = None,
         on_release_single_instance: Callable[[], None] | None = None,
+        on_reacquire_single_instance: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._enable_hooks = enable_hooks
+        self._initial_macro_file = Path(initial_macro_file) if initial_macro_file else None
         self._on_release_single_instance = on_release_single_instance
+        self._on_reacquire_single_instance = on_reacquire_single_instance
         self._config: AppConfig = load_config()
         self._theme: ThemeName = normalize_theme(self._config.theme)
         self._current_macro_path: Path | None = None
@@ -488,6 +493,7 @@ class MainWindow(QMainWindow):
         self._bridge.emergency_stop_requested.connect(self._emergency_stop_all)
         self._bridge.player_state_changed.connect(self._on_player_state_changed)
         self._bridge.autoclicker_state_changed.connect(self._on_autoclicker_state_changed)
+        self._bridge.ipc_command_requested.connect(self._on_ipc_command)
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
@@ -518,6 +524,9 @@ class MainWindow(QMainWindow):
         self._settings_tab.theme_changed.connect(self._on_theme_changed)
         self._settings_tab.options_changed.connect(self._on_settings_options_changed)
         self._settings_tab.restart_admin_requested.connect(self._on_restart_as_admin)
+        self._settings_tab.open_macros_folder_requested.connect(
+            self._on_open_macros_folder
+        )
         self._settings_tab.status_hint.connect(
             lambda msg: self.statusBar().showMessage(msg, 4000)
         )
@@ -780,7 +789,12 @@ class MainWindow(QMainWindow):
         self._macros_watcher.addPath(str(self._macros_dir))
 
         self._refresh_macro_library()
-        reopened = self._reopen_last_macro(self._macros_dir)
+        if self._initial_macro_file is not None:
+            opened_cli = self.open_macro_from_external_path(self._initial_macro_file)
+            self._initial_macro_file = None
+            reopened = opened_cli
+        else:
+            reopened = self._reopen_last_macro(self._macros_dir)
         if migrated and not reopened:
             self.statusBar().showMessage(
                 f"{len(migrated)} macro(s) migrada(s) para a pasta macros/.", 5000
@@ -880,6 +894,8 @@ class MainWindow(QMainWindow):
         current_label = old_path.name
         if current_label.lower().endswith(".macker.json"):
             current_label = current_label[: -len(".macker.json")]
+        elif current_label.lower().endswith(".macker"):
+            current_label = current_label[: -len(".macker")]
         else:
             current_label = old_path.stem
 
@@ -902,13 +918,14 @@ class MainWindow(QMainWindow):
                 doc = self._editor.document
                 doc.name = cleaned
                 doc.capture_filters = self._macro_tab.get_capture_filters()
-                candidate_new = macros_dir / f"{sanitize_macro_filename(cleaned)}.macker.json"
+                ext = ".macker" if old_path.name.lower().endswith(".macker") else ".macker.json"
+                candidate_new = macros_dir / f"{sanitize_macro_filename(cleaned)}{ext}"
                 if candidate_new.exists() and not self._same_path(old_path, candidate_new):
                     raise FileExistsError(
                         f"Já existe uma macro com o nome '{candidate_new.name}'."
                     )
                 new_path = save_macro_to_library(
-                    doc, name=cleaned, directory=macros_dir
+                    doc, name=cleaned, directory=macros_dir, extension=ext
                 )
                 if not self._same_path(old_path, new_path) and old_path.exists():
                     delete_library_macro(old_path)
@@ -1557,7 +1574,7 @@ class MainWindow(QMainWindow):
             self._dialog_parent(),
             "Abrir Macro",
             default_dir,
-            "Macros do Macker (*.macker.json *.json);;Todos os arquivos (*.*)",
+            "Macros do Macker (*.macker *.macker.json *.json);;Todos os arquivos (*.*)",
         )
         if not file_path:
             return
@@ -1586,7 +1603,13 @@ class MainWindow(QMainWindow):
 
         macros_dir = ensure_macros_dir(self._macros_dir)
         safe_name = sanitize_macro_filename(raw_name)
-        library_target = macros_dir / f"{safe_name}.macker.json"
+        preferred_ext = (
+            ".macker"
+            if self._current_macro_path is not None
+            and self._current_macro_path.name.lower().endswith(".macker")
+            else ".macker.json"
+        )
+        library_target = macros_dir / f"{safe_name}{preferred_ext}"
 
         in_library = False
         if self._current_macro_path is not None:
@@ -1624,7 +1647,9 @@ class MainWindow(QMainWindow):
             if save_to_external:
                 saved = save_macro(doc, target_path)
             else:
-                saved = save_macro_to_library(doc, directory=macros_dir)
+                saved = save_macro_to_library(
+                    doc, directory=macros_dir, extension=preferred_ext
+                )
         except Exception as exc:
             QMessageBox.critical(self._dialog_parent(), "Erro ao salvar", str(exc))
             return
@@ -1682,6 +1707,59 @@ class MainWindow(QMainWindow):
             self._hud.hide()
         self._schedule_config_save()
 
+    def _on_ipc_command(self, action: str, file_path: str) -> None:
+        if self._pip_active:
+            self.exit_pip_mode("macro")
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if action == "open_file" and file_path:
+            self.open_macro_from_external_path(Path(file_path))
+
+    def open_macro_from_external_path(self, path: Path) -> bool:
+        """Abre um arquivo de macro vindo da CLI ou IPC respeitando operações ativas e dirty."""
+        if self._is_any_operation_active():
+            self.statusBar().showMessage(
+                "Pare a operação atual antes de abrir outro arquivo.", 5000
+            )
+            return False
+        if not self._confirm_discard_unsaved():
+            return False
+        target = Path(path)
+        try:
+            doc = load_macro(target)
+        except Exception as exc:
+            QMessageBox.warning(
+                self._dialog_parent(),
+                "Não foi possível abrir a macro",
+                f"Falha ao carregar '{target.name}':\n{exc}",
+            )
+            return False
+
+        self._switch_page(0)
+        self._current_macro_path = target
+        self._config.last_macro_path = str(target)
+        self._macro_tab.set_capture_filters(doc.capture_filters)
+        self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._update_window_title()
+        self._refresh_macro_library()
+        self._schedule_config_save()
+        self.statusBar().showMessage(f"Aberta: {target.name}", 4000)
+        return True
+
+    def _recover_after_cancelled_restart(self) -> None:
+        if self._on_reacquire_single_instance is not None:
+            self._on_reacquire_single_instance()
+        self._hotkeys.reopen()
+        if self._enable_hooks:
+            self._hook_manager.start()
+        if self._macros_dir is not None and self._macros_dir.exists():
+            watched = self._macros_watcher.directories()
+            if str(self._macros_dir) not in watched:
+                self._macros_watcher.addPath(str(self._macros_dir))
+        if self._tray is not None:
+            self._tray.show()
+
     def _on_restart_as_admin(self) -> None:
         self._stop_active_operations_for_dialog()
         if not self._confirm_discard_unsaved():
@@ -1693,6 +1771,7 @@ class MainWindow(QMainWindow):
             self._force_quit = True
             QApplication.quit()
         else:
+            self._recover_after_cancelled_restart()
             self.statusBar().showMessage("Elevação UAC cancelada.", 3000)
 
     # --- Bandeja & Encerramento ---

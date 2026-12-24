@@ -3,6 +3,12 @@
 from .high_res_timer import HighResolutionTimer, precise_sleep, wait_until
 from .win32_hooks import RawKeyboardEvent, RawMouseEvent, Win32HookManager
 from .win32_input import InputBackend, Win32InputSimulator
+from .win32_ipc import (
+    MAX_IPC_PAYLOAD_BYTES,
+    SingleInstanceIpcServer,
+    get_default_pipe_name,
+    send_ipc_command,
+)
 from .win32_types import (
     ALT_VKS,
     CTRL_VKS,
@@ -37,10 +43,12 @@ __all__ = [
     "HighResolutionTimer",
     "InputBackend",
     "MACKER_EXTRA_INFO",
+    "MAX_IPC_PAYLOAD_BYTES",
     "MODIFIER_VKS",
     "RawKeyboardEvent",
     "RawMouseEvent",
     "SHIFT_VKS",
+    "SingleInstanceIpcServer",
     "Win32HookManager",
     "Win32InputSimulator",
     "WindowInfo",
@@ -49,6 +57,7 @@ __all__ = [
     "find_target_hwnd",
     "focus_target_window",
     "get_cursor_pos",
+    "get_default_pipe_name",
     "get_foreground_window_info",
     "get_key_name",
     "is_extended_vk",
@@ -60,6 +69,7 @@ __all__ = [
     "matches_target_window",
     "precise_sleep",
     "restart_as_admin",
+    "send_ipc_command",
     "set_app_user_model_id",
     "vk_to_scan_code",
     "wait_until",

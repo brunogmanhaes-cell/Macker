@@ -12,17 +12,15 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from macker.core.app_paths import get_user_data_dir
 from macker.models import AppConfig, MacroDocument
 
 logger = logging.getLogger(__name__)
 
 
 def get_default_config_path() -> Path:
-    """Retorna o caminho padrão de config.json em %APPDATA%\\Macker."""
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        return Path(appdata) / "Macker" / "config.json"
-    return Path.home() / ".macker" / "config.json"
+    """Retorna o caminho padrão de config.json (roaming ou data/ portátil)."""
+    return get_user_data_dir() / "config.json"
 
 
 def _write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
@@ -51,12 +49,12 @@ def _write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
 
 
 def save_macro(document: MacroDocument, path: str | Path) -> Path:
-    """Salva uma macro em formato .macker.json de forma atômica."""
+    """Salva uma macro em formato .macker / .macker.json de forma atômica."""
     return _write_json_atomic(Path(path), document.to_dict())
 
 
 def load_macro(path: str | Path) -> MacroDocument:
-    """Carrega e valida um arquivo .macker.json (v1 ou v2), inclusive com UTF-8 BOM."""
+    """Carrega e valida um arquivo .macker / .macker.json (v1 ou v2), inclusive UTF-8 BOM."""
     source = Path(path)
     raw = json.loads(source.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):

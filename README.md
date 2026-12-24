@@ -30,10 +30,26 @@
 
 ---
 
+## Instalação no Windows (Recomendado)
+
+Baixe na página de Releases:
+
+1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.0.0-win64.exe` (+ `.sha256`)
+   - Instala por usuário sem exigir senha de Administrador (`%LOCALAPPDATA%\Programs\Macker`), com opção no assistente para instalar para todos os usuários (`C:\Program Files\Macker`).
+   - Abertura rápida (`--onedir` interno), atalhos no Menu Iniciar/Área de Trabalho, associação de duplo clique para `.macker` e menu de contexto *"Abrir com Macker"* em `.json` (sem alterar seu editor padrão).
+   - **Onde ficam suas macros (Modo Instalado):** `%APPDATA%\Macker\macros\` (acessível pelo botão *"Abrir pasta"* nas abas **Macro** e **Configurações**), preservadas em atualizações, elevações UAC e desinstalações.
+
+2. **Versão Portátil:** `Macker-Portable-v3.0.0-win64.zip` (+ `.sha256`)
+   - Não requer instalação. Descompacte em qualquer pasta ou pendrive e execute `Macker.exe`.
+   - Com `portable.flag` presente, suas macros (`macros\`), configurações e logs (`data\`) ficam 100% autocontidos na própria pasta portátil.
+
+---
+
 ## Requisitos
 
 - Windows 10 ou Windows 11 (64 bits)
-- Python `3.11+` (apenas para rodar do código-fonte; o executável `Macker.exe` é autocontido)
+- Python `3.11+` (apenas para rodar do código-fonte; o instalador e o portátil são autocontidos)
+- Inno Setup 6 (apenas para gerar `Macker-Setup-*.exe`: `winget install JRSoftware.InnoSetup`)
 
 ---
 
@@ -56,16 +72,22 @@ python -m venv .venv
 .\.venv\Scripts\pytest.exe -v
 ```
 
-## Gerar Executável (`Macker.exe`) e Pacote Release (`.zip`)
+## Gerar Instalador, Portátil e Executável Local (`build_exe.ps1`)
 
 ```powershell
-# Build único simplificado em app\Macker.exe + app\macros\
+# Release completa: Instalador Inno Setup + ZIP Portátil (+ .sha256)
+.\build_exe.ps1 -ReleaseAll
+
+# Apenas Instalador (dist\Macker-Setup-v3.0.0-win64.exe)
+.\build_exe.ps1 -Installer
+
+# Apenas Portátil autocontido (dist\Macker-Portable-v3.0.0-win64.zip)
+.\build_exe.ps1 -Portable
+
+# Build local rápido em app\Macker.exe preservando app\macros\
 .\build_exe.ps1
 
-# Build único + pacote ZIP limpo e SHA-256 para GitHub Releases
-.\build_exe.ps1 -Zip
-
-# Build em pasta portátil (dist\Macker\Macker.exe)
+# Build em pasta local (dist\Macker\Macker.exe)
 .\build_exe.ps1 -OneDir
 
 # Build otimizado com Nuitka (requer pip install nuitka)

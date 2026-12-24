@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from macker.core.app_paths import get_user_data_dir
+
 
 def get_default_log_path() -> Path:
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        return Path(appdata) / "Macker" / "macker.log"
-    return Path.home() / ".macker" / "macker.log"
+    return get_user_data_dir() / "macker.log"
 
 
 def setup_logging(

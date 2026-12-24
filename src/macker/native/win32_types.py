@@ -367,15 +367,20 @@ def is_running_as_admin() -> bool:
 
 
 def restart_as_admin(extra_args: tuple[str, ...] = ()) -> bool:
-    """Relança o Macker solicitando elevação UAC ao Windows preservando cwd e argumentos."""
-    extra = [str(arg) for arg in extra_args]
+    """Relança o Macker solicitando elevação UAC sem propagar arquivos posicionais antigos."""
+    cleaned_args: list[str] = []
+    for raw_arg in extra_args:
+        arg = str(raw_arg)
+        if arg and arg not in cleaned_args:
+            cleaned_args.append(arg)
+
     if getattr(sys, "frozen", False):
         executable = sys.executable
-        params = subprocess.list2cmdline([*sys.argv[1:], *extra])
+        params = subprocess.list2cmdline(cleaned_args)
         work_dir = os.path.dirname(os.path.abspath(sys.executable)) or os.getcwd()
     else:
         executable = sys.executable
-        params = subprocess.list2cmdline(["-m", "macker.main", *sys.argv[1:], *extra])
+        params = subprocess.list2cmdline(["-m", "macker.main", *cleaned_args])
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
         work_dir = repo_root if os.path.isdir(os.path.join(repo_root, "src", "macker")) else os.getcwd()
 
