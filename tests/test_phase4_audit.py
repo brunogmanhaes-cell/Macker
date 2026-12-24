@@ -9,7 +9,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QPoint
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,16 +25,13 @@ from macker.models import (
     AutoClickerConfig,
     AutoClickerPreset,
     CaptureFilters,
-    HotkeyBinding,
     HotkeyConfig,
     KeyboardAction,
     MacroDocument,
-    MouseEvent,
     TargetWindowConfig,
 )
 from macker.native.win32_hooks import RawKeyboardEvent
 from macker.native.win32_window import WindowInfo
-from macker.ui.autoclicker_tab import CLAMPED_INTERVAL_TOOLTIP
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
 from macker.ui.live_hud import LiveHudOverlay

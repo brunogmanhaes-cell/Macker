@@ -716,7 +716,7 @@ class MainWindow(QMainWindow):
         theme = normalize_theme(theme)
         self._theme = theme
         app = QApplication.instance()
-        if app is not None:
+        if isinstance(app, QApplication):
             app.setStyleSheet(build_stylesheet(theme))
         apply_titlebar_theme(int(self.winId()), dark=is_dark_theme(theme))
 
@@ -1690,13 +1690,13 @@ class MainWindow(QMainWindow):
 
     def _on_settings_options_changed(self) -> None:
         opts = self._settings_tab.get_options()
-        self._config.pip_opacity = int(opts["pip_opacity"])  # type: ignore[arg-type]
+        self._config.pip_opacity = int(opts["pip_opacity"])  # type: ignore[call-overload]
         self._config.pip_auto_fade = bool(opts["pip_auto_fade"])
         self._config.pip_focus_target_on_start = bool(opts["pip_focus_target_on_start"])
         self._config.beep_feedback = bool(opts["beep_feedback"])
         self._config.show_hud = bool(opts["show_hud"])
         self._config.minimize_to_tray = bool(opts["minimize_to_tray"])
-        self._config.countdown_s = int(opts["countdown_s"])  # type: ignore[arg-type]
+        self._config.countdown_s = int(opts["countdown_s"])  # type: ignore[call-overload]
         self._config.ignore_macker_window_on_record = bool(
             opts["ignore_macker_window_on_record"]
         )

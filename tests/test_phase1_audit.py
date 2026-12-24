@@ -31,7 +31,6 @@ from macker.models import (
     AppConfig,
     AutoClickerConfig,
     HotkeyBinding,
-    HotkeyConfig,
     KeyboardAction,
     MacroDocument,
     MouseEvent,

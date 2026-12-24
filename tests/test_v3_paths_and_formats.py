@@ -135,13 +135,6 @@ def test_library_supports_macker_and_macker_json_with_collision_disambiguation(
             KeyboardAction(id="k2", vk_code=0x41, scan_code=30, key_name="A", start_ms=0, duration_ms=100)
         ],
     )
-    doc_legacy = MacroDocument(
-        name="Foo",
-        keyboard_actions=[
-            KeyboardAction(id="k3", vk_code=0x53, scan_code=31, key_name="S", start_ms=0, duration_ms=100)
-        ],
-    )
-
     p_native = save_macro_to_library(doc_native, directory=lib_dir, extension=".macker")
     p_mj = save_macro_to_library(doc_mj, directory=lib_dir)  # default permanece .macker.json
     p_json = lib_dir / "Foo.json"

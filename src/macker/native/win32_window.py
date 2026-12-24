@@ -87,6 +87,7 @@ kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
+dwmapi: ctypes.WinDLL | None = None
 try:
     dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
     dwmapi.DwmGetWindowAttribute.argtypes = [

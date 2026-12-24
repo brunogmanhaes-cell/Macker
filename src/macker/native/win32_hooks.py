@@ -102,8 +102,8 @@ class Win32HookManager:
 
         self._kb_hook: wintypes.HHOOK | None = None
         self._mouse_hook: wintypes.HHOOK | None = None
-        self._kb_proc: HOOKPROC | None = None
-        self._mouse_proc: HOOKPROC | None = None
+        self._kb_proc: object | None = None
+        self._mouse_proc: object | None = None
 
         self._hook_thread: threading.Thread | None = None
         self._dispatch_thread: threading.Thread | None = None
@@ -394,6 +394,8 @@ class Win32HookManager:
             if event is None:
                 break
 
+            kb_listeners: list[KeyboardListener] = []
+            ms_listeners: list[MouseListener] = []
             with self._listeners_lock:
                 capture_cb = (
                     self._key_capture_callback
@@ -401,21 +403,27 @@ class Win32HookManager:
                     else None
                 )
                 if isinstance(event, RawKeyboardEvent):
-                    listeners = list(self._keyboard_listeners)
+                    kb_listeners = list(self._keyboard_listeners)
                 else:
-                    listeners = list(self._mouse_listeners)
+                    ms_listeners = list(self._mouse_listeners)
 
-            if capture_cb is not None:
+            if capture_cb is not None and isinstance(event, RawKeyboardEvent):
                 try:
                     capture_cb(event)
                 except Exception:
                     logger.exception("Erro no callback de captura de tecla")
-                if isinstance(event, RawKeyboardEvent) and event.is_down:
+                if event.is_down:
                     continue
 
-            for listener in listeners:
-                try:
-                    listener(event)
-                except Exception:
-                    logger.exception("Erro no listener de hook")
-                    continue
+            if isinstance(event, RawKeyboardEvent):
+                for kb_listener in kb_listeners:
+                    try:
+                        kb_listener(event)
+                    except Exception:
+                        logger.exception("Erro no listener de hook")
+            else:
+                for ms_listener in ms_listeners:
+                    try:
+                        ms_listener(event)
+                    except Exception:
+                        logger.exception("Erro no listener de hook")

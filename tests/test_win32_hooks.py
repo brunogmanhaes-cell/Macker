@@ -35,7 +35,6 @@ from macker.native.win32_types import (
     MACKER_EXTRA_INFO,
     MSLLHOOKSTRUCT,
     WM_KEYDOWN,
-    WM_KEYUP,
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     WM_MBUTTONDOWN,

@@ -128,7 +128,7 @@ def get_default_pipe_name() -> str:
 
 
 def _is_valid_handle(handle: int | None) -> bool:
-    return bool(handle) and int(handle) != _INVALID_HANDLE_VALUE
+    return handle is not None and handle != 0 and int(handle) != _INVALID_HANDLE_VALUE
 
 
 def _create_pipe_instance(pipe_name: str) -> int | None:

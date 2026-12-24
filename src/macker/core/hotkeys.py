@@ -209,11 +209,11 @@ class GlobalHotkeyManager:
                 self._hook_manager.set_key_capture_callback(None)
 
         if single_result is not None:
-            cb, ev = single_result
-            cb(ev)
+            single_cb, ev = single_result
+            single_cb(ev)
         elif binding_result is not None:
-            cb, binding = binding_result
-            cb(binding)
+            bind_cb, binding = binding_result
+            bind_cb(binding)
 
     def reopen(self) -> None:
         """Reanexa o listener de teclado após cancelamento de reinício elevado (UAC)."""

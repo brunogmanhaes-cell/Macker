@@ -503,24 +503,17 @@ class MacroTab(QWidget):
         root.addWidget(timeline_card, 1)
 
         # Atalhos locais do editor (escopo restrito à MacroTab / tabela)
-        self._undo_shortcut = QShortcut(
-            QKeySequence.StandardKey.Undo,
-            self,
-            activated=self._on_undo_shortcut,
-            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
-        )
-        self._redo_shortcut = QShortcut(
-            QKeySequence.StandardKey.Redo,
-            self,
-            activated=self._on_redo_shortcut,
-            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
-        )
-        self._delete_shortcut = QShortcut(
-            QKeySequence("Delete"),
-            self._table,
-            activated=self._on_delete_shortcut,
-            context=Qt.ShortcutContext.WidgetShortcut,
-        )
+        self._undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
+        self._undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._undo_shortcut.activated.connect(self._on_undo_shortcut)
+
+        self._redo_shortcut = QShortcut(QKeySequence.StandardKey.Redo, self)
+        self._redo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._redo_shortcut.activated.connect(self._on_redo_shortcut)
+
+        self._delete_shortcut = QShortcut(QKeySequence("Delete"), self._table)
+        self._delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._delete_shortcut.activated.connect(self._on_delete_shortcut)
 
         self.apply_theme(theme)
         self._refresh_action_buttons()

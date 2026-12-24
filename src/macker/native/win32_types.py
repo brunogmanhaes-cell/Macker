@@ -317,7 +317,7 @@ def get_key_name(vk_code: int, scan_code: int = 0, extended: bool = False) -> st
 
     vk = int(vk_code)
     if vk == 0x0D:
-        return get_static_key_name(vk, extended=extended)
+        return get_static_key_name(vk, extended=extended) or "Enter"
     if vk in VK_NAMES:
         return VK_NAMES[vk]
 

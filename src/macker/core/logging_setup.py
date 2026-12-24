@@ -36,10 +36,15 @@ def setup_logging(
         if issubclass(args.exc_type, SystemExit):
             return
         thread_name = args.thread.name if args.thread is not None else "?"
+        exc_info = (
+            (args.exc_type, args.exc_value, args.exc_traceback)
+            if args.exc_value is not None
+            else None
+        )
         logger.critical(
             "Exceção não tratada na thread %s",
             thread_name,
-            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            exc_info=exc_info,
         )
 
     if not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
