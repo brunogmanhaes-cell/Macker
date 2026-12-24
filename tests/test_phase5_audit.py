@@ -89,7 +89,7 @@ def test_version_synchronized_across_metadata_files() -> None:
     version_info_text = (ROOT / "version_info.txt").read_text(encoding="utf-8")
     changelog_text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     main_text = (ROOT / "src" / "macker" / "main.py").read_text(encoding="utf-8")
-    arch_text = (ROOT / "Architecture.md").read_text(encoding="utf-8")
+    arch_path = ROOT / "Architecture.md"
 
     assert init_version == "3.0.0"
     assert pyproject_version == init_version
@@ -102,21 +102,23 @@ def test_version_synchronized_across_metadata_files() -> None:
     assert f'StringStruct("ProductVersion", "{ver4}")' in version_info_text
     assert f"## [{init_version}]" in changelog_text
 
-    # AUD-06: AppUserModelID estável e Architecture.md atualizado
+    # AUD-06: AppUserModelID estável e Architecture.md atualizado (arquivo local ignorado no Git)
     assert 'set_app_user_model_id("Macker.App")' in main_text
-    assert f"v{init_version}" in arch_text or init_version in arch_text
-    for expected_ref in (
-        "10 ms",
-        "SingleInstanceGuard",
-        "MiniPipWindow",
-        "StableComboBox",
-        "FlowContainer",
-        "library.py",
-        "win32_window.py",
-        "key_names.py",
-        "8 temas",
-    ):
-        assert expected_ref in arch_text, f"Faltando em Architecture.md: {expected_ref}"
+    if arch_path.exists():
+        arch_text = arch_path.read_text(encoding="utf-8")
+        assert f"v{init_version}" in arch_text or init_version in arch_text
+        for expected_ref in (
+            "10 ms",
+            "SingleInstanceGuard",
+            "MiniPipWindow",
+            "StableComboBox",
+            "FlowContainer",
+            "library.py",
+            "win32_window.py",
+            "key_names.py",
+            "8 temas",
+        ):
+            assert expected_ref in arch_text, f"Faltando em Architecture.md: {expected_ref}"
 
 
 def test_pyproject_dev_tools_and_ci_matrix() -> None:
