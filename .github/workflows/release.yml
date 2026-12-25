@@ -155,11 +155,16 @@ jobs:
           '@ | .\.venv\Scripts\python.exe -
 
       - name: Generate release notes from CHANGELOG and SHA-256
+        id: release_meta
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
         run: |
           @'
+          import os
           import re
+          import subprocess
           import sys
           from pathlib import Path
 
@@ -167,6 +172,27 @@ jobs:
           import macker
 
           ver = str(macker.__version__)
+          tag = os.environ.get("GITHUB_REF", "").removeprefix("refs/tags/").strip() or f"v{ver}"
+          release_title = f"Macker {tag}"
+          try:
+              subject = subprocess.check_output(
+                  ["git", "for-each-ref", "--format=%(contents:subject)", f"refs/tags/{tag}"],
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              ).strip()
+              subject = " ".join(subject.splitlines()).strip()
+              if subject:
+                  release_title = subject if subject.startswith("Macker ") else f"Macker {tag} — {subject}"
+          except Exception:
+              pass
+
+          gh_out = os.environ.get("GITHUB_OUTPUT", "")
+          if gh_out:
+              with Path(gh_out).open("a", encoding="utf-8") as out_fh:
+                  out_fh.write(f"release_title={release_title}\n")
+          print(f"Release title: {release_title}")
+
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           pattern = re.compile(
               rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
@@ -210,7 +236,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Macker ${{ github.ref_name }}
+          name: ${{ steps.release_meta.outputs.release_title }}
           body_path: build/release_notes.md
           generate_release_notes: false
           files: |
