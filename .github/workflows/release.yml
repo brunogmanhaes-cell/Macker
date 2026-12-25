@@ -39,7 +39,7 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           INPUT_TAG: ${{ github.event.inputs.tag_name }}
         run: |
-          .\.venv\Scripts\python.exe - <<'PY'
+          @'
           import os
           import re
           import tomllib
@@ -71,7 +71,7 @@ jobs:
               expected_tag = f"v{init_ver}"
               assert tag == expected_tag, f"Tag ({tag}) != versão esperada ({expected_tag})"
           print(f"Version parity OK: {init_ver} (tag={tag or 'none'})")
-          PY
+          '@ | .\.venv\Scripts\python.exe -
 
       - name: Lint with ruff
         run: .\.venv\Scripts\ruff.exe check src tests
@@ -108,7 +108,7 @@ jobs:
       - name: Audit SHA-256 checksums, Portable ZIP and QtNetwork exclusion
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe - <<'PY'
+          @'
           import hashlib
           import zipfile
           from pathlib import Path
@@ -152,7 +152,7 @@ jobs:
           qt_net = list(Path("build/dist_onedir/Macker").rglob("Qt6Network.dll"))
           assert not qt_net, f"Qt6Network.dll não deveria existir no bundle: {qt_net}"
           print("Qt6Network.dll exclusion OK")
-          PY
+          '@ | .\.venv\Scripts\python.exe -
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
