@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -96,7 +97,7 @@ def test_build_exe_ps1_nuitka_excludes_unused_qt_modules_keeps_critical_plugins_
     ps_cmd = (
         "$errs = $null; "
         "[void][System.Management.Automation.Language.Parser]::ParseFile("
-        f"'{ps1_path}', [ref]$null, [ref]$errs); "
+        "$env:MACKER_PS1_PATH, [ref]$null, [ref]$errs); "
         "if ($errs -and $errs.Count -gt 0) { "
         "$errs | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
     )
@@ -104,6 +105,7 @@ def test_build_exe_ps1_nuitka_excludes_unused_qt_modules_keeps_critical_plugins_
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
         capture_output=True,
         text=True,
+        env={**os.environ, "MACKER_PS1_PATH": str(ps1_path)},
         timeout=30,
         check=False,
     )
@@ -175,17 +177,22 @@ def test_trim_qt_allowlist_never_deletes_critical_dlls_or_qwindows_or_qico(
     ps_cmd = (
         "$tokens = $null; $errs = $null; "
         "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
-        f"'{ps1_path}', [ref]$tokens, [ref]$errs); "
+        "$env:MACKER_PS1_PATH, [ref]$tokens, [ref]$errs); "
         "if ($errs -and $errs.Count -gt 0) { throw 'AST parse error' }; "
         "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Trim-QtOneDir' }, $true); "
         "if (-not $fn) { throw 'Trim-QtOneDir not found' }; "
         "Invoke-Expression $fn.Extent.Text; "
-        f"Trim-QtOneDir -MackerDir '{macker_dir}'"
+        "Trim-QtOneDir -MackerDir $env:MACKER_TRIM_DIR"
     )
     proc = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
         capture_output=True,
         text=True,
+        env={
+            **os.environ,
+            "MACKER_PS1_PATH": str(ps1_path),
+            "MACKER_TRIM_DIR": str(macker_dir),
+        },
         timeout=30,
         check=False,
     )

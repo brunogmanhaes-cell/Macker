@@ -265,6 +265,7 @@ def test_benchmark_startup_exits_cleanly_without_hanging_event_loop(
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
     env["APPDATA"] = str(tmp_path / "appdata")
+    env["MACKER_BENCHMARK_DATA_DIR"] = str(tmp_path / "bench_data")
     existing_py = env.get("PYTHONPATH", "")
     src_dir = str(ROOT / "src")
     env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_py}" if existing_py else src_dir

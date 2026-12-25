@@ -19,7 +19,8 @@ from pathlib import Path
 PACKAGE_ID = "Macker.Macker"
 PUBLISHER = "Macker"
 REPO_URL = "https://github.com/brunogmanhaes-cell/Macker"
-PRODUCT_CODE = "{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}_is1"
+# Inno Setup 6 escapes only '{' as '{{' (not '}'), so AppId={{...}} writes '...}}_is1'.
+PRODUCT_CODE = "{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}}_is1"
 MANIFEST_VERSION = "1.6.0"
 DEFAULT_LOCALE = "en-US"
 LICENSE_ID = "GPL-3.0"
@@ -197,8 +198,6 @@ def render_manifests(version: str, sha256: str) -> dict[str, str]:
             f"PackageVersion: {ver}",
             "InstallerType: inno",
             "UpgradeBehavior: install",
-            "Commands:",
-            "- macker",
             "FileExtensions:",
             "- macker",
             "InstallerSwitches:",
@@ -454,6 +453,30 @@ def validate_winget_manifests(
     return errors
 
 
+def _parse_installer_blocks(text: str) -> list[dict[str, str]]:
+    """Extrai cada bloco `- Architecture:` da seção `Installers:` como dicionário chave->valor."""
+    match = re.search(r"^Installers:\n(.*?)(?=^[A-Za-z]|\Z)", text, re.MULTILINE | re.DOTALL)
+    if match is None:
+        return []
+    blocks: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw_line in match.group(1).split("\n"):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw_line.startswith("- Architecture:"):
+            if current is not None:
+                blocks.append(current)
+            current = {"Architecture": _strip_yaml_quotes(raw_line.split(":", 1)[1])}
+            continue
+        if current is not None and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            current[key.strip()] = _strip_yaml_quotes(val)
+    if current is not None:
+        blocks.append(current)
+    return blocks
+
+
 def _validate_installer_manifest(
     text: str,
     effective_ver: str | None,
@@ -476,6 +499,15 @@ def _validate_installer_manifest(
             f"{fname}: ProductCode {PRODUCT_CODE!r} missing (found {product_codes!r})."
         )
 
+    if effective_ver is not None:
+        expected_display_name = f"{PUBLISHER} {effective_ver}"
+        display_names = _extract_all_key_values(text, "DisplayName")
+        if expected_display_name not in display_names:
+            errors.append(
+                f"{fname}: DisplayName {expected_display_name!r} missing "
+                f"(found {display_names!r})."
+            )
+
     silent_switches = _extract_all_key_values(text, "Silent")
     if not silent_switches or not all(silent_switches):
         errors.append(f"{fname}: missing InstallerSwitches.Silent.")
@@ -484,50 +516,60 @@ def _validate_installer_manifest(
     if not silent_progress or not all(silent_progress):
         errors.append(f"{fname}: missing InstallerSwitches.SilentWithProgress.")
 
-    scopes = _extract_all_key_values(text, "Scope")
-    for required_scope in ("user", "machine"):
-        if required_scope not in scopes:
-            errors.append(f"{fname}: missing installer entry with Scope '{required_scope}'.")
+    blocks = _parse_installer_blocks(text)
+    if not blocks:
+        errors.append(f"{fname}: missing Installers entries.")
+        return
 
-    custom_switches = _extract_all_key_values(text, "Custom")
-    for required_switch in ("/CURRENTUSER", "/ALLUSERS"):
-        if required_switch not in custom_switches:
-            errors.append(f"{fname}: missing InstallerSwitches.Custom '{required_switch}'.")
-
-    urls = _extract_all_key_values(text, "InstallerUrl")
-    if not urls:
-        errors.append(f"{fname}: missing InstallerUrl entries.")
-    else:
-        for url in urls:
-            if not url.startswith("https://"):
-                errors.append(f"{fname}: InstallerUrl must use HTTPS: {url!r}.")
-            if effective_ver is not None:
-                expected_url = _expected_installer_url(effective_ver)
-                if url != expected_url:
-                    errors.append(
-                        f"{fname}: InstallerUrl {url!r} does not match expected {expected_url!r}."
-                    )
-            elif not re.match(
-                rf"^{re.escape(REPO_URL)}/releases/download/v\d+\.\d+\.\d+(?:\.\d+)?/"
-                r"Macker-Setup-v\d+\.\d+\.\d+(?:\.\d+)?-win64\.exe$",
-                url,
-            ):
-                errors.append(f"{fname}: InstallerUrl format is invalid: {url!r}.")
-
-    shas = _extract_all_key_values(text, "InstallerSha256")
-    if not shas:
-        errors.append(f"{fname}: missing InstallerSha256 entries.")
-    else:
-        if urls and len(shas) != len(urls):
+    observed_pairs: set[tuple[str, str]] = set()
+    url_pattern = re.compile(
+        rf"^{re.escape(REPO_URL)}/releases/download/v\d+\.\d+\.\d+(?:\.\d+)?/"
+        r"Macker-Setup-v\d+\.\d+\.\d+(?:\.\d+)?-win64\.exe$"
+    )
+    for idx, block in enumerate(blocks):
+        arch = block.get("Architecture", "")
+        if arch != "x64":
             errors.append(
-                f"{fname}: InstallerSha256 count ({len(shas)}) does not match "
-                f"InstallerUrl count ({len(urls)})."
+                f"{fname}: Installers[{idx}].Architecture must be 'x64', got {arch!r}."
             )
-        for sha in shas:
-            if not _SHA256_UPPER_RE.match(sha):
+        scope = block.get("Scope", "")
+        custom = block.get("Custom", "")
+        observed_pairs.add((scope, custom))
+
+        url = block.get("InstallerUrl", "")
+        if not url:
+            errors.append(f"{fname}: Installers[{idx}] missing InstallerUrl.")
+        elif not url.startswith("https://"):
+            errors.append(
+                f"{fname}: Installers[{idx}].InstallerUrl must use HTTPS: {url!r}."
+            )
+        elif effective_ver is not None:
+            expected_url = _expected_installer_url(effective_ver)
+            if url != expected_url:
                 errors.append(
-                    f"{fname}: InstallerSha256 must be 64 uppercase hex chars, got {sha!r}."
+                    f"{fname}: Installers[{idx}].InstallerUrl {url!r} does not match "
+                    f"expected {expected_url!r}."
                 )
+        elif not url_pattern.match(url):
+            errors.append(
+                f"{fname}: Installers[{idx}].InstallerUrl format is invalid: {url!r}."
+            )
+
+        sha = block.get("InstallerSha256", "")
+        if not sha:
+            errors.append(f"{fname}: Installers[{idx}] missing InstallerSha256.")
+        elif not _SHA256_UPPER_RE.match(sha):
+            errors.append(
+                f"{fname}: Installers[{idx}].InstallerSha256 must be 64 uppercase hex chars, "
+                f"got {sha!r}."
+            )
+
+    expected_pairs = {("user", "/CURRENTUSER"), ("machine", "/ALLUSERS")}
+    if observed_pairs != expected_pairs or len(blocks) != 2:
+        errors.append(
+            f"{fname}: Installers (Scope, Custom) pairs must be exactly "
+            f"{sorted(expected_pairs)!r}, got {sorted(observed_pairs)!r}."
+        )
 
 
 def _validate_locale_manifest(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import tomllib
@@ -51,7 +52,7 @@ def test_build_exe_powershell_syntax_and_hardening() -> None:
     ps_cmd = (
         "$errs = $null; "
         "[void][System.Management.Automation.Language.Parser]::ParseFile("
-        f"'{ps1_path}', [ref]$null, [ref]$errs); "
+        "$env:MACKER_PS1_PATH, [ref]$null, [ref]$errs); "
         "if ($errs -and $errs.Count -gt 0) { "
         "$errs | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
     )
@@ -59,6 +60,7 @@ def test_build_exe_powershell_syntax_and_hardening() -> None:
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
         capture_output=True,
         text=True,
+        env={**os.environ, "MACKER_PS1_PATH": str(ps1_path)},
         timeout=30,
     )
     assert proc.returncode == 0, f"Erro de sintaxe em build_exe.ps1: {proc.stderr}\n{proc.stdout}"
@@ -91,7 +93,7 @@ def test_version_synchronized_across_metadata_files() -> None:
     main_text = (ROOT / "src" / "macker" / "main.py").read_text(encoding="utf-8")
     arch_path = ROOT / "Architecture.md"
 
-    assert init_version == "3.4.2"
+    assert init_version == "3.4.3"
     assert pyproject_version == init_version
     parts = init_version.split(".")
     tuple_str = f"({parts[0]}, {parts[1]}, {parts[2]}, 0)"

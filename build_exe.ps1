@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Compila o Macker v3.0.0: executável local (app\Macker.exe), Instalador nativo
+    Compila o Macker: executável local (app\Macker.exe), Instalador nativo
     Inno Setup 6 (-Installer), pacote Portátil autocontido (-Portable) ou ambos (-ReleaseAll).
 
 .EXAMPLE
@@ -75,15 +75,15 @@ function Get-SynchronizedVersion {
         throw "Não foi possível ler __version__ em src\macker\__init__.py."
     }
 
-    $pyProjectVer = (& $PyExe -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path(r'$PyProjectPath').read_text(encoding='utf-8'))['project']['version'])").Trim()
+    $pyProjectVer = (& $PyExe -c "import sys, tomllib, pathlib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))['project']['version'])" $PyProjectPath).Trim()
     if ($initVer -ne $pyProjectVer) {
         throw "Divergência de versão: src\macker\__init__.py='$initVer' != pyproject.toml='$pyProjectVer'."
     }
 
-    if ($initVer -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
-        throw "Formato de versão inválido: '$initVer'. Esperado X.Y.Z ou X.Y.Z.W."
+    if ($initVer -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+        throw "Formato de versão inválido: '$initVer'. Esperado SemVer X.Y.Z (com pré-release opcional -rc.N)."
     }
-    $v4Part = if ($Matches[4]) { $Matches[4] } else { "0" }
+    $v4Part = "0"
     $version4 = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$v4Part"
     $expectedTuple = "$($Matches[1]), $($Matches[2]), $($Matches[3]), $v4Part"
 
@@ -181,9 +181,11 @@ function Invoke-MacroConsolidation {
     New-Item -ItemType Directory -Path $TargetMacrosDir -Force | Out-Null
     $initMarker = Join-Path $TargetMacrosDir ".macker_initialized"
     $hasInitialized = (Test-Path $initMarker) -or [bool](
-        Get-ChildItem -Path $TargetMacrosDir -Filter "*.macker.json" -File -ErrorAction SilentlyContinue
-    ) -or [bool](
-        Get-ChildItem -Path $TargetMacrosDir -Filter "*.macker" -File -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $TargetMacrosDir -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $ln = $_.Name.ToLower()
+                $ln.EndsWith(".macker.json") -or $ln.EndsWith(".macker")
+            } | Select-Object -First 1
     )
 
     $macroSources = @(
@@ -210,15 +212,22 @@ function Invoke-MacroConsolidation {
                 continue
             }
             if (-not (Test-Path $srcDir)) { continue }
-            foreach ($pattern in @("*.macker.json", "*.macker")) {
-                Get-ChildItem -Path $srcDir -Filter $pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
-                    $destFile = Join-Path $TargetMacrosDir $_.Name
+            Get-ChildItem -Path $srcDir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $ln = $_.Name.ToLower()
+                    $ln.EndsWith(".macker.json") -or $ln.EndsWith(".macker")
+                } | ForEach-Object {
+                    $relPath = $_.FullName.Substring($srcFull.Length).TrimStart('\', '/')
+                    $destFile = Join-Path $TargetMacrosDir $relPath
+                    $destParent = Split-Path -Parent $destFile
+                    if ($destParent -and -not (Test-Path $destParent)) {
+                        New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+                    }
                     if (-not (Test-Path $destFile)) {
                         Copy-Item -Path $_.FullName -Destination $destFile -Force
                         $consolidated++
                     }
                 }
-            }
         } catch {
             # Ignora pastas sem permissão de leitura no sandbox
         }
@@ -257,6 +266,7 @@ function Assert-NoPersonalMacrosInStage {
                 $n.EndsWith(".macker.json") -or
                 $n.EndsWith(".macker") -or
                 $n -eq "config.json" -or
+                $n -eq "library_meta.json" -or
                 $n.EndsWith(".log") -or
                 $n -eq ".macker_initialized"
             }
@@ -401,6 +411,106 @@ function Invoke-PyInstallerBuild {
     }
 }
 
+function Invoke-NuitkaBuild {
+    param(
+        [bool]$AsOneFile,
+        [string]$OutputDistDir
+    )
+
+    New-Item -ItemType Directory -Path $OutputDistDir -Force | Out-Null
+    $env:PYTHONPATH = Join-Path $ProjectRoot "src"
+    $NuitkaOutDir = Join-Path $BuildRoot "nuitka_work"
+    New-Item -ItemType Directory -Path $NuitkaOutDir -Force | Out-Null
+
+    $nuitkaArgs = @(
+        "-m", "nuitka",
+        "--standalone",
+        "--windows-console-mode=disable",
+        "--enable-plugin=pyside6",
+        "--include-qt-plugins=platforms,styles,imageformats",
+        "--windows-icon-from-ico=$IconPath",
+        "--include-data-file=$IconPath=assets/macker.ico",
+        "--include-data-file=$DocIconPath=assets/macker_doc.ico",
+        "--product-name=Macker",
+        "--file-description=Macker - Macro Recorder & Auto Clicker",
+        "--file-version=$Version4",
+        "--product-version=$Version4",
+        "--output-dir=$NuitkaOutDir",
+        "--output-filename=Macker.exe",
+        "--include-package=macker",
+        "--nofollow-import-to=PySide6.QtWebEngineCore",
+        "--nofollow-import-to=PySide6.QtWebEngineWidgets",
+        "--nofollow-import-to=PySide6.QtWebEngineQuick",
+        "--nofollow-import-to=PySide6.QtPdf",
+        "--nofollow-import-to=PySide6.QtPdfWidgets",
+        "--nofollow-import-to=PySide6.Qt3DCore",
+        "--nofollow-import-to=PySide6.Qt3DRender",
+        "--nofollow-import-to=PySide6.QtMultimedia",
+        "--nofollow-import-to=PySide6.QtMultimediaWidgets",
+        "--nofollow-import-to=PySide6.QtQuick",
+        "--nofollow-import-to=PySide6.QtQml",
+        "--nofollow-import-to=PySide6.QtCharts",
+        "--nofollow-import-to=PySide6.QtSql",
+        "--nofollow-import-to=PySide6.QtNetwork",
+        "--nofollow-import-to=PySide6.QtSvg",
+        "--nofollow-import-to=PySide6.QtOpenGL",
+        "--nofollow-import-to=PySide6.QtOpenGLWidgets",
+        "--nofollow-import-to=tkinter",
+        "--nofollow-import-to=unittest",
+        "--nofollow-import-to=pydoc",
+        "--nofollow-import-to=doctest",
+        "--nofollow-import-to=pytest",
+        "--nofollow-import-to=mypy",
+        "--nofollow-import-to=ruff",
+        "--nofollow-import-to=xmlrpc",
+        "--nofollow-import-to=http.server"
+    )
+    if ($AsOneFile) {
+        $nuitkaArgs += "--onefile"
+    }
+    $nuitkaArgs += (Join-Path $ProjectRoot "src\macker\main.py")
+
+    & $Python @nuitkaArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Nuitka falhou com código $LASTEXITCODE"
+    }
+
+    if ($AsOneFile) {
+        $built = Join-Path $NuitkaOutDir "Macker.exe"
+        if (-not (Test-Path $built)) {
+            throw "Executável não encontrado após Nuitka: $built"
+        }
+        Copy-Item -Path $built -Destination (Join-Path $OutputDistDir "Macker.exe") -Force
+    } else {
+        $nuitkaDist = Get-ChildItem -Path $NuitkaOutDir -Directory -Filter "*.dist" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $nuitkaDist) {
+            throw "Diretório .dist do Nuitka não encontrado em $NuitkaOutDir"
+        }
+        $targetDir = Join-Path $OutputDistDir "Macker"
+        if (Test-Path $targetDir) {
+            Remove-Item -Path $targetDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        foreach ($entry in (Get-ChildItem -Path $nuitkaDist.FullName -Force)) {
+            Copy-Item -Path $entry.FullName -Destination $targetDir -Recurse -Force
+        }
+    }
+}
+
+function Invoke-AppBundleBuild {
+    param(
+        [string]$BuildMode,
+        [bool]$AsOneFile,
+        [string]$OutputDistDir
+    )
+
+    if ($BuildMode -eq "nuitka") {
+        Invoke-NuitkaBuild -AsOneFile $AsOneFile -OutputDistDir $OutputDistDir
+    } else {
+        Invoke-PyInstallerBuild -AsOneFile $AsOneFile -OutputDistDir $OutputDistDir
+    }
+}
+
 Push-Location $ProjectRoot
 $MacrosBackup = $null
 $ReleaseStage = $null
@@ -441,12 +551,12 @@ try {
     if ($Installer -or $Portable) {
         if ($Installer) {
             $IsccPath = Find-InnoSetupCompiler
-            Write-Host "Compilando bundle --onedir limpo para o Instalador v$Version..." -ForegroundColor Cyan
+            Write-Host "Compilando bundle --onedir limpo ($Mode) para o Instalador v$Version..." -ForegroundColor Cyan
             $OneDirOut = Join-Path $BuildRoot "dist_onedir"
             if (Test-Path $OneDirOut) {
                 Remove-Item -Path $OneDirOut -Recurse -Force
             }
-            Invoke-PyInstallerBuild -AsOneFile $false -OutputDistDir $OneDirOut
+            Invoke-AppBundleBuild -BuildMode $Mode -AsOneFile $false -OutputDistDir $OneDirOut
             $OneDirBundle = Join-Path $OneDirOut "Macker"
             if (-not (Test-Path (Join-Path $OneDirBundle "Macker.exe"))) {
                 throw "Bundle --onedir não encontrado em $OneDirBundle"
@@ -482,8 +592,8 @@ try {
         }
 
         if ($Portable) {
-            Write-Host "Compilando executável --onefile para app\Macker.exe e pacote Portátil v$Version..." -ForegroundColor Cyan
-            Invoke-PyInstallerBuild -AsOneFile $true -OutputDistDir $DistDir
+            Write-Host "Compilando executável --onefile ($Mode) para app\Macker.exe e pacote Portátil v$Version..." -ForegroundColor Cyan
+            Invoke-AppBundleBuild -BuildMode $Mode -AsOneFile $true -OutputDistDir $DistDir
             $BuiltExe = Join-Path $DistDir "Macker.exe"
             if (-not (Test-Path $BuiltExe)) {
                 throw "Executável não encontrado após PyInstaller: $BuiltExe"

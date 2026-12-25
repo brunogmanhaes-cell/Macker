@@ -44,7 +44,7 @@ standard library (no `PyYAML` required):
 | Field | Value | Source |
 | :--- | :--- | :--- |
 | `PackageIdentifier` | `Macker.Macker` | WinGet convention |
-| `ProductCode` | `{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}_is1` | `AppId` in `installer/macker.iss` |
+| `ProductCode` | `{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}}_is1` | `AppId` in `installer/macker.iss` |
 | `InstallerType` | `inno` | `installer/macker.iss` |
 | `Scope` | `user` (`/CURRENTUSER`), `machine` (`/ALLUSERS`) | `PrivilegesRequired=lowest` + `dialog` |
 | `License` | `GPL-3.0` | `LICENSE` |

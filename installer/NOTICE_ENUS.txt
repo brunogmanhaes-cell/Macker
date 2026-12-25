@@ -1,0 +1,19 @@
+﻿Macker — Macro Recorder & Auto Clicker for Windows
+===================================================
+
+Thank you for installing Macker!
+
+1. Where your macros and settings are stored:
+   In Installed Mode, your macros (.macker / .macker.json), settings, and logs
+   are saved in %APPDATA%\Macker\ — preserved across upgrades and even when
+   running Macker elevated as Administrator (UAC).
+
+2. File associations:
+   - .macker files open directly in Macker with a double-click.
+   - The "Open with Macker" context menu entry for .json files never changes
+     your default Windows editor.
+
+3. Responsible use:
+   Macker operates exclusively in user-mode through the legitimate Windows
+   SendInput API, without injecting DLLs or reading/modifying other processes'
+   memory. Always respect the Terms of Service and rules of your apps/games.

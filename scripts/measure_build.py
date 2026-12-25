@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
 _DEFAULT_TIMEOUT_S = 20.0
 _BYTES_PER_MB = 1024.0 * 1024.0
+_SETUP_VER_RE = re.compile(r"^macker-setup-v(\d+)\.(\d+)\.(\d+)-win64\.exe$", re.IGNORECASE)
+_PORTABLE_VER_RE = re.compile(r"^macker-portable-v(\d+)\.(\d+)\.(\d+)-win64\.zip$", re.IGNORECASE)
 
 
 def measure_dir_size_bytes(path: Path) -> int:
@@ -46,45 +50,111 @@ def _bytes_to_mb(size_bytes: int) -> float:
     return round(float(max(0, size_bytes)) / _BYTES_PER_MB, 2)
 
 
-def _discover_dist_artifacts(dist_dir: Path) -> dict[str, dict[str, Any]]:
+def _read_pyproject_version() -> str | None:
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        ver = str(data.get("project", {}).get("version", "")).strip()
+        return ver or None
+    except (OSError, ValueError):
+        return None
+
+
+def _pick_best_versioned_artifact(
+    candidates: list[tuple[tuple[int, int, int], str, Path]],
+    preferred_version: str | None,
+) -> Path | None:
+    if not candidates:
+        return None
+    if preferred_version:
+        pref = preferred_version.lstrip("vV")
+        for _ver_tuple, ver_str, path in candidates:
+            if ver_str == pref:
+                return path
+    candidates.sort(key=lambda item: (item[0], item[2].name.lower()))
+    return candidates[-1][2]
+
+
+def _discover_dist_artifacts(
+    dist_dir: Path,
+    *,
+    preferred_version: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Coleta tamanhos de pastas e pacotes de release encontrados em `dist_dir`."""
     artifacts: dict[str, dict[str, Any]] = {}
     if not dist_dir.exists():
         return artifacts
 
+    if preferred_version is None:
+        preferred_version = _read_pyproject_version()
+
+    selected_bytes = 0
     onedir = dist_dir / "Macker"
     if onedir.is_dir():
         size_b = measure_dir_size_bytes(onedir)
+        selected_bytes += size_b
         artifacts["onedir"] = {
             "path": str(onedir),
             "bytes": size_b,
             "mb": _bytes_to_mb(size_b),
         }
 
+    setup_candidates: list[tuple[tuple[int, int, int], str, Path]] = []
+    setup_fallback: list[Path] = []
+    portable_candidates: list[tuple[tuple[int, int, int], str, Path]] = []
+    portable_fallback: list[Path] = []
+
     for entry in sorted(dist_dir.iterdir()):
         if not entry.is_file():
             continue
         lname = entry.name.lower()
-        if lname.startswith("macker-setup-") and lname.endswith(".exe"):
-            size_b = measure_dir_size_bytes(entry)
-            artifacts["setup_exe"] = {
-                "path": str(entry),
-                "bytes": size_b,
-                "mb": _bytes_to_mb(size_b),
-            }
-        elif lname.startswith("macker-portable-") and lname.endswith(".zip"):
-            size_b = measure_dir_size_bytes(entry)
-            artifacts["portable_zip"] = {
-                "path": str(entry),
-                "bytes": size_b,
-                "mb": _bytes_to_mb(size_b),
-            }
+        m_setup = _SETUP_VER_RE.match(entry.name)
+        if m_setup is not None:
+            tup = (int(m_setup.group(1)), int(m_setup.group(2)), int(m_setup.group(3)))
+            setup_candidates.append((tup, f"{tup[0]}.{tup[1]}.{tup[2]}", entry))
+        elif lname.startswith("macker-setup-") and lname.endswith(".exe"):
+            setup_fallback.append(entry)
 
-    total_b = measure_dir_size_bytes(dist_dir)
+        m_port = _PORTABLE_VER_RE.match(entry.name)
+        if m_port is not None:
+            tup = (int(m_port.group(1)), int(m_port.group(2)), int(m_port.group(3)))
+            portable_candidates.append((tup, f"{tup[0]}.{tup[1]}.{tup[2]}", entry))
+        elif lname.startswith("macker-portable-") and lname.endswith(".zip"):
+            portable_fallback.append(entry)
+
+    setup_pick = _pick_best_versioned_artifact(setup_candidates, preferred_version)
+    if setup_pick is None and setup_fallback:
+        setup_pick = setup_fallback[-1]
+    if setup_pick is not None:
+        size_b = measure_dir_size_bytes(setup_pick)
+        selected_bytes += size_b
+        artifacts["setup_exe"] = {
+            "path": str(setup_pick),
+            "bytes": size_b,
+            "mb": _bytes_to_mb(size_b),
+        }
+
+    portable_pick = _pick_best_versioned_artifact(portable_candidates, preferred_version)
+    if portable_pick is None and portable_fallback:
+        portable_pick = portable_fallback[-1]
+    if portable_pick is not None:
+        size_b = measure_dir_size_bytes(portable_pick)
+        selected_bytes += size_b
+        artifacts["portable_zip"] = {
+            "path": str(portable_pick),
+            "bytes": size_b,
+            "mb": _bytes_to_mb(size_b),
+        }
+
+    all_files_b = measure_dir_size_bytes(dist_dir)
     artifacts["dist_total"] = {
         "path": str(dist_dir),
-        "bytes": total_b,
-        "mb": _bytes_to_mb(total_b),
+        "bytes": selected_bytes if selected_bytes > 0 else all_files_b,
+        "mb": _bytes_to_mb(selected_bytes if selected_bytes > 0 else all_files_b),
+        "all_files_bytes": all_files_b,
+        "all_files_mb": _bytes_to_mb(all_files_b),
     }
     return artifacts
 
@@ -120,6 +190,7 @@ def measure_startup_runs(
             out_json = tmp_root / f"run_{idx}.json"
             run_env = env.copy()
             run_env["APPDATA"] = str(tmp_root / f"appdata_{idx}")
+            run_env["MACKER_BENCHMARK_DATA_DIR"] = str(tmp_root / f"bench_data_{idx}")
             proc = subprocess.run(
                 [*cmd, "--benchmark-startup", "--benchmark-output", str(out_json)],
                 capture_output=True,
@@ -224,7 +295,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--exe",
         type=Path,
         default=None,
-        help="Executável alvo (padrão: executa `python -m macker`).",
+        help="Executável alvo (padrão: executa `python -m macker.main`).",
     )
     parser.add_argument(
         "--dist-dir",

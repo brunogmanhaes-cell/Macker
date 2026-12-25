@@ -18,7 +18,7 @@ usando os manifests no esquema WinGet **`1.6.0`**.
 
 > **Observação sobre metadados:** os manifests gerados mantêm sincronia estrita
 > com [installer/macker.iss](../installer/macker.iss) (`AppId` →
-> `ProductCode: '{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}_is1'`,
+> `ProductCode: '{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}}_is1'`,
 > `InstallerType: inno`, escopos `user` `/CURRENTUSER` e `machine` `/ALLUSERS`)
 > e com [LICENSE](../LICENSE) (`GPL-3.0`).
 

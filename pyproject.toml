@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "macker"
-version = "3.4.2"
+version = "3.4.3"
 description = "Macro Recorder e Auto Clicker nativo para Windows em Python com PySide6 e Win32 ctypes."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -36,7 +36,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py311"
-src = ["src", "tests"]
+src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F"]

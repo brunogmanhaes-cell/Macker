@@ -11,6 +11,10 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -34,6 +38,7 @@ jobs:
           .\.venv\Scripts\pip.exe install -e ".[dev]"
 
       - name: Verify tag and version parity
+        id: version_check
         shell: pwsh
         env:
           GITHUB_REF: ${{ github.ref }}
@@ -41,12 +46,13 @@ jobs:
         run: |
           @'
           import os
-          import re
+          import sys
           import tomllib
           from pathlib import Path
-          import sys
+
           sys.path.insert(0, "src")
           import macker
+          from macker.core.updater import parse_semver
 
           init_ver = str(macker.__version__)
           pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
@@ -55,10 +61,12 @@ jobs:
           iss_text = Path("installer/macker.iss").read_bytes().decode("utf-8-sig")
 
           assert pyproject_ver == init_ver, f"pyproject.toml ({pyproject_ver}) != __version__ ({init_ver})"
-          parts = init_ver.split(".")
-          assert len(parts) == 3, f"Versão inválida: {init_ver}"
-          ver4 = f"{init_ver}.0"
-          tuple_str = f"({parts[0]}, {parts[1]}, {parts[2]}, 0)"
+          parsed = parse_semver(init_ver)
+          assert parsed is not None, f"Versão SemVer inválida: {init_ver}"
+          major, minor, patch, pre = parsed
+          is_prerelease = pre is not None
+          ver4 = f"{major}.{minor}.{patch}.0"
+          tuple_str = f"({major}, {minor}, {patch}, 0)"
           assert f"filevers={tuple_str}" in vi_text, "filevers divergente em version_info.txt"
           assert f"prodvers={tuple_str}" in vi_text, "prodvers divergente em version_info.txt"
           assert f'StringStruct("FileVersion", "{ver4}")' in vi_text, "FileVersion divergente"
@@ -70,11 +78,17 @@ jobs:
           if tag:
               expected_tag = f"v{init_ver}"
               assert tag == expected_tag, f"Tag ({tag}) != versão esperada ({expected_tag})"
-          print(f"Version parity OK: {init_ver} (tag={tag or 'none'})")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT", "")
+          if gh_out:
+              with Path(gh_out).open("a", encoding="utf-8") as fh:
+                  fh.write(f"version={init_ver}\n")
+                  fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+          print(f"Version parity OK: {init_ver} (tag={tag or 'none'}, prerelease={is_prerelease})")
           '@ | .\.venv\Scripts\python.exe -
 
       - name: Lint with ruff
-        run: .\.venv\Scripts\ruff.exe check src tests
+        run: .\.venv\Scripts\ruff.exe check src tests scripts
 
       - name: Type check with mypy
         run: .\.venv\Scripts\mypy.exe src
@@ -145,14 +159,29 @@ jobs:
                   assert not low.endswith(".macker"), f"Macro pessoal vazou no ZIP: {n}"
                   assert not low.endswith(".macker.json"), f"Macro pessoal vazou no ZIP: {n}"
                   assert low != "config.json", f"config.json vazou no ZIP: {n}"
+                  assert low != "library_meta.json", f"library_meta.json vazou no ZIP: {n}"
                   assert not low.endswith(".log"), f"Log vazou no ZIP: {n}"
                   assert low != ".macker_initialized", f"Flag pessoal vazou no ZIP: {n}"
           print("Portable ZIP audit OK")
 
-          qt_net = list(Path("build/dist_onedir/Macker").rglob("Qt6Network.dll"))
+          onedir_dir = Path("build/dist_onedir/Macker")
+          assert onedir_dir.is_dir(), f"Diretório esperado não encontrado: {onedir_dir}"
+          qt_net = list(onedir_dir.rglob("Qt6Network.dll"))
           assert not qt_net, f"Qt6Network.dll não deveria existir no bundle: {qt_net}"
           print("Qt6Network.dll exclusion OK")
           '@ | .\.venv\Scripts\python.exe -
+
+      - name: Validate WinGet manifests
+        if: steps.version_check.outputs.is_prerelease != 'true'
+        shell: pwsh
+        env:
+          PKG_VER: ${{ steps.version_check.outputs.version }}
+        run: |
+          .\.venv\Scripts\python.exe scripts\generate_winget_manifests.py `
+            --version "$env:PKG_VER" `
+            --sha256-file "dist\Macker-Setup-v$env:PKG_VER-win64.exe.sha256" `
+            --output-dir build\winget_check `
+            --validate
 
       - name: Generate release notes from CHANGELOG and SHA-256
         id: release_meta
@@ -160,19 +189,55 @@ jobs:
         shell: pwsh
         env:
           GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ steps.version_check.outputs.is_prerelease }}
         run: |
           @'
+          import json
           import os
           import re
           import subprocess
           import sys
+          import urllib.request
           from pathlib import Path
 
           sys.path.insert(0, "src")
           import macker
+          from macker.core.updater import is_newer_version
 
           ver = str(macker.__version__)
           tag = os.environ.get("GITHUB_REF", "").removeprefix("refs/tags/").strip() or f"v{ver}"
+          is_prerelease = os.environ.get("IS_PRERELEASE", "false").lower() == "true"
+          make_latest = not is_prerelease
+          if make_latest:
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              if repo:
+                  try:
+                      req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/releases?per_page=30",
+                          headers={
+                              "Accept": "application/vnd.github+json",
+                              "User-Agent": f"MackerRelease/{ver}",
+                              **(
+                                  {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"}
+                                  if os.environ.get("GITHUB_TOKEN")
+                                  else {}
+                              ),
+                          },
+                      )
+                      with urllib.request.urlopen(req, timeout=10) as resp:
+                          rels = json.loads(resp.read().decode("utf-8"))
+                      for rel in rels:
+                          if rel.get("draft") or rel.get("prerelease"):
+                              continue
+                          existing_tag = str(rel.get("tag_name", "")).strip()
+                          if existing_tag and is_newer_version(tag, existing_tag):
+                              make_latest = False
+                              break
+                  except Exception:
+                      pass
+
           release_title = f"Macker {tag}"
           try:
               subject = subprocess.check_output(
@@ -191,7 +256,9 @@ jobs:
           if gh_out:
               with Path(gh_out).open("a", encoding="utf-8") as out_fh:
                   out_fh.write(f"release_title={release_title}\n")
-          print(f"Release title: {release_title}")
+                  out_fh.write(f"prerelease={'true' if is_prerelease else 'false'}\n")
+                  out_fh.write(f"make_latest={'true' if make_latest else 'false'}\n")
+          print(f"Release title: {release_title} (prerelease={is_prerelease}, make_latest={make_latest})")
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           pattern = re.compile(
@@ -239,6 +306,8 @@ jobs:
           name: ${{ steps.release_meta.outputs.release_title }}
           body_path: build/release_notes.md
           generate_release_notes: false
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}
           files: |
             dist/Macker-Setup-v*-win64.exe
             dist/Macker-Setup-v*-win64.exe.sha256

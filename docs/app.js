@@ -15,6 +15,8 @@
     "pt-BR": {
       "meta.title": "Macker — Macro Recorder & Auto Clicker Nativo para Windows",
       "skip.content": "Pular para o conteúdo principal",
+      "brand.logo.alt": "Logotipo do Macker",
+      "nav.main.aria": "Navegação principal",
       "nav.features": "Recursos",
       "nav.timeline": "Timeline",
       "nav.comparison": "Comparativo",
@@ -121,7 +123,7 @@
       "s8.b6.label": "Escala 10.000 eventos — Timeline UI",
       "s8.b6.sub": "set_items + repaint (offscreen)",
       "s8.link": "Ver scripts/benchmark.py no GitHub",
-      "s8.note": "Valores marcados como — aguardam a publicação da execução completa (sem --quick) da release v3.4.0.",
+      "s8.note": "Resultados obtidos com execução completa (sem --quick) no ambiente de referência. Rode localmente para comparar no seu hardware.",
       "s9.eyebrow": "Galeria",
       "s9.title": "Prévia da interface",
       "s9.desc": "Mockups vetoriais leves na paleta Grafite Escuro prontos para substituição por capturas reais em 1280×720.",
@@ -142,6 +144,8 @@
     "en-US": {
       "meta.title": "Macker — Native Macro Recorder & Auto Clicker for Windows",
       "skip.content": "Skip to main content",
+      "brand.logo.alt": "Macker logo",
+      "nav.main.aria": "Main navigation",
       "nav.features": "Features",
       "nav.timeline": "Timeline",
       "nav.comparison": "Comparison",
@@ -248,7 +252,7 @@
       "s8.b6.label": "10,000 events — Timeline UI",
       "s8.b6.sub": "set_items + repaint (offscreen)",
       "s8.link": "View scripts/benchmark.py on GitHub",
-      "s8.note": "Values shown as — await publication of the full (non---quick) v3.4.0 benchmark run.",
+      "s8.note": "Results measured from a full (non-quick) run on the reference environment. Run locally to compare on your hardware.",
       "s9.eyebrow": "Gallery",
       "s9.title": "Interface preview",
       "s9.desc": "Lightweight Graphite Dark vector mockups ready to be swapped with real 1280×720 screenshots.",
@@ -289,7 +293,10 @@
   }
 
   function isSafeGithubUrl(url) {
-    return typeof url === "string" && url.startsWith("https://github.com/");
+    return (
+      typeof url === "string" &&
+      url.startsWith("https://github.com/brunogmanhaes-cell/Macker/")
+    );
   }
 
   function formatBytesMb(bytes) {
@@ -325,6 +332,15 @@
       var altKey = img.getAttribute("data-i18n-alt");
       if (altKey && dict[altKey]) {
         img.setAttribute("alt", dict[altKey]);
+      }
+    }
+
+    var ariaNodes = document.querySelectorAll("[data-i18n-aria-label]");
+    for (var a = 0; a < ariaNodes.length; a += 1) {
+      var ariaEl = ariaNodes[a];
+      var ariaKey = ariaEl.getAttribute("data-i18n-aria-label");
+      if (ariaKey && dict[ariaKey]) {
+        ariaEl.setAttribute("aria-label", dict[ariaKey]);
       }
     }
 
@@ -377,7 +393,10 @@
       setupLink.href = setupAsset.browser_download_url;
       if (setupMeta) {
         var setupSize = formatBytesMb(setupAsset.size);
-        setupMeta.textContent = tag ? (setupSize ? tag + " · " + setupSize : tag) : setupSize;
+        var setupText = tag ? (setupSize ? tag + " · " + setupSize : tag) : setupSize;
+        if (setupText) {
+          setupMeta.textContent = setupText;
+        }
       }
     } else if (setupLink) {
       setupLink.href = releaseUrl;
@@ -389,10 +408,26 @@
       portableLink.href = portableAsset.browser_download_url;
       if (portableMeta) {
         var portableSize = formatBytesMb(portableAsset.size);
-        portableMeta.textContent = tag ? (portableSize ? tag + " · " + portableSize : tag) : portableSize;
+        var portableText = tag ? (portableSize ? tag + " · " + portableSize : tag) : portableSize;
+        if (portableText) {
+          portableMeta.textContent = portableText;
+        }
       }
     } else if (portableLink) {
       portableLink.href = releaseUrl;
+    }
+
+    var shaCmd = document.getElementById("sha256-cmd");
+    if (shaCmd) {
+      var targetFileName =
+        setupAsset && typeof setupAsset.name === "string" && setupAsset.name
+          ? setupAsset.name
+          : /^v\d/.test(tag)
+            ? "Macker-Setup-" + tag + "-win64.exe"
+            : "";
+      if (targetFileName) {
+        shaCmd.textContent = "Get-FileHash -Algorithm SHA256 .\\" + targetFileName;
+      }
     }
 
     var statusEl = document.getElementById("release-status");

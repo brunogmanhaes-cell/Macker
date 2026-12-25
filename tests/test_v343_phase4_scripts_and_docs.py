@@ -1,0 +1,96 @@
+"""Testes de regressão da Fase 4 (v3.4.3): measure_build SemVer, isolamento benchmark e docs/."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from macker.core.app_paths import get_default_macros_dir_for_mode, get_user_data_dir
+from macker.core.library import clear_default_macros_dir_cache, get_default_macros_dir
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_measure_build() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "measure_build_v343", ROOT / "scripts" / "measure_build.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_measure_build_sorts_semver_numerically_and_isolates_benchmark_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mb = _load_measure_build()
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "Macker-Setup-v3.4.0-win64.exe").write_bytes(b"0" * 10)
+    (dist / "Macker-Setup-v3.10.0-win64.exe").write_bytes(b"1" * 20)
+    (dist / "Macker-Portable-v3.4.0-win64.zip").write_bytes(b"2" * 30)
+    (dist / "Macker-Portable-v3.10.0-win64.zip").write_bytes(b"3" * 40)
+
+    artifacts = mb._discover_dist_artifacts(dist, preferred_version="9.9.9")
+    assert Path(artifacts["setup_exe"]["path"]).name == "Macker-Setup-v3.10.0-win64.exe"
+    assert artifacts["setup_exe"]["bytes"] == 20
+    assert Path(artifacts["portable_zip"]["path"]).name == "Macker-Portable-v3.10.0-win64.zip"
+    assert artifacts["portable_zip"]["bytes"] == 40
+    assert artifacts["dist_total"]["bytes"] == 60
+    assert artifacts["dist_total"]["all_files_bytes"] == 100
+
+    # Help deve apontar para python -m macker.main
+    help_text = " ".join(mb._build_parser().format_help().split())
+    assert "python -m macker.main" in help_text
+
+    # Isolamento via MACKER_BENCHMARK_DATA_DIR
+    iso_dir = tmp_path / "bench_iso"
+    monkeypatch.setenv("MACKER_BENCHMARK_DATA_DIR", str(iso_dir))
+    clear_default_macros_dir_cache()
+    try:
+        assert get_user_data_dir() == iso_dir
+        assert get_default_macros_dir_for_mode() == iso_dir / "macros"
+        assert get_default_macros_dir() == iso_dir / "macros"
+    finally:
+        clear_default_macros_dir_cache()
+
+
+def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist() -> None:
+    html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    js = (ROOT / "docs" / "app.js").read_text(encoding="utf-8")
+
+    # Link de captura aponta para o repositório GitHub (não relativo quebrado no Pages)
+    assert (
+        'href="https://github.com/brunogmanhaes-cell/Macker/blob/main/docs/MEDIA_CAPTURE_GUIDE.md"'
+        in html
+    )
+    assert 'href="./MEDIA_CAPTURE_GUIDE.md"' not in html
+
+    # Nota de benchmark limpa (sem typo "non---quick" e sem "Valores marcados como —")
+    assert "non---quick" not in js
+    assert "Valores marcados como —" not in html
+    assert "Valores marcados como —" not in js
+
+    # i18n de alt do logotipo e aria-label do nav
+    assert 'data-i18n-alt="brand.logo.alt"' in html
+    assert 'data-i18n-aria-label="nav.main.aria"' in html
+    assert "data-i18n-aria-label" in js
+    pt_block = js.split('"pt-BR": {', 1)[1].split('"en-US": {', 1)[0]
+    en_block = js.split('"en-US": {', 1)[1].split("};", 1)[0]
+    for key in ("brand.logo.alt", "nav.main.aria"):
+        assert f'"{key}"' in pt_block
+        assert f'"{key}"' in en_block
+
+    # Allowlist estrita do repositório e atualização dinâmica do comando Get-FileHash
+    assert 'startsWith("https://github.com/brunogmanhaes-cell/Macker/")' in js
+    assert 'id="sha256-cmd"' in html
+    assert 'getElementById("sha256-cmd")' in js
+    # Não sobrescreve metadata com string vazia
+    assert "if (setupText)" in js or "if (setupMetaText)" in js

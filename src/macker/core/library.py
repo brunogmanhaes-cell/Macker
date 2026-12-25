@@ -13,6 +13,7 @@ from macker.core.app_paths import (
     RuntimeMode,
     detect_runtime_mode,
     get_app_base_dir as _app_paths_get_app_base_dir,
+    get_benchmark_data_dir,
     get_default_macros_dir_for_mode,
     get_roaming_data_dir,
     is_dir_writable,
@@ -80,6 +81,9 @@ def clear_default_macros_dir_cache() -> None:
 def get_default_macros_dir() -> Path:
     """Resolve a pasta padrão de macros conforme o modo (Instalado/Portátil/Dev)."""
     global _DEFAULT_MACROS_DIR_CACHE
+    bench_dir = get_benchmark_data_dir()
+    if bench_dir is not None:
+        return bench_dir / "macros"
     base = get_app_base_dir()
     legacy = get_legacy_macros_dir()
     mode = detect_runtime_mode(base)

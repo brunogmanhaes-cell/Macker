@@ -29,7 +29,7 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check src tests
+        run: ruff check src tests scripts
 
       - name: Type check with mypy
         run: mypy src
@@ -41,7 +41,7 @@ jobs:
         run: |
           $tmpIco = Join-Path $env:RUNNER_TEMP "macker_ci_test.ico"
           python scripts/generate_assets.py --output "$tmpIco"
-          python -c "from pathlib import Path; data = Path(r'$tmpIco').read_bytes(); assert data[:4] == b'\x00\x00\x01\x00' and len(data) > 1000; ref = Path('assets/macker.ico').read_bytes(); assert ref[:4] == b'\x00\x00\x01\x00'"
+          python -c "import sys; from pathlib import Path; data = Path(sys.argv[1]).read_bytes(); assert data[:4] == b'\x00\x00\x01\x00' and len(data) > 1000; ref = Path('assets/macker.ico').read_bytes(); assert ref[:4] == b'\x00\x00\x01\x00'" "$tmpIco"
 
       - name: Run pytest
         env:

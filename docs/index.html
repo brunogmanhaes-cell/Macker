@@ -16,11 +16,11 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#hero">
-        <img src="./assets/macker-logo.svg" alt="Logotipo do Macker" width="32" height="32">
+        <img src="./assets/macker-logo.svg" alt="Logotipo do Macker" data-i18n-alt="brand.logo.alt" width="32" height="32">
         <span>Macker</span>
       </a>
 
-      <nav class="site-nav" aria-label="Navegação principal">
+      <nav class="site-nav" aria-label="Navegação principal" data-i18n-aria-label="nav.main.aria">
         <a href="#simultaneous-keys" data-i18n="nav.features">Recursos</a>
         <a href="#timeline-themes" data-i18n="nav.timeline">Timeline</a>
         <a href="#comparison" data-i18n="nav.comparison">Comparativo</a>
@@ -300,7 +300,7 @@
         </div>
 
         <pre class="code-block"><code>.\.venv\Scripts\python.exe scripts\benchmark.py</code></pre>
-        <p class="release-note" data-i18n="s8.note">Valores marcados como — aguardam a publicação da execução completa (sem --quick) da release v3.4.0.</p>
+        <p class="release-note" data-i18n="s8.note">Resultados obtidos com execução completa (sem --quick) no ambiente de referência. Rode localmente para comparar no seu hardware.</p>
         <p><a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/scripts/benchmark.py" data-i18n="s8.link">Ver scripts/benchmark.py no GitHub</a></p>
       </div>
     </section>
@@ -329,7 +329,7 @@
           </figure>
         </div>
 
-        <p class="release-note"><a href="./MEDIA_CAPTURE_GUIDE.md" data-i18n="s9.guide">Ver guia de captura de screenshots e GIFs (1280×720)</a></p>
+        <p class="release-note"><a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/docs/MEDIA_CAPTURE_GUIDE.md" data-i18n="s9.guide">Ver guia de captura de screenshots e GIFs (1280×720)</a></p>
       </div>
     </section>
 
@@ -341,7 +341,7 @@
           <h2 data-i18n="s10.title">100% desenvolvido com IA, auditado e aberto</h2>
           <p data-i18n="s10.body">Este projeto foi escrito 100% com IA sob direção arquitetural humana, acompanhado de auditoria técnica independente, suíte automatizada de testes (pytest), checagem estática (ruff + mypy), integração contínua no GitHub Actions e código-fonte totalmente aberto sob a licença GPL-3.0.</p>
           <p data-i18n="s10.sha">Verifique sempre o hash SHA-256 do instalador ou pacote portátil baixado:</p>
-          <pre class="code-block"><code>Get-FileHash -Algorithm SHA256 .\Macker-Setup-v3.4.0-win64.exe</code></pre>
+          <pre class="code-block"><code id="sha256-cmd">Get-FileHash -Algorithm SHA256 .\Macker-Setup-v3.4.3-win64.exe</code></pre>
           <div class="links-inline">
             <a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/LICENSE" data-i18n="s10.link.license">Licença GPL-3.0</a>
             <a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/THIRD_PARTY_NOTICES.txt" data-i18n="s10.link.notices">Avisos de Terceiros</a>

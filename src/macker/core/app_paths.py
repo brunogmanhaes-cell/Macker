@@ -13,6 +13,15 @@ RuntimeMode = Literal["installed", "portable", "dev"]
 
 INSTALLED_MANIFEST_NAME = "installed.manifest"
 PORTABLE_FLAG_NAME = "portable.flag"
+BENCHMARK_DATA_DIR_ENV = "MACKER_BENCHMARK_DATA_DIR"
+
+
+def get_benchmark_data_dir() -> Path | None:
+    """Retorna diretório isolado opcional quando ``MACKER_BENCHMARK_DATA_DIR`` está definido."""
+    raw = os.environ.get(BENCHMARK_DATA_DIR_ENV, "").strip()
+    if not raw:
+        return None
+    return Path(raw)
 
 _MODE_LABELS: dict[RuntimeMode, str] = {
     "installed": "Instalado",
@@ -96,6 +105,10 @@ def get_user_data_dir(
     is_frozen: bool | None = None,
 ) -> Path:
     """Retorna o diretório de dados do usuário (config.json, macker.log, cache)."""
+    if base_dir is None:
+        bench_dir = get_benchmark_data_dir()
+        if bench_dir is not None:
+            return bench_dir
     base = get_app_base_dir() if base_dir is None else Path(base_dir)
     if is_self_contained_portable(base, is_frozen=is_frozen):
         portable_data = base / "data"
@@ -112,6 +125,10 @@ def get_default_macros_dir_for_mode(
     writability_checker: Callable[[Path], bool] | None = None,
 ) -> Path:
     """Resolve a pasta padrão de macros garantindo zero split-brain no modo instalado."""
+    if base_dir is None:
+        bench_dir = get_benchmark_data_dir()
+        if bench_dir is not None:
+            return bench_dir / "macros"
     base = get_app_base_dir() if base_dir is None else Path(base_dir)
     roaming_macros = (
         Path(legacy_dir) if legacy_dir is not None else get_roaming_data_dir() / "macros"

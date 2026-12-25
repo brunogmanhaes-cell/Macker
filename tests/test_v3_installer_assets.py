@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import struct
 import subprocess
 from pathlib import Path
@@ -94,7 +95,7 @@ def test_build_exe_v3_switches_syntax_and_qtnetwork_exclusion() -> None:
     ps_cmd = (
         "$errs = $null; "
         "[void][System.Management.Automation.Language.Parser]::ParseFile("
-        f"'{ps1_path}', [ref]$null, [ref]$errs); "
+        "$env:MACKER_PS1_PATH, [ref]$null, [ref]$errs); "
         "if ($errs -and $errs.Count -gt 0) { "
         "$errs | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
     )
@@ -102,6 +103,7 @@ def test_build_exe_v3_switches_syntax_and_qtnetwork_exclusion() -> None:
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
         capture_output=True,
         text=True,
+        env={**os.environ, "MACKER_PS1_PATH": str(ps1_path)},
         timeout=30,
     )
     assert proc.returncode == 0, f"Erro de sintaxe em build_exe.ps1: {proc.stderr}\n{proc.stdout}"

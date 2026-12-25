@@ -2,6 +2,15 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.4.3] — 2026-12-25
+
+### Corrigido
+- **Instalador Nativo (Inno Setup 6) e Licença:** licença `LICENSE` normalizada para ASCII puro (LF, sem BOM), evitando problemas de acentuação no assistente; adicionado `installer/NOTICE_ENUS.txt` vinculado por idioma (`PT-BR` e `EN-US`); adicionados `[CustomMessages]` completos para tarefas, ícones, entradas de registro, execução pós-instalação e diálogo de desinstalação (com aviso claro em modo Administrador); e remoção segura de `installed.manifest` e da pasta `{app}` vazia na desinstalação (`[UninstallDelete]` + `RemoveDir`).
+- **Manifestos WinGet (`1.6.0`):** removido o campo `Commands: - macker` (aplicativo GUI desktop), adicionada validação estrita por bloco de instalador (`Architecture`, `InstallerUrl`, `InstallerSha256`, `DisplayName` e pareamento exato `(Scope, Custom)` entre `/CURRENTUSER` e `/ALLUSERS`) e sincronizado `ProductCode` real gerado pelo Inno Setup 6 (`{8F4C2A9E-7B31-4E6D-A512-9C7D1E4F8301}}_is1`), mantendo upgrades in-place intactos para instalações anteriores.
+- **Script de Build (`build_exe.ps1`) e CI/CD:** consolidação recursiva de macros compatível com Windows PowerShell 5.1 (preservando subpastas e filtros `*.macker.json` / `*.macker`); correção do roteamento de `-Mode nuitka` quando combinado com `-Installer`, `-Portable` ou `-ReleaseAll`; bloqueio de `library_meta.json` no staging e na validação do ZIP portátil; controle de `concurrency`, validação automática de manifestos WinGet, cálculo SemVer de `prerelease`/`make_latest` e uso do título completo da tag anotada em `release.yml`; lint expandido para `scripts/` em `ci.yml`, `release.yml` e `pyproject.toml`; e eliminação de interpolação insegura de caminhos com apóstrofos nos scripts e testes.
+- **Métricas de Build e Isolamento de Benchmarks:** ordenação numérica SemVer em `scripts/measure_build.py` (evitando erro lexicográfico como `v3.4.0 > v3.10.0`), cálculo preciso do total dos artefatos da build selecionada e isolamento opcional via variável `MACKER_BENCHMARK_DATA_DIR` em `app_paths.py` e `library.py`.
+- **Landing Page (`docs/`):** link `MEDIA_CAPTURE_GUIDE.md` apontando para o repositório no GitHub, nota de benchmark atualizada em PT-BR e EN-US, internacionalização de `alt` e `aria-label` da navegação, allowlist estrita de URLs do repositório, atualização dinâmica do comando `Get-FileHash` e preservação dos textos de fallback de download.
+
 ## [3.4.2] — 2026-12-25
 
 ### Corrigido

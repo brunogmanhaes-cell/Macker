@@ -28,13 +28,11 @@ def _load_generator_module() -> ModuleType:
 
 
 def _extract_iss_app_id(iss_path: Path) -> str:
-    content = iss_path.read_text(encoding="utf-8")
+    content = iss_path.read_bytes().decode("utf-8-sig")
     match = re.search(r"^\s*AppId\s*=\s*(.+?)\s*$", content, re.MULTILINE)
     assert match is not None, f"AppId not found in {iss_path}"
     raw_app_id = match.group(1).strip()
-    # Inno Setup escapes literal '{' as '{{' and '}' as '}}' in AppId.
-    if raw_app_id.startswith("{{") and raw_app_id.endswith("}}"):
-        return "{" + raw_app_id[2:-2] + "}"
+    # Inno Setup escapes only literal '{' as '{{' (NOT '}').
     if raw_app_id.startswith("{{"):
         return "{" + raw_app_id[2:]
     return raw_app_id
@@ -154,6 +152,20 @@ def test_winget_validator_rejects_invalid_sha256_mismatched_version_and_wrong_ur
     assert any("LF" in err for err in hygiene_errors)
     assert any("tab" in err.lower() for err in hygiene_errors)
     assert any("License" in err for err in hygiene_errors)
+
+    # Case 5: swapped (Scope, Custom) pair must be rejected
+    bad_pair_dir = tmp_path / "bad_pair"
+    mod.generate_winget_manifests(version, SAMPLE_SHA_UPPER, bad_pair_dir)
+    pair_path = bad_pair_dir / "Macker.Macker.installer.yaml"
+    pair_text = (
+        pair_path.read_text(encoding="utf-8")
+        .replace("Custom: /CURRENTUSER", "Custom: __SWAP__")
+        .replace("Custom: /ALLUSERS", "Custom: /CURRENTUSER")
+        .replace("Custom: __SWAP__", "Custom: /ALLUSERS")
+    )
+    pair_path.write_text(pair_text, encoding="utf-8", newline="\n")
+    pair_errors = mod.validate_winget_manifests(bad_pair_dir, expected_version=version)
+    assert any("Scope" in err or "Custom" in err for err in pair_errors)
 
 
 def test_winget_manifests_utf8_no_bom_lf_no_tabs_and_inno_product_code_matches_iss(

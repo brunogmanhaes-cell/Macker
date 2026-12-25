@@ -273,7 +273,7 @@ def test_docs_js_handles_github_api_403_rate_limit_validates_https_and_avoids_in
     # Asset patterns and strict HTTPS GitHub URL validation
     assert "Macker-Setup-v" in js_text
     assert "Macker-Portable-v" in js_text
-    assert 'startsWith("https://github.com/")' in js_text
+    assert 'startsWith("https://github.com/brunogmanhaes-cell/Macker/")' in js_text
     assert "textContent" in js_text
 
     # Verify both language storage and release caching are guarded by try/catch
