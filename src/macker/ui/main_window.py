@@ -136,6 +136,10 @@ class _SignalBridge(QObject):
     ipc_command_requested = Signal(str, str)
     user_input_triggered = Signal(str, str)
     update_check_finished = Signal(object, bool)
+    autoclicker_hold_start_requested = Signal()
+    autoclicker_hold_stop_requested = Signal()
+    play_hold_start_requested = Signal()
+    play_hold_stop_requested = Signal()
 
 
 class MainWindow(QMainWindow):
@@ -172,6 +176,7 @@ class MainWindow(QMainWindow):
 
         self._countdown_kind: str | None = None
         self._countdown_left = 0
+        self._recording_append_mode = False
         self._visible_windows: list[WindowInfo] = []
         self._library_entries: list[LibraryMacroEntry] = []
         self._pending_target_refresh: bool | None = None
@@ -221,6 +226,10 @@ class MainWindow(QMainWindow):
             on_autoclicker_toggle=self._bridge.autoclicker_toggle_requested.emit,
             on_emergency_stop=self._bridge.emergency_stop_requested.emit,
             is_operation_active=self._is_any_operation_active,
+            on_autoclicker_hold_start=self._bridge.autoclicker_hold_start_requested.emit,
+            on_autoclicker_hold_stop=self._bridge.autoclicker_hold_stop_requested.emit,
+            on_play_hold_start=self._bridge.play_hold_start_requested.emit,
+            on_play_hold_stop=self._bridge.play_hold_stop_requested.emit,
         )
 
         # Timers (debounce de config, polling leve, pulso REC e contagem regressiva)
@@ -499,7 +508,12 @@ class MainWindow(QMainWindow):
             on_key_capture_state_changed=self._on_capture_pause_hotkeys,
             theme=self._theme,
         )
-        self._clicker_tab = AutoClickerTab(theme=self._theme)
+        self._clicker_tab = AutoClickerTab(
+            theme=self._theme,
+            hotkey_manager=self._hotkeys,
+            use_hook_capture=self._enable_hooks,
+            on_key_capture_state_changed=self._on_capture_pause_hotkeys,
+        )
         self._settings_tab = SettingsTab(
             hotkey_manager=self._hotkeys,
             use_hook_capture=self._enable_hooks,
@@ -547,9 +561,16 @@ class MainWindow(QMainWindow):
         self._bridge.ipc_command_requested.connect(self._on_ipc_command)
         self._bridge.user_input_triggered.connect(self._on_user_input_triggered)
         self._bridge.update_check_finished.connect(self._on_update_check_finished)
+        self._bridge.autoclicker_hold_start_requested.connect(self._on_autoclicker_hold_start)
+        self._bridge.autoclicker_hold_stop_requested.connect(self._on_autoclicker_hold_stop)
+        self._bridge.play_hold_start_requested.connect(self._on_play_hold_start)
+        self._bridge.play_hold_stop_requested.connect(self._on_play_hold_stop)
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
+        self._macro_tab.append_record_requested.connect(
+            lambda: self._toggle_recording(append=True)
+        )
         self._macro_tab.play_requested.connect(self._toggle_playback)
         self._macro_tab.new_macro_requested.connect(self._on_new_macro)
         self._macro_tab.open_macro_requested.connect(self._on_open_macro)
@@ -634,6 +655,7 @@ class MainWindow(QMainWindow):
 
     def _switch_page(self, index: int) -> None:
         self._settings_tab.cancel_active_captures()
+        self._clicker_tab.cancel_key_capture()
         self._stack.setCurrentIndex(index)
         self._page_heading.setText(self.PAGE_TITLES[index])
         if index == 0:
@@ -666,6 +688,7 @@ class MainWindow(QMainWindow):
 
     def enter_pip_mode(self, mode: PipMode | None = None) -> None:
         self._settings_tab.cancel_active_captures()
+        self._clicker_tab.cancel_key_capture()
         chosen: PipMode = mode or self._resolve_pip_mode_for_current_tab()
         self._config.pip_last_mode = chosen
         self._pip.set_mode(chosen)
@@ -800,6 +823,10 @@ class MainWindow(QMainWindow):
         self._clicker_tab.set_config(self._config.autoclicker)
         self._clicker_tab.set_presets(self._config.autoclicker_presets)
         self._clicker_tab.set_hotkey_labels(self._config.hotkeys)
+        self._hotkeys.set_autoclicker_activation_mode(
+            self._config.autoclicker.activation_mode
+        )
+        self._clicker_tab._refresh_hold_warning()
 
         self._settings_tab.load_from_config(self._config)
         self._pin_btn.blockSignals(True)
@@ -818,6 +845,9 @@ class MainWindow(QMainWindow):
         name = self._editor.document.name
         dirty_mark = " *" if self._editor.is_dirty else ""
         self.setWindowTitle(f"Macker — {name}{dirty_mark}")
+        self._hotkeys.set_playback_activation_mode(
+            self._editor.document.playback_activation_mode
+        )
 
     def _on_document_changed(self) -> None:
         self._update_window_title()
@@ -1143,6 +1173,12 @@ class MainWindow(QMainWindow):
         )
         self._config.autoclicker = self._clicker_tab.get_config()
         self._config.autoclicker_presets = self._clicker_tab.get_presets()
+        self._hotkeys.set_autoclicker_activation_mode(
+            self._config.autoclicker.activation_mode
+        )
+        self._hotkeys.set_playback_activation_mode(
+            self._editor.document.playback_activation_mode
+        )
         self._save_timer.start()
 
     def _flush_config_to_disk(self) -> None:
@@ -1207,11 +1243,28 @@ class MainWindow(QMainWindow):
             self._hud.hide()
 
     def _on_ui_poll_tick(self) -> None:
+        if self._autoclicker.is_running or self._player.is_playing:
+            skip_ac_vk: int | None = None
+            ac_cfg = self._config.autoclicker
+            ac_trigger = self._config.hotkeys.autoclicker_toggle
+            if (
+                self._autoclicker.is_running
+                and ac_cfg.activation_mode == "hold"
+                and ac_trigger is not None
+            ):
+                if ac_cfg.target_kind == "keyboard" and ac_trigger.vk_code == ac_cfg.key_vk_code:
+                    skip_ac_vk = ac_trigger.vk_code
+                elif ac_cfg.target_kind == "mouse" and ac_trigger.mouse_button_name == ac_cfg.button:
+                    skip_ac_vk = ac_trigger.vk_code
+            self._hotkeys.reconcile_hold_states(skip_autoclicker_vk=skip_ac_vk)
+
         target_lbl = self._config.target_window.display_label()
 
         if self._recorder.is_recording:
             snap = self._recorder.get_live_snapshot()
-            self._macro_tab.update_live_snapshot(snap)
+            self._macro_tab.update_live_snapshot(
+                snap, appending=self._recording_append_mode
+            )
             sec = snap.elapsed_ms // 1000
             total_ev = (
                 len(snap.keyboard_actions)
@@ -1318,9 +1371,13 @@ class MainWindow(QMainWindow):
     def _cancel_countdown(self) -> None:
         if self._countdown_kind is None:
             return
+        was_append = self._recording_append_mode
         self._countdown_timer.stop()
         self._countdown_kind = None
         self._countdown_left = 0
+        self._recording_append_mode = False
+        if was_append:
+            self._macro_tab.refresh_timeline()
         self._sync_busy_states()
         self._set_status_pill("PRONTO", "idle")
         self._hud.hide()
@@ -1350,7 +1407,9 @@ class MainWindow(QMainWindow):
 
     # --- Fluxo Macro Recorder ---
 
-    def _toggle_recording(self, *, from_hotkey: bool = False) -> None:
+    def _toggle_recording(
+        self, *, from_hotkey: bool = False, append: bool = False
+    ) -> None:
         if from_hotkey and QApplication.activeModalWidget() is not None:
             return
         if self._countdown_kind == "record":
@@ -1381,10 +1440,11 @@ class MainWindow(QMainWindow):
             )
             return
 
-        if not from_hotkey and not self._pip_active and self.isVisible():
+        if not append and not from_hotkey and not self._pip_active and self.isVisible():
             if not self._confirm_discard_unsaved():
                 return
 
+        self._recording_append_mode = bool(append)
         if self._config.countdown_s > 0:
             self._start_countdown("record")
         else:
@@ -1418,31 +1478,54 @@ class MainWindow(QMainWindow):
     def _stop_recording(self) -> None:
         if not self._recorder.is_recording:
             return
-        prev = self._editor.document
-        doc = self._recorder.stop()
-        play_feedback_tone("record_stop", enabled=self._config.beep_feedback)
+        was_append = self._recording_append_mode
+        try:
+            prev = self._editor.document
+            doc = self._recorder.stop()
+            play_feedback_tone("record_stop", enabled=self._config.beep_feedback)
 
-        if doc.is_empty:
+            if doc.is_empty:
+                self._recording_append_mode = False
+                self._macro_tab.refresh_timeline()
+                self._sync_busy_states()
+                self._set_status_pill("PRONTO", "idle")
+                self._sync_polling_timer()
+                self.statusBar().showMessage("Gravação vazia descartada.", 4000)
+                return
+
+            if was_append:
+                self._editor.append_document(doc, gap_ms=100)
+                self._recording_append_mode = False
+                self._macro_tab.refresh_timeline()
+                self._sync_busy_states()
+                self._set_status_pill("PRONTO", "idle")
+                self._update_window_title()
+                self._sync_pip_view()
+                self._sync_polling_timer()
+                self.statusBar().showMessage(
+                    f"Anexado: +{len(doc.keyboard_actions)} teclas, +{len(doc.mouse_events)} mouse (Ctrl+Z para desfazer).",
+                    5000,
+                )
+                return
+
+            doc.playback_repeat = prev.playback_repeat
+            doc.infinite_repeat = prev.infinite_repeat
+            doc.playback_speed = prev.playback_speed
+            doc.cycle_delay_ms = prev.cycle_delay_ms
+            doc.playback_activation_mode = prev.playback_activation_mode
+            doc.humanization = prev.humanization
+
+            self._macro_tab.load_document_into_ui(doc, dirty=True, undoable=True)
             self._sync_busy_states()
             self._set_status_pill("PRONTO", "idle")
+            self._update_window_title()
             self._sync_polling_timer()
-            self.statusBar().showMessage("Gravação vazia descartada.", 4000)
-            return
-
-        doc.playback_repeat = prev.playback_repeat
-        doc.infinite_repeat = prev.infinite_repeat
-        doc.playback_speed = prev.playback_speed
-        doc.cycle_delay_ms = prev.cycle_delay_ms
-
-        self._macro_tab.load_document_into_ui(doc, dirty=True, undoable=True)
-        self._sync_busy_states()
-        self._set_status_pill("PRONTO", "idle")
-        self._update_window_title()
-        self._sync_polling_timer()
-        self.statusBar().showMessage(
-            f"Gravação concluída: {len(doc.keyboard_actions)} teclas, {len(doc.mouse_events)} mouse.",
-            5000,
-        )
+            self.statusBar().showMessage(
+                f"Gravação concluída: {len(doc.keyboard_actions)} teclas, {len(doc.mouse_events)} mouse.",
+                5000,
+            )
+        finally:
+            self._recording_append_mode = False
 
     def _on_user_input_guard_triggered(self, action: str, reason: str) -> None:
         if action == "pause":
@@ -1655,8 +1738,63 @@ class MainWindow(QMainWindow):
 
     # --- Kill-Switch ---
 
+    def _on_play_hold_start(self) -> None:
+        if QApplication.activeModalWidget() is not None:
+            return
+        if self._editor.document.playback_activation_mode != "hold":
+            return
+        if self._player.is_paused_by_user:
+            self._player.resume()
+            return
+        if (
+            self._player.is_playing
+            or self._recorder.is_recording
+            or self._autoclicker.is_running
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+            or self._editor.document.is_empty
+        ):
+            return
+        self._begin_playback_now()
+
+    def _on_play_hold_stop(self) -> None:
+        if self._player.is_playing:
+            self._player.stop(wait=False)
+
+    def _on_autoclicker_hold_start(self) -> None:
+        if QApplication.activeModalWidget() is not None:
+            return
+        cfg = self._clicker_tab.get_config()
+        if cfg.activation_mode != "hold":
+            return
+        if self._autoclicker.is_paused_by_user:
+            self._autoclicker.resume()
+            return
+        if (
+            self._autoclicker.is_running
+            or self._recorder.is_recording
+            or self._player.is_playing
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+        ):
+            return
+        self._clicker_tab.set_click_count(0)
+        if not self._autoclicker.start(cfg, target_window=self._config.target_window):
+            self._sync_busy_states()
+            self._set_status_pill("PRONTO", "idle")
+            self._hud.hide()
+            self._sync_polling_timer()
+            return
+        self._sync_busy_states()
+        self._sync_polling_timer()
+
+    def _on_autoclicker_hold_stop(self) -> None:
+        if self._autoclicker.is_running:
+            self._autoclicker.stop(wait=False)
+
     def _emergency_stop_all(self) -> None:
         self._user_input_guard.disarm()
+        self._hotkeys.reset_hold_states()
         if self._picker_overlay.isVisible():
             self._picker_overlay._finish_close()
             self._hotkeys.resume()
@@ -1668,6 +1806,7 @@ class MainWindow(QMainWindow):
             self._player.stop(wait=False)
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=False)
+        self._recording_append_mode = False
         self._set_status_pill("PRONTO", "idle")
         self._sync_busy_states()
         self._sync_polling_timer()
@@ -1817,6 +1956,7 @@ class MainWindow(QMainWindow):
         self._hotkeys.set_config(hotkeys)
         self._macro_tab.set_hotkey_labels(hotkeys)
         self._clicker_tab.set_hotkey_labels(hotkeys)
+        self._clicker_tab._refresh_hold_warning()
         self._schedule_config_save()
 
     def _on_theme_changed(self, theme_str: str) -> None:

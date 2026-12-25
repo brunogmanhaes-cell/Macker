@@ -18,10 +18,12 @@
   - **Filtros na origem:** habilite ou desabilite independentemente **Teclado**, **Cliques/Scroll** e **Movimentos do Mouse** (categorias desmarcadas não são gravadas).
   - **Registro ao vivo (Live Feed incremental):** acompanhe teclas seguradas (`segurando`) e eventos capturados em tempo real na timeline virtualizada (`QTableView`) com barra visual de simultaneidade.
   - **Edição completa restrita ao teclado:** troque a tecla, ajuste início/duração (`ms`), adicione, reordene, desloque em lote (`±ms`), remova todas as ocorrências de uma tecla, apare a espera inicial e use `Ctrl+Z` / `Ctrl+Y`. Eventos de mouse permanecem estritamente **somente leitura**.
-  - **Biblioteca de macros (`.macker` / `.macker.json`):** clique em **Salvar** para gravar diretamente na pasta `macros/`, alterne em 1 clique na aba Macro ou no PiP, duplique, renomeie ou exclua direto na barra superior, abra arquivos com duplo clique ou **Drag & Drop** (com IPC de instância única) e reabra a última macro automaticamente ao iniciar.
+  - **Biblioteca de macros (`.macker` / `.macker.json`):** clique em **Salvar** para gravar diretamente na pasta `macros/`, alterne em 1 clique na aba Macro ou no PiP, duplique, renomeie ou exclua direto na barra superior, **continue gravando incrementalmente (`Continuar (+)`)** em 1 passo de Undo, **otimize movimentos do mouse (Ramer-Douglas-Peucker)**, abra arquivos com duplo clique ou **Drag & Drop** (com IPC de instância única) e reabra a última macro automaticamente ao iniciar.
+  - **Humanização Avançada (opt-in):** variação opcional de velocidade, jitter de duração de tecla/pausa e curvas de Bézier cúbicas suaves para saltos de mouse `> 40 px` (desligada por padrão para determinismo absoluto).
 
-- **Auto Clicker Completo e Ultra-Leve**
-  - Botões **`Left`**, **`Middle`** e **`Right`** nos modos **`Simples`**, **`Duplo`** e **`Segurar (Hold)`**.
+- **Auto Clicker & Auto Key Presser Completo e Ultra-Leve**
+  - Botões **`Left`**, **`Middle`**, **`Right`**, **`X1 (Voltar)`** e **`X2 (Avançar)`** **ou modo Teclado (Auto Key Presser)** nos modos **`Simples`**, **`Duplo`** e **`Segurar (Hold)`**.
+  - **Modo *Hold-to-Run* (Segurar para Ativar):** ative tanto o Auto Clicker/Key Presser quanto a reprodução de macro segurando uma tecla ou botão lateral (`Mouse X1`/`Mouse X2`), com reconciliação `GetAsyncKeyState` e Safety Release imediato.
   - Intervalo em Horas, Minutos, Segundos e Milissegundos (com limitador de segurança real de **`10 ms` / `~100 cliques/s`** e aviso explicativo no hover), **Jitter (`± ms`)**, **Duração do clique (`click_hold_ms`)** e **Jitter de posição (`± px`)**.
   - Espera via kernel sem *spin-wait* e envio em lote (`SendInput`) quando `Duração = 0 ms` para uso mínimo de CPU.
   - **Overlay fullscreen com mira** para capturar coordenadas `(X, Y)` sem clicar na janela de baixo.
@@ -43,12 +45,12 @@
 
 Baixe a versão mais recente na [página de Releases](https://github.com/brunogmanhaes-cell/Macker/releases/latest):
 
-1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.1.0-win64.exe` (+ `.sha256`)
+1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.2.0-win64.exe` (+ `.sha256`)
    - Instala por usuário sem exigir senha de Administrador (`%LOCALAPPDATA%\Programs\Macker`), com opção no assistente para instalar para todos os usuários (`C:\Program Files\Macker`).
    - Abertura rápida (`--onedir` interno), atalhos no Menu Iniciar/Área de Trabalho, associação de duplo clique para `.macker` e menu de contexto *"Abrir com Macker"* em `.json` (sem alterar seu editor padrão).
    - **Onde ficam suas macros (Modo Instalado):** `%APPDATA%\Macker\macros\` (acessível pelo botão *"Abrir pasta"* nas abas **Macro** e **Configurações**), preservadas em atualizações, elevações UAC e desinstalações.
 
-2. **Versão Portátil:** `Macker-Portable-v3.1.0-win64.zip` (+ `.sha256`)
+2. **Versão Portátil:** `Macker-Portable-v3.2.0-win64.zip` (+ `.sha256`)
    - Não requer instalação. Descompacte em qualquer pasta ou pendrive e execute `Macker.exe`.
    - Com `portable.flag` presente, suas macros (`macros\`), configurações e logs (`data\`) ficam 100% autocontidos na própria pasta portátil.
 
@@ -87,10 +89,10 @@ python -m venv .venv
 # Release completa: Instalador Inno Setup + ZIP Portátil (+ .sha256)
 .\build_exe.ps1 -ReleaseAll
 
-# Apenas Instalador (dist\Macker-Setup-v3.1.0-win64.exe)
+# Apenas Instalador (dist\Macker-Setup-v3.2.0-win64.exe)
 .\build_exe.ps1 -Installer
 
-# Apenas Portátil autocontido (dist\Macker-Portable-v3.1.0-win64.zip)
+# Apenas Portátil autocontido (dist\Macker-Portable-v3.2.0-win64.zip)
 .\build_exe.ps1 -Portable
 
 # Build local rápido em app\Macker.exe preservando app\macros\

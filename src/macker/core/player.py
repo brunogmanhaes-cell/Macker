@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import random
 import threading
 import time
 from collections.abc import Callable
@@ -57,15 +58,60 @@ class ScheduledInput:
     wheel_delta: int = 0
 
 
-def build_schedule(document: MacroDocument) -> list[ScheduledInput]:
+def _build_cubic_bezier_points(
+    x0: int,
+    y0: int,
+    x3: int,
+    y3: int,
+    steps: int,
+    rng: random.Random,
+) -> list[tuple[int, int]]:
+    """Gera `steps` pontos intermediários em arco Bézier cúbico suave (exclui t=0 e t=1)."""
+    dx = x3 - x0
+    dy = y3 - y0
+    dist = math.hypot(dx, dy)
+    if dist <= 0.0 or steps <= 0:
+        return []
+    px = -dy / dist
+    py = dx / dist
+    sign = -1.0 if rng.random() < 0.5 else 1.0
+    amp1 = dist * rng.uniform(0.05, 0.18) * sign
+    amp2 = dist * rng.uniform(0.05, 0.18) * sign
+    c1x = x0 + dx / 3.0 + px * amp1
+    c1y = y0 + dy / 3.0 + py * amp1
+    c2x = x0 + (2.0 * dx) / 3.0 + px * amp2
+    c2y = y0 + (2.0 * dy) / 3.0 + py * amp2
+
+    pts: list[tuple[int, int]] = []
+    for i in range(1, steps + 1):
+        t = i / (steps + 1)
+        u = 1.0 - t
+        bx = (u**3) * x0 + 3.0 * (u**2) * t * c1x + 3.0 * u * (t**2) * c2x + (t**3) * x3
+        by = (u**3) * y0 + 3.0 * (u**2) * t * c1y + 3.0 * u * (t**2) * c2y + (t**3) * y3
+        pts.append((int(round(bx)), int(round(by))))
+    return pts
+
+
+def build_schedule(
+    document: MacroDocument,
+    *,
+    rng: random.Random | None = None,
+) -> list[ScheduledInput]:
     """Achata KeyboardAction (fundindo sobreposições da mesma tecla física) e MouseEvent em ordem cronológica."""
     items: list[ScheduledInput] = []
     seq = 0
+    hum = document.humanization
+    use_hum = hum.is_active
+    r = rng if rng is not None else (random.Random() if use_hum else None)
 
     grouped_keys: dict[tuple[int, int, bool], list[tuple[int, int]]] = {}
     for action in document.keyboard_actions:
+        dur = action.duration_ms
+        if use_hum and hum.key_duration_jitter_ms > 0 and r is not None:
+            j = hum.key_duration_jitter_ms
+            dur = max(1, dur + r.randint(-j, j))
         key_sig = (action.vk_code, action.scan_code, action.extended)
-        grouped_keys.setdefault(key_sig, []).append((action.start_ms, action.end_ms))
+        grouped_keys.setdefault(key_sig, []).append((action.start_ms, action.start_ms + dur))
 
     for (vk_code, scan_code, extended), intervals in grouped_keys.items():
         intervals.sort(key=lambda pair: (pair[0], pair[1]))
@@ -103,7 +149,43 @@ def build_schedule(document: MacroDocument) -> list[ScheduledInput]:
             )
             seq += 1
 
+    prev_mouse: tuple[int, int, int] | None = None
     for ev in document.mouse_events:
+        if (
+            use_hum
+            and hum.smooth_mouse_curves
+            and r is not None
+            and prev_mouse is not None
+            and ev.event_type in ("move", "down", "up")
+        ):
+            prev_t, prev_x, prev_y = prev_mouse
+            dist = math.hypot(ev.x - prev_x, ev.y - prev_y)
+            if dist > 40.0:
+                curve_pts = _build_cubic_bezier_points(
+                    prev_x, prev_y, ev.x, ev.y, hum.curve_steps, r
+                )
+                dt = max(0, ev.timestamp_ms - prev_t)
+                span = min(dt, max(hum.curve_steps * 4, min(dt, 250))) if dt > 0 else 0
+                start_t = ev.timestamp_ms - span
+                n_pts = len(curve_pts)
+                for idx, (cx, cy) in enumerate(curve_pts, start=1):
+                    t_ms = (
+                        start_t + int(round((span * idx) / (n_pts + 1)))
+                        if span > 0
+                        else ev.timestamp_ms
+                    )
+                    items.append(
+                        ScheduledInput(
+                            time_ms=t_ms,
+                            priority=1,
+                            order=seq,
+                            kind="mouse_move",
+                            x=cx,
+                            y=cy,
+                        )
+                    )
+                    seq += 1
+
         if ev.event_type == "move":
             kind: ScheduledKind = "mouse_move"
         elif ev.event_type == "down":
@@ -126,6 +208,8 @@ def build_schedule(document: MacroDocument) -> list[ScheduledInput]:
             )
         )
         seq += 1
+        if ev.event_type in ("move", "down", "up"):
+            prev_mouse = (ev.timestamp_ms, ev.x, ev.y)
 
     items.sort(key=lambda entry: (entry.time_ms, entry.priority, entry.order))
     return items
@@ -143,6 +227,7 @@ class MacroPlayerService:
         use_high_res_timer: bool = True,
         on_state_changed: Callable[[PlaybackState], None] | None = None,
         on_app_mouse_move: Callable[[int, int], None] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self._input = input_backend
         self._clock = clock
@@ -155,6 +240,7 @@ class MacroPlayerService:
         self._use_high_res_timer = use_high_res_timer
         self._on_state_changed = on_state_changed
         self._on_app_mouse_move = on_app_mouse_move
+        self._rng = rng or random.Random()
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -250,7 +336,12 @@ class MacroPlayerService:
             if target_window is not None
             else TargetWindowConfig()
         )
-        schedule = build_schedule(document)
+        doc_copy = MacroDocument.from_dict(document.to_dict())
+        schedule = (
+            build_schedule(doc_copy)
+            if not doc_copy.humanization.is_active
+            else []
+        )
 
         with self._lock:
             if self._state != "idle":
@@ -270,7 +361,7 @@ class MacroPlayerService:
 
         self._thread = threading.Thread(
             target=self._run_worker,
-            args=(run_id, stop_event, schedule, cycles, rate, delay_ms, target),
+            args=(run_id, stop_event, schedule, cycles, rate, delay_ms, target, doc_copy),
             name=f"MackerMacroPlayer-{run_id}",
             daemon=True,
         )
@@ -301,7 +392,12 @@ class MacroPlayerService:
             if target_window is not None
             else TargetWindowConfig()
         )
-        schedule = build_schedule(document)
+        doc_copy = MacroDocument.from_dict(document.to_dict())
+        schedule = (
+            build_schedule(doc_copy)
+            if not doc_copy.humanization.is_active
+            else []
+        )
 
         with self._lock:
             if self._state != "idle":
@@ -319,7 +415,7 @@ class MacroPlayerService:
         if self._on_state_changed is not None:
             self._on_state_changed("running")
 
-        self._run_worker(run_id, stop_event, schedule, cycles, rate, delay_ms, target)
+        self._run_worker(run_id, stop_event, schedule, cycles, rate, delay_ms, target, doc_copy)
 
     def stop(self, *, wait: bool = False) -> None:
         """Sinaliza parada imediata sem travar a thread da UI (join opcional no shutdown)."""
@@ -518,9 +614,12 @@ class MacroPlayerService:
         speed: float,
         cycle_delay_ms: int,
         target_window: TargetWindowConfig,
+        document_snapshot: MacroDocument | None = None,
     ) -> None:
         active_keys: list[tuple[int, int, bool]] = []
         active_mouse_buttons: set[str] = set()
+        hum = document_snapshot.humanization if document_snapshot is not None else None
+        use_hum = bool(hum is not None and hum.is_active)
         timer_ctx = (
             HighResolutionTimer()
             if self._use_high_res_timer
@@ -554,8 +653,21 @@ class MacroPlayerService:
                         self._current_cycle = cycle
                     cycle_start = self._clock()
 
-                    for item in schedule:
-                        desired_time = cycle_start + ((item.time_ms / 1000.0) / speed)
+                    if use_hum and document_snapshot is not None and hum is not None:
+                        cycle_schedule = build_schedule(document_snapshot, rng=self._rng)
+                        if hum.speed_variance_pct > 0.0:
+                            frac = hum.speed_variance_pct / 100.0
+                            eff_speed = _sanitize_speed(
+                                speed * (1.0 + self._rng.uniform(-frac, frac))
+                            )
+                        else:
+                            eff_speed = speed
+                    else:
+                        cycle_schedule = schedule
+                        eff_speed = speed
+
+                    for item in cycle_schedule:
+                        desired_time = cycle_start + ((item.time_ms / 1000.0) / eff_speed)
                         ok, paused_s = self._wait_until_with_focus(
                             run_id,
                             stop_event,
@@ -586,11 +698,15 @@ class MacroPlayerService:
 
                     has_more = total_cycles == 0 or cycle < total_cycles
                     if has_more:
+                        eff_delay_ms = cycle_delay_ms
+                        if use_hum and hum is not None and hum.cycle_delay_jitter_ms > 0:
+                            dj = hum.cycle_delay_jitter_ms
+                            eff_delay_ms = max(0, cycle_delay_ms + self._rng.randint(-dj, dj))
                         now = self._clock()
                         min_next_start = cycle_start + (MIN_PLAYBACK_CYCLE_MS / 1000.0)
                         delay_target = (
-                            now + (cycle_delay_ms / 1000.0)
-                            if cycle_delay_ms > 0
+                            now + (eff_delay_ms / 1000.0)
+                            if eff_delay_ms > 0
                             else now
                         )
                         wait_target = max(delay_target, min_next_start)

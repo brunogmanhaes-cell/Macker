@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QHideEvent, QKeyEvent
+from PySide6.QtGui import QHideEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFormLayout,
@@ -147,6 +147,29 @@ class _HotkeyCaptureButton(QPushButton):
         self.releaseKeyboard()
         self._apply_captured_binding(binding)
         event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._capturing and not self._use_hook_capture:
+            btn = event.button()
+            if btn == Qt.MouseButton.BackButton:
+                vk = 0x05
+            elif btn == Qt.MouseButton.ForwardButton:
+                vk = 0x06
+            else:
+                super().mousePressEvent(event)
+                return
+            mods = event.modifiers()
+            binding = HotkeyBinding(
+                vk_code=vk,
+                ctrl=bool(mods & Qt.KeyboardModifier.ControlModifier),
+                shift=bool(mods & Qt.KeyboardModifier.ShiftModifier),
+                alt=bool(mods & Qt.KeyboardModifier.AltModifier),
+            )
+            self.releaseKeyboard()
+            self._apply_captured_binding(binding)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class SettingsTab(QWidget):

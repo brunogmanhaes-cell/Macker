@@ -27,7 +27,10 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -39,6 +42,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QTableView,
     QVBoxLayout,
@@ -53,9 +57,15 @@ from macker.core.editor import (
 )
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.core.library import LibraryMacroEntry, is_supported_macro_file
+from macker.core.mouse_simplify import preview_simplify_mouse_movement
 from macker.core.player import PlaybackState
 from macker.core.recorder import LiveRecordingSnapshot
-from macker.models import CaptureFilters, HotkeyConfig, MacroDocument
+from macker.models import (
+    CaptureFilters,
+    HotkeyConfig,
+    HumanizationConfig,
+    MacroDocument,
+)
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
 from macker.ui.stable_combo import StableComboBox
@@ -67,6 +77,187 @@ def _repolish(widget: QWidget) -> None:
     widget.style().unpolish(widget)
     widget.style().polish(widget)
     widget.update()
+
+
+class HumanizationDialog(QDialog):
+    """Diálogo modal opt-in para configurar humanização user-mode da macro."""
+
+    def __init__(
+        self,
+        config: HumanizationConfig,
+        *,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Humanização da Macro")
+        self.setModal(True)
+        self.setMinimumWidth(360)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "Variações sutis em user-mode (tudo 0/desmarcado mantém reprodução 100% determinística)."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self._speed_var_spin = QDoubleSpinBox()
+        self._speed_var_spin.setRange(0.0, 30.0)
+        self._speed_var_spin.setDecimals(1)
+        self._speed_var_spin.setSuffix(" %")
+        self._speed_var_spin.setValue(config.speed_variance_pct)
+
+        self._key_jitter_spin = QSpinBox()
+        self._key_jitter_spin.setRange(0, 100)
+        self._key_jitter_spin.setPrefix("± ")
+        self._key_jitter_spin.setSuffix(" ms")
+        self._key_jitter_spin.setValue(config.key_duration_jitter_ms)
+
+        self._delay_jitter_spin = QSpinBox()
+        self._delay_jitter_spin.setRange(0, 5000)
+        self._delay_jitter_spin.setSingleStep(50)
+        self._delay_jitter_spin.setPrefix("± ")
+        self._delay_jitter_spin.setSuffix(" ms")
+        self._delay_jitter_spin.setValue(config.cycle_delay_jitter_ms)
+
+        self._cb_smooth = QCheckBox("Curvas suaves de mouse (Bézier > 40 px)")
+        self._cb_smooth.setChecked(config.smooth_mouse_curves)
+
+        self._curve_steps_spin = QSpinBox()
+        self._curve_steps_spin.setRange(2, 30)
+        self._curve_steps_spin.setValue(config.curve_steps)
+        self._curve_steps_spin.setEnabled(config.smooth_mouse_curves)
+        self._cb_smooth.toggled.connect(self._curve_steps_spin.setEnabled)
+
+        form.addRow("Variação de velocidade:", self._speed_var_spin)
+        form.addRow("Jitter de duração da tecla:", self._key_jitter_spin)
+        form.addRow("Jitter da pausa entre ciclos:", self._delay_jitter_spin)
+        form.addRow("", self._cb_smooth)
+        form.addRow("Passos da curva:", self._curve_steps_spin)
+        layout.addLayout(form)
+
+        reset_btn = QPushButton("Zerar (Determinístico)")
+        reset_btn.setObjectName("ghostBtn")
+        reset_btn.clicked.connect(self._reset_defaults)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        bottom = QHBoxLayout()
+        bottom.addWidget(reset_btn)
+        bottom.addStretch(1)
+        bottom.addWidget(buttons)
+        layout.addLayout(bottom)
+
+    def _reset_defaults(self) -> None:
+        self._speed_var_spin.setValue(0.0)
+        self._key_jitter_spin.setValue(0)
+        self._delay_jitter_spin.setValue(0)
+        self._cb_smooth.setChecked(False)
+        self._curve_steps_spin.setValue(12)
+
+    def get_config(self) -> HumanizationConfig:
+        return HumanizationConfig(
+            speed_variance_pct=float(self._speed_var_spin.value()),
+            key_duration_jitter_ms=int(self._key_jitter_spin.value()),
+            cycle_delay_jitter_ms=int(self._delay_jitter_spin.value()),
+            smooth_mouse_curves=self._cb_smooth.isChecked(),
+            curve_steps=int(self._curve_steps_spin.value()),
+        )
+
+
+class SimplifyMouseDialog(QDialog):
+    """Diálogo de compactação Ramer-Douglas-Peucker com prévia em tempo real."""
+
+    def __init__(
+        self,
+        mouse_events: list,
+        *,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._mouse_events = mouse_events
+        self.setWindowTitle("Otimizar movimentos do mouse")
+        self.setModal(True)
+        self.setMinimumWidth(360)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "Remove pontos redundantes de movimento mantendo 100% dos cliques, scroll e âncoras intactos."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(hint)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        ctrl_lbl = QLabel("Tolerância:")
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.setRange(10, 100)  # 1.0 .. 10.0 px (x10)
+        self._slider.setSingleStep(5)
+        self._slider.setValue(20)
+        self._spin = QDoubleSpinBox()
+        self._spin.setRange(1.0, 10.0)
+        self._spin.setSingleStep(0.5)
+        self._spin.setDecimals(1)
+        self._spin.setSuffix(" px")
+        self._spin.setValue(2.0)
+        ctrl_row.addWidget(ctrl_lbl)
+        ctrl_row.addWidget(self._slider, 1)
+        ctrl_row.addWidget(self._spin)
+        layout.addLayout(ctrl_row)
+
+        self._preview_lbl = QLabel("")
+        self._preview_lbl.setStyleSheet(f"color: {t['text']}; font-size: 12px; font-weight: 600;")
+        layout.addWidget(self._preview_lbl)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._slider.valueChanged.connect(self._on_slider_changed)
+        self._spin.valueChanged.connect(self._on_spin_changed)
+        self._update_preview()
+
+    def _on_slider_changed(self, value: int) -> None:
+        self._spin.blockSignals(True)
+        self._spin.setValue(value / 10.0)
+        self._spin.blockSignals(False)
+        self._update_preview()
+
+    def _on_spin_changed(self, value: float) -> None:
+        self._slider.blockSignals(True)
+        self._slider.setValue(int(round(value * 10.0)))
+        self._slider.blockSignals(False)
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        eps = float(self._spin.value())
+        _, before, after = preview_simplify_mouse_movement(self._mouse_events, eps)
+        pct = ((before - after) / before * 100.0) if before > 0 else 0.0
+        self._preview_lbl.setText(f"Movimentos: {before} → {after} (-{pct:.0f}%)")
+
+    def epsilon_px(self) -> float:
+        return float(self._spin.value())
 
 
 def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
@@ -85,6 +276,7 @@ class MacroTab(QWidget):
     """Interface responsiva da aba Macro com Live Feed incremental e edição só de teclado."""
 
     record_requested = Signal()
+    append_record_requested = Signal()
     play_requested = Signal()
     new_macro_requested = Signal()
     open_macro_requested = Signal()
@@ -158,6 +350,17 @@ class MacroTab(QWidget):
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
         )
         self._record_btn.clicked.connect(self.record_requested.emit)
+
+        self._append_record_btn = QPushButton("Continuar (+)")
+        self._append_record_btn.setObjectName("ghostBtn")
+        self._append_record_btn.setMinimumHeight(30)
+        self._append_record_btn.setToolTip(
+            "Continuar gravando (+) ao final da macro atual (gap de 100 ms)"
+        )
+        self._append_record_btn.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        self._append_record_btn.clicked.connect(self.append_record_requested.emit)
 
         self._play_btn = QPushButton("Reproduzir")
         self._play_btn.setObjectName("playBtn")
@@ -257,6 +460,7 @@ class MacroTab(QWidget):
 
         for w in (
             self._record_btn,
+            self._append_record_btn,
             self._play_btn,
             library_group,
             self._new_btn,
@@ -382,11 +586,32 @@ class MacroTab(QWidget):
         self._cycle_delay_spin.setToolTip("Espera entre repetições da macro.")
         self._cycle_delay_spin.valueChanged.connect(self._on_macro_meta_changed)
 
+        act_lbl = QLabel("Ativação:")
+        act_lbl.setObjectName("mutedLabel")
+        self._activation_combo = StableComboBox()
+        self._activation_combo.addItem("Alternar (Toggle)", "toggle")
+        self._activation_combo.addItem("Segurar (Hold)", "hold")
+        self._activation_combo.setMinimumHeight(28)
+        self._activation_combo.setToolTip(
+            "Alternar inicia/para ao pressionar o atalho. Segurar executa enquanto o atalho estiver pressionado."
+        )
+        self._activation_combo.currentIndexChanged.connect(self._on_macro_meta_changed)
+
         self._params_host.addWidget(_inline_pair(spd_lbl, self._speed_spin))
         self._params_host.addWidget(
             _inline_pair(rep_lbl, self._repeat_spin, self._infinity_btn)
         )
         self._params_host.addWidget(_inline_pair(delay_lbl, self._cycle_delay_spin))
+        self._params_host.addWidget(_inline_pair(act_lbl, self._activation_combo))
+        self._humanize_btn = QPushButton("Humanização...")
+        self._humanize_btn.setObjectName("ghostBtn")
+        self._humanize_btn.setMinimumHeight(28)
+        self._humanize_btn.clicked.connect(self._on_open_humanization_dialog)
+        self._humanize_lbl = QLabel("Desligada")
+        self._humanize_lbl.setObjectName("mutedLabel")
+        self._params_host.addWidget(
+            _inline_pair(self._humanize_btn, self._humanize_lbl)
+        )
         play_layout.addWidget(self._params_host)
 
         self._apply_cards_layout(stacked=False)
@@ -436,6 +661,13 @@ class MacroTab(QWidget):
         self._trim_btn.setToolTip("Remover tempo morto antes do primeiro evento")
         self._trim_btn.clicked.connect(self._on_trim_silence)
 
+        self._simplify_mouse_btn = QPushButton("Otimizar mouse...")
+        self._simplify_mouse_btn.setObjectName("iconToolBtn")
+        self._simplify_mouse_btn.setToolTip(
+            "Compactar pontos redundantes de movimento do mouse (Ramer-Douglas-Peucker)"
+        )
+        self._simplify_mouse_btn.clicked.connect(self._on_simplify_mouse)
+
         self._shift_btn = QPushButton("±ms")
         self._shift_btn.setObjectName("iconToolBtn")
         self._shift_btn.setToolTip("Deslocar início (±ms) das teclas selecionadas")
@@ -473,6 +705,7 @@ class MacroTab(QWidget):
             self._undo_btn,
             self._redo_btn,
             self._trim_btn,
+            self._simplify_mouse_btn,
             self._shift_btn,
             self._remove_all_key_btn,
             self._delete_btn,
@@ -855,6 +1088,7 @@ class MacroTab(QWidget):
             self._repeat_spin,
             self._infinity_btn,
             self._cycle_delay_spin,
+            self._activation_combo,
         ):
             w.blockSignals(True)
 
@@ -871,6 +1105,8 @@ class MacroTab(QWidget):
         if delay_val > self._cycle_delay_spin.maximum():
             self._cycle_delay_spin.setMaximum(min(2_147_483_647, delay_val))
         self._cycle_delay_spin.setValue(delay_val)
+        act_idx = self._activation_combo.findData(document.playback_activation_mode)
+        self._activation_combo.setCurrentIndex(act_idx if act_idx >= 0 else 0)
 
         for w in (
             self._name_edit,
@@ -878,10 +1114,12 @@ class MacroTab(QWidget):
             self._repeat_spin,
             self._infinity_btn,
             self._cycle_delay_spin,
+            self._activation_combo,
         ):
             w.blockSignals(False)
 
         self._update_infinity_icon()
+        self._refresh_humanization_label()
         self.refresh_timeline()
 
     def set_runtime_state(
@@ -910,6 +1148,9 @@ class MacroTab(QWidget):
             and (not self._external_busy)
             and (countdown_kind in (None, "record"))
         )
+        self._append_record_btn.setEnabled(
+            (not busy) and (not self._editor.document.is_empty)
+        )
         self._play_btn.setEnabled(
             (not recording)
             and (not self._external_busy)
@@ -931,6 +1172,8 @@ class MacroTab(QWidget):
             self._repeat_spin,
             self._infinity_btn,
             self._cycle_delay_spin,
+            self._activation_combo,
+            self._humanize_btn,
             self._add_key_btn,
             self._trim_btn,
             self._search_edit,
@@ -944,7 +1187,9 @@ class MacroTab(QWidget):
         self._update_edit_buttons()
         self._sync_flow_containers()
 
-    def update_live_snapshot(self, snapshot: LiveRecordingSnapshot) -> None:
+    def update_live_snapshot(
+        self, snapshot: LiveRecordingSnapshot, *, appending: bool = False
+    ) -> None:
         """Alimenta a timeline incrementalmente durante a gravação com auto-scroll."""
         self._model.set_live_snapshot(
             snapshot, keyboard_only=self._cb_keyboard_only.isChecked()
@@ -953,8 +1198,9 @@ class MacroTab(QWidget):
             self._table.scrollToBottom()
 
         kb_total = len(snapshot.keyboard_actions) + len(snapshot.active_keys)
+        prefix = "Anexando ao vivo" if appending else "Gravando ao vivo"
         self._summary_label.setText(
-            f"Gravando ao vivo  •  Teclado: {kb_total}  •  "
+            f"{prefix}  •  Teclado: {kb_total}  •  "
             f"Mouse: {len(snapshot.mouse_events)}  •  Tempo: {snapshot.elapsed_ms} ms"
         )
 
@@ -979,6 +1225,9 @@ class MacroTab(QWidget):
             and (not self._external_busy)
             and (self._countdown_kind in (None, "play"))
             and (self._playback_state != "idle" or not doc.is_empty)
+        )
+        self._append_record_btn.setEnabled(
+            (not self._is_busy) and (not doc.is_empty)
         )
 
         if select_item_id is not None:
@@ -1026,6 +1275,10 @@ class MacroTab(QWidget):
         self._trim_btn.setEnabled(
             (not self._is_busy) and (not self._editor.document.is_empty)
         )
+        move_count = sum(
+            1 for ev in self._editor.document.mouse_events if ev.event_type == "move"
+        )
+        self._simplify_mouse_btn.setEnabled((not self._is_busy) and move_count >= 3)
 
         search_active = bool(self._search_edit.text().strip())
         if (not self._is_busy) and (not search_active) and single_kb is not None:
@@ -1066,6 +1319,9 @@ class MacroTab(QWidget):
         doc.playback_repeat = int(self._repeat_spin.value())
         doc.infinite_repeat = self._infinity_btn.isChecked()
         doc.cycle_delay_ms = int(self._cycle_delay_spin.value())
+        doc.playback_activation_mode = (
+            "hold" if self._activation_combo.currentData() == "hold" else "toggle"
+        )
         self._editor.mark_dirty()
         self.document_changed.emit()
 
@@ -1267,6 +1523,40 @@ class MacroTab(QWidget):
             self.status_hint.emit(f"Espera inicial aparada ({trimmed} ms).")
         else:
             self.status_hint.emit("Macro já inicia em 0 ms.")
+
+    def _on_simplify_mouse(self) -> None:
+        if self._is_busy:
+            return
+        dlg = SimplifyMouseDialog(
+            self._editor.document.mouse_events,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            before, after = self._editor.simplify_mouse_movement(dlg.epsilon_px())
+            if after < before:
+                self.refresh_timeline()
+                self.document_changed.emit()
+                self.status_hint.emit(f"Movimentos otimizados: {before} → {after}.")
+            else:
+                self.status_hint.emit("Nenhum ponto redundante encontrado.")
+
+    def _refresh_humanization_label(self) -> None:
+        self._humanize_lbl.setText(self._editor.document.humanization.summary_label())
+
+    def _on_open_humanization_dialog(self) -> None:
+        if self._is_busy:
+            return
+        dlg = HumanizationDialog(
+            self._editor.document.humanization,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._editor.document.humanization = dlg.get_config()
+            self._editor.mark_dirty()
+            self._refresh_humanization_label()
+            self.document_changed.emit()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Encaminha drag & drop de arquivos de macro para a MainWindow."""

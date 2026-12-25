@@ -2,6 +2,19 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.2.0] — 2026-12-24
+
+### Adicionado
+- **Botões laterais `X1` e `X2` no Auto Clicker (`1.5`):** `AutoClickerButton` expandido para `left | middle | right | x1 | x2` (estritamente sem scroll horizontal `WM_MOUSEHWHEEL`), com suporte a `Simples`, `Duplo`, `Segurar`, Foco Seguro, Safety Release, Presets e PiP.
+- **Auto Key Presser (`1.2`):** evolução unificada de `AutoClickerConfig` / `AutoClickerService` com `target_kind: "mouse" | "keyboard"` (100% retrocompatível com presets antigos), captura de tecla Win32 com fallback Qt, `key_hold_ms` separado de `click_hold_ms`, `key_tap()` em lote único `[key_down, key_up]`, piso real de **`10 ms` (`~100/s`)**, isolamento total do mouse no modo teclado e exibição no PiP.
+- **Modo *Hold-to-Run* (`1.4`):** `ActivationMode = "toggle" | "hold"` (default `"toggle"`) para **Auto Clicker / Auto Key Presser** e **Reprodução de Macro**, com gatilho por tecla **ou botão lateral (`Mouse X1` / `Mouse X2`, `VK_XBUTTON1=0x05` / `VK_XBUTTON2=0x06`)**, registro multi-consumidor `WH_MOUSE_LL` (`set_mouse_capture_source`), reconciliação `GetAsyncKeyState` contra perda de `Up` (UAC/Alt+Tab), proteção contra conflito gatilho==alvo, bypass de countdown e compatibilidade com *Stop on User Movement* (`1.13`).
+- **Humanização Avançada opt-in (`1.9`):** `HumanizationConfig` em `MacroDocument` (defaults tudo `0`/`False`, mantendo determinismo bit-a-bit), `speed_variance_pct` (`0–30%`), `key_duration_jitter_ms` (`0–100 ms`), `cycle_delay_jitter_ms` (`0–5000 ms`), e curvas de Bézier cúbicas (`smooth_mouse_curves` + `curve_steps`) exclusivamente para saltos `> 40 px`, com `rng: random.Random` injetável, Foco Seguro por sub-passo e `HumanizationDialog` modal.
+- **Compactação Inteligente de Mouse — *Ramer-Douglas-Peucker* (`1.10`):** algoritmo iterativo puro em `core/mouse_simplify.py` (zero dependências externas, protegido contra pontos coincidentes `start == end`), preservando 100% de `down`/`up`/`wheel` e pontas de segmento, integrado ao `Undo`/`Redo` via `simplify_mouse_movement()` e diálogo *"Otimizar mouse..."* (`1–10 px` + prévia em tempo real).
+- **Gravação Incremental (*Append*, `1.11`):** `MacroEditorService.append_document(extra, gap_ms=100)` atômico em 1 passo de `Undo`/`Redo` com deduplicação de IDs, botão *"Continuar (+)"* na `MacroTab` e restauração obrigatória da timeline ao cancelar countdown ou gravar 0 eventos.
+
+### Retrocompatibilidade
+- Configurações `config.json`, presets antigos e arquivos `.macker` / `.macker.json` de `v2.x`, `v3.0.0` e `v3.1.0` carregam integralmente com defaults seguros (`target_kind="mouse"`, `activation_mode="toggle"`, `playback_activation_mode="toggle"`, `humanization` desligada).
+
 ## [3.1.0] — 2026-12-24
 
 ### Adicionado

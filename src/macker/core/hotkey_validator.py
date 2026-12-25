@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from macker.models import HotkeyBinding, HotkeyConfig
-from macker.models.key_names import MODIFIER_VKS
+from macker.models.key_names import MODIFIER_VKS, MOUSE_TRIGGER_VKS
 
 HotkeySeverity = Literal["ok", "warning", "error", "duplicate"]
 
@@ -109,6 +109,10 @@ def validate_hotkey_binding(
             "modifier_only",
             "Escolha uma tecla principal além do modificador.",
         )
+
+    if vk in MOUSE_TRIGGER_VKS:
+        # Ainda verifica duplicatas abaixo, mas nunca alerta como tecla de digitação.
+        pass
 
     # Combinações bloqueadas de alto risco no Windows
     if vk in (0x5B, 0x5C):

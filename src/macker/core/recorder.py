@@ -178,18 +178,31 @@ class MacroRecorderService:
                     self._hook_manager.add_keyboard_listener(self.handle_keyboard_event)
                 if need_mouse:
                     self._hook_manager.add_mouse_listener(self.handle_mouse_event)
-                self._hook_manager.configure_mouse_capture(
-                    buttons=btn_cap,
-                    movement=mov_cap,
-                    throttle_ms=thr_ms,
-                )
+                set_src = getattr(self._hook_manager, "set_mouse_capture_source", None)
+                if callable(set_src):
+                    set_src(
+                        "recorder",
+                        buttons=btn_cap,
+                        movement=mov_cap,
+                        throttle_ms=thr_ms,
+                    )
+                else:
+                    self._hook_manager.configure_mouse_capture(
+                        buttons=btn_cap,
+                        movement=mov_cap,
+                        throttle_ms=thr_ms,
+                    )
 
     def stop(self) -> MacroDocument:
         with self._lifecycle_lock:
             if self._hook_manager is not None:
                 self._hook_manager.remove_keyboard_listener(self.handle_keyboard_event)
                 self._hook_manager.remove_mouse_listener(self.handle_mouse_event)
-                self._hook_manager.configure_mouse_capture(buttons=False, movement=False)
+                set_src = getattr(self._hook_manager, "set_mouse_capture_source", None)
+                if callable(set_src):
+                    set_src("recorder", buttons=False, movement=False)
+                else:
+                    self._hook_manager.configure_mouse_capture(buttons=False, movement=False)
 
             with self._lock:
                 if not self._is_recording:
@@ -464,6 +477,10 @@ class MacroRecorderService:
                 self._last_move_ms = now_ms
             elif event.event_type in ("down", "up", "wheel"):
                 if not self._filters.record_mouse_buttons:
+                    return
+                if event.button in ("x1", "x2") and any(
+                    b.mouse_button_name == event.button for b in self._ignored_bindings
+                ):
                     return
                 is_closing_tracked_button = (
                     event.event_type == "up"

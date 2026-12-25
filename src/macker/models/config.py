@@ -9,12 +9,23 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .events import CaptureFilters
-from .key_names import ALT_VKS, CTRL_VKS, SHIFT_VKS, format_static_key_name
+from .key_names import (
+    ALT_VKS,
+    CTRL_VKS,
+    MOUSE_TRIGGER_VKS,
+    SHIFT_VKS,
+    format_static_key_name,
+)
 
 _logger = logging.getLogger(__name__)
 
-AutoClickerButton = Literal["left", "middle", "right"]
+AutoClickerButton = Literal["left", "middle", "right", "x1", "x2"]
+AutoClickerTargetKind = Literal["mouse", "keyboard"]
+ActivationMode = Literal["toggle", "hold"]
 AutoClickerType = Literal["single", "double", "hold"]
+_VALID_AUTOCLICKER_BUTTONS: frozenset[str] = frozenset(
+    {"left", "middle", "right", "x1", "x2"}
+)
 RepeatMode = Literal["infinite", "count"]
 PositionMode = Literal["current", "fixed"]
 TargetMode = Literal["any", "window"]
@@ -103,6 +114,18 @@ class HotkeyBinding:
 
     def signature(self) -> tuple[int, bool, bool, bool]:
         return (self.vk_code, self.ctrl, self.shift, self.alt)
+
+    @property
+    def is_mouse_button(self) -> bool:
+        return self.vk_code in MOUSE_TRIGGER_VKS
+
+    @property
+    def mouse_button_name(self) -> Literal["x1", "x2"] | None:
+        if self.vk_code == 0x05:
+            return "x1"
+        if self.vk_code == 0x06:
+            return "x2"
+        return None
 
     def matches(
         self,
@@ -308,7 +331,7 @@ class TargetWindowConfig:
 
 @dataclass
 class AutoClickerConfig:
-    """Configuração completa do módulo Auto Clicker."""
+    """Configuração unificada de Auto Clicker (Mouse) e Auto Key Presser (Teclado)."""
 
     button: AutoClickerButton = "left"
     click_type: AutoClickerType = "single"
@@ -324,9 +347,16 @@ class AutoClickerConfig:
     fixed_x: int = 0
     fixed_y: int = 0
     position_jitter_px: int = 0
+    target_kind: AutoClickerTargetKind = "mouse"
+    key_vk_code: int = 0x20
+    key_scan_code: int = 0
+    key_extended: bool = False
+    key_name: str = "Space"
+    key_hold_ms: int = 10
+    activation_mode: ActivationMode = "toggle"
 
     def __post_init__(self) -> None:
-        if self.button not in ("left", "middle", "right"):
+        if self.button not in _VALID_AUTOCLICKER_BUTTONS:
             raise ValueError(f"Botão inválido: {self.button}")
         if self.click_type not in ("single", "double", "hold"):
             raise ValueError(f"Tipo de clique inválido: {self.click_type}")
@@ -334,6 +364,10 @@ class AutoClickerConfig:
             raise ValueError(f"Modo de repetição inválido: {self.repeat_mode}")
         if self.position_mode not in ("current", "fixed"):
             raise ValueError(f"Modo de posição inválido: {self.position_mode}")
+        if self.target_kind not in ("mouse", "keyboard"):
+            raise ValueError(f"Alvo inválido: {self.target_kind}")
+        if self.activation_mode not in ("toggle", "hold"):
+            raise ValueError(f"Modo de ativação inválido: {self.activation_mode}")
         self.hours = _strict_int(self.hours, "hours", 0, 999)
         self.minutes = _strict_int(self.minutes, "minutes", 0, 59)
         self.seconds = _strict_int(self.seconds, "seconds", 0, 59)
@@ -345,6 +379,16 @@ class AutoClickerConfig:
         self.fixed_y = _strict_int(self.fixed_y, "fixed_y", -32_768, 32_767)
         self.position_jitter_px = _strict_int(
             self.position_jitter_px, "position_jitter_px", 0, 100
+        )
+        self.key_vk_code = _strict_int(self.key_vk_code, "key_vk_code", 0, 0xFF)
+        self.key_scan_code = _strict_int(self.key_scan_code, "key_scan_code", 0, 0xFFFF)
+        self.key_extended = bool(self.key_extended)
+        self.key_hold_ms = _strict_int(self.key_hold_ms, "key_hold_ms", 0, 1_000)
+        if self.target_kind == "keyboard" and self.key_vk_code == 0 and self.key_scan_code == 0:
+            raise ValueError("key_vk_code e key_scan_code não podem ser ambos zero no modo teclado.")
+        raw_name = str(self.key_name or "").strip()
+        self.key_name = raw_name or format_static_key_name(
+            self.key_vk_code, extended=self.key_extended
         )
 
     @property
@@ -363,12 +407,16 @@ class AutoClickerConfig:
         return max(MIN_AUTOCLICKER_INTERVAL_MS, self.raw_interval_ms)
 
     def summary_label(self) -> str:
-        btn = self.button.capitalize()
+        prefix = (
+            f"Tecla {self.key_name}"
+            if self.target_kind == "keyboard"
+            else self.button.capitalize()
+        )
         if self.click_type == "hold":
-            return f"{btn} • Segurar"
+            return f"{prefix} • Segurar"
         if self.is_interval_clamped:
-            return f"{btn} • {self.base_interval_ms} ms (mín.)"
-        return f"{btn} • {self.base_interval_ms} ms"
+            return f"{prefix} • {self.base_interval_ms} ms (mín.)"
+        return f"{prefix} • {self.base_interval_ms} ms"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -386,6 +434,13 @@ class AutoClickerConfig:
             "fixed_x": self.fixed_x,
             "fixed_y": self.fixed_y,
             "position_jitter_px": self.position_jitter_px,
+            "target_kind": self.target_kind,
+            "key_vk_code": self.key_vk_code,
+            "key_scan_code": self.key_scan_code,
+            "key_extended": self.key_extended,
+            "key_name": self.key_name,
+            "key_hold_ms": self.key_hold_ms,
+            "activation_mode": self.activation_mode,
         }
 
     @classmethod
@@ -409,6 +464,13 @@ class AutoClickerConfig:
             fixed_x=data.get("fixed_x", 0),
             fixed_y=data.get("fixed_y", 0),
             position_jitter_px=data.get("position_jitter_px", 0),
+            target_kind=data.get("target_kind", "mouse"),
+            key_vk_code=data.get("key_vk_code", 0x20),
+            key_scan_code=data.get("key_scan_code", 0),
+            key_extended=bool(data.get("key_extended", False)),
+            key_name=data.get("key_name", "Space"),
+            key_hold_ms=data.get("key_hold_ms", 10),
+            activation_mode=data.get("activation_mode", "toggle"),
         )
 
 

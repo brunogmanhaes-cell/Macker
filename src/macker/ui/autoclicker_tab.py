@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QResizeEvent
+from PySide6.QtGui import QHideEvent, QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -23,12 +25,15 @@ from PySide6.QtWidgets import (
 )
 
 from macker.core.autoclicker import ClickerState
+from macker.core.hotkeys import GlobalHotkeyManager
 from macker.models import (
     MIN_AUTOCLICKER_INTERVAL_MS,
     AutoClickerConfig,
     AutoClickerPreset,
     HotkeyConfig,
+    format_static_key_name,
 )
+from macker.native.win32_hooks import RawKeyboardEvent
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, make_icon
@@ -41,6 +46,28 @@ CLAMPED_INTERVAL_TOOLTIP = (
     f"{MIN_AUTOCLICKER_INTERVAL_MS} ms (como 0 ms ou 5 ms) são corrigidos "
     f"automaticamente para {MIN_AUTOCLICKER_INTERVAL_MS} ms em execução para "
     f"evitar travamentos na CPU e no Windows."
+)
+LABEL_TARGET = "Alvo"
+LABEL_TARGET_MOUSE = "Mouse"
+LABEL_TARGET_KEYBOARD = "Teclado"
+LABEL_KEY = "Tecla"
+LABEL_CAPTURE_KEY = "Capturar"
+LABEL_CAPTURING_KEY = "Pressione..."
+LABEL_CARD_CLICK = "CLIQUE"
+LABEL_CARD_KEY = "TECLA"
+LABEL_HOLD_KEY_TOOLTIP = "Tempo que a tecla fica pressionada em cada pulso."
+LABEL_HOLD_KEY_ZERO_TOOLTIP = "0 ms envia KeyDown+KeyUp em lote único. Jogos 3D/60 Hz recomendam >= 10 ms."
+LABEL_ACTIVATION = "Ativação"
+LABEL_ACT_TOGGLE = "Alternar (Toggle)"
+LABEL_ACT_HOLD = "Segurar (Hold-to-Run)"
+LABEL_HOLD_NO_HOTKEY = "Defina um atalho de Auto Clicker em Configurações para usar Hold-to-Run."
+LABEL_HOLD_CONFLICT = "Atenção: gatilho Hold igual ao alvo pode conflitar em jogos."
+BUTTON_ITEMS: tuple[tuple[str, str], ...] = (
+    ("Esquerdo (Left)", "left"),
+    ("Meio (Middle)", "middle"),
+    ("Direito (Right)", "right"),
+    ("X1 (Voltar)", "x1"),
+    ("X2 (Avançar)", "x2"),
 )
 
 
@@ -62,24 +89,46 @@ def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
 
 
 class AutoClickerTab(QWidget):
-    """Interface responsiva do Auto Clicker com botão único Iniciar/Parar e Presets."""
+    """Interface responsiva do Auto Clicker / Auto Key Presser com botão único e Presets."""
 
     toggle_requested = Signal()
     pick_location_requested = Signal()
     config_changed = Signal()
     presets_changed = Signal()
+    _hook_key_captured = Signal(object)
 
     _COMPACT_BREAKPOINT = 680
 
-    def __init__(self, theme: ThemeName = "dark", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        theme: ThemeName = "dark",
+        *,
+        hotkey_manager: GlobalHotkeyManager | None = None,
+        use_hook_capture: bool = False,
+        on_key_capture_state_changed: Callable[[bool], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._theme: ThemeName = theme
+        self._hotkey_manager = hotkey_manager
+        self._use_hook_capture = bool(use_hook_capture and hotkey_manager is not None)
+        self._on_key_capture_state_changed = on_key_capture_state_changed
+        self._capturing_key = False
+        self._capture_session_id: int | None = None
+        self._key_vk_code = 0x20
+        self._key_scan_code = 0
+        self._key_extended = False
+        self._key_name = "Space"
+        self._saved_click_hold_ms = 10
+        self._saved_key_hold_ms = 10
+        self._last_click_count = 0
         self._state: ClickerState = "idle"
         self._other_busy = False
         self._hotkeys = HotkeyConfig()
         self._presets: list[AutoClickerPreset] = []
         self._pending_presets: tuple[list[AutoClickerPreset], str] | None = None
         self._compact_grid: bool | None = None
+        self._hook_key_captured.connect(self._on_hook_key_captured)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -184,6 +233,7 @@ class AutoClickerTab(QWidget):
         int_layout.addLayout(self._time_grid)
 
         extras_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
+        self._extras_host = extras_host
 
         self._jitter_spin = QSpinBox()
         self._jitter_spin.setRange(0, 5000)
@@ -224,32 +274,58 @@ class AutoClickerTab(QWidget):
         click_layout.setContentsMargins(14, 12, 14, 12)
         click_layout.setSpacing(10)
 
-        click_title = QLabel("CLIQUE")
-        click_title.setObjectName("sectionTitle")
-        click_layout.addWidget(click_title)
+        self._click_title = QLabel(LABEL_CARD_CLICK)
+        self._click_title.setObjectName("sectionTitle")
+        click_layout.addWidget(self._click_title)
 
         click_grid = QGridLayout()
         click_grid.setHorizontalSpacing(10)
         click_grid.setVerticalSpacing(8)
 
+        self._target_combo = StableComboBox()
+        self._target_combo.addItem(LABEL_TARGET_MOUSE, "mouse")
+        self._target_combo.addItem(LABEL_TARGET_KEYBOARD, "keyboard")
+
         self._button_combo = StableComboBox()
-        self._button_combo.addItem("Esquerdo (Left)", "left")
-        self._button_combo.addItem("Meio (Middle)", "middle")
-        self._button_combo.addItem("Direito (Right)", "right")
+        for btn_label, btn_value in BUTTON_ITEMS:
+            self._button_combo.addItem(btn_label, btn_value)
+
+        self._key_row_widget = QWidget()
+        key_lay = QHBoxLayout(self._key_row_widget)
+        key_lay.setContentsMargins(0, 0, 0, 0)
+        key_lay.setSpacing(6)
+        self._key_badge = QLabel(self._key_name)
+        self._key_badge.setObjectName("counterBadge")
+        self._key_badge.setMinimumWidth(72)
+        self._key_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._capture_key_btn = QPushButton(LABEL_CAPTURE_KEY)
+        self._capture_key_btn.setObjectName("ghostBtn")
+        self._capture_key_btn.setCheckable(True)
+        self._capture_key_btn.clicked.connect(self._on_capture_key_toggled)
+        key_lay.addWidget(self._key_badge, 1)
+        key_lay.addWidget(self._capture_key_btn)
 
         self._type_combo = StableComboBox()
         self._type_combo.addItem("Simples", "single")
         self._type_combo.addItem("Duplo", "double")
         self._type_combo.addItem("Segurar (Hold)", "hold")
 
-        bl = QLabel("Botão")
-        bl.setObjectName("mutedLabel")
+        tgt_lbl = QLabel(LABEL_TARGET)
+        tgt_lbl.setObjectName("mutedLabel")
+        self._button_label = QLabel("Botão")
+        self._button_label.setObjectName("mutedLabel")
+        self._key_label = QLabel(LABEL_KEY)
+        self._key_label.setObjectName("mutedLabel")
         tl = QLabel("Tipo")
         tl.setObjectName("mutedLabel")
-        click_grid.addWidget(bl, 0, 0)
-        click_grid.addWidget(self._button_combo, 0, 1)
-        click_grid.addWidget(tl, 1, 0)
-        click_grid.addWidget(self._type_combo, 1, 1)
+        click_grid.addWidget(tgt_lbl, 0, 0)
+        click_grid.addWidget(self._target_combo, 0, 1)
+        click_grid.addWidget(self._button_label, 1, 0)
+        click_grid.addWidget(self._button_combo, 1, 1)
+        click_grid.addWidget(self._key_label, 2, 0)
+        click_grid.addWidget(self._key_row_widget, 2, 1)
+        click_grid.addWidget(tl, 3, 0)
+        click_grid.addWidget(self._type_combo, 3, 1)
         click_layout.addLayout(click_grid)
 
         self._repeat_card = QFrame()
@@ -279,10 +355,27 @@ class AutoClickerTab(QWidget):
         count_host.addWidget(self._repeat_count_spin)
         rep_layout.addWidget(count_host)
 
+        act_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
+        self._activation_host = act_host
+        act_lbl = QLabel(LABEL_ACTIVATION)
+        act_lbl.setObjectName("mutedLabel")
+        self._activation_combo = StableComboBox()
+        self._activation_combo.addItem(LABEL_ACT_TOGGLE, "toggle")
+        self._activation_combo.addItem(LABEL_ACT_HOLD, "hold")
+        act_host.addWidget(_inline_pair(act_lbl, self._activation_combo))
+        rep_layout.addWidget(act_host)
+
+        self._hold_warning_lbl = QLabel("")
+        self._hold_warning_lbl.setWordWrap(True)
+        self._hold_warning_lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self._hold_warning_lbl.setVisible(False)
+        rep_layout.addWidget(self._hold_warning_lbl)
+
         root.addLayout(self._mid_grid)
 
         # --- 3. Card Posição (FlowContainer na linha Fixa) ---
-        pos_card = QFrame()
+        self._pos_card = QFrame()
+        pos_card = self._pos_card
         pos_card.setObjectName("card")
         pos_layout = QVBoxLayout(pos_card)
         pos_layout.setContentsMargins(14, 12, 14, 12)
@@ -299,6 +392,7 @@ class AutoClickerTab(QWidget):
         pos_layout.addWidget(self._rb_current_pos)
 
         fixed_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
+        self._fixed_host = fixed_host
         self._rb_fixed_pos = QRadioButton("Fixa")
         self._pos_group.addButton(self._rb_fixed_pos)
 
@@ -369,8 +463,10 @@ class AutoClickerTab(QWidget):
         ):
             spin.valueChanged.connect(self._on_any_value_changed)
 
+        self._target_combo.currentIndexChanged.connect(self._on_target_kind_changed)
         self._button_combo.currentIndexChanged.connect(self._on_any_value_changed)
         self._type_combo.currentIndexChanged.connect(self._on_any_value_changed)
+        self._activation_combo.currentIndexChanged.connect(self._on_any_value_changed)
         self._rb_infinite.toggled.connect(self._on_any_value_changed)
         self._rb_count.toggled.connect(self._on_any_value_changed)
         self._rb_current_pos.toggled.connect(self._on_any_value_changed)
@@ -562,7 +658,110 @@ class AutoClickerTab(QWidget):
             self._toggle_btn.setIcon(make_icon("play", t["accent_fg"], 15))
         _repolish(self._toggle_btn)
 
+    def _on_target_kind_changed(self) -> None:
+        is_kb = self._target_combo.currentData() == "keyboard"
+        cur_hold = int(self._hold_ms_spin.value())
+        if is_kb:
+            self._saved_click_hold_ms = cur_hold
+            restore_hold = self._saved_key_hold_ms
+        else:
+            self._saved_key_hold_ms = cur_hold
+            restore_hold = self._saved_click_hold_ms
+            self.cancel_key_capture()
+        self._hold_ms_spin.blockSignals(True)
+        self._hold_ms_spin.setValue(restore_hold)
+        self._hold_ms_spin.blockSignals(False)
+        self.set_click_count(self._last_click_count)
+        self._on_any_value_changed()
+
+    def _on_capture_key_toggled(self, checked: bool) -> None:
+        if not checked:
+            self.cancel_key_capture()
+            return
+        if self._state != "idle" or self._other_busy:
+            self._capture_key_btn.setChecked(False)
+            return
+        self._capturing_key = True
+        self._capture_key_btn.setText(LABEL_CAPTURING_KEY)
+        if self._on_key_capture_state_changed is not None:
+            self._on_key_capture_state_changed(True)
+        if self._use_hook_capture and self._hotkey_manager is not None:
+            self._capture_session_id = self._hotkey_manager.start_single_key_capture(
+                lambda ev: self._hook_key_captured.emit(ev)
+            )
+        else:
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self.setFocus()
+            self.grabKeyboard()
+
+    def _on_hook_key_captured(self, ev_obj: object) -> None:
+        if not self._capturing_key or not isinstance(ev_obj, RawKeyboardEvent):
+            return
+        self._apply_captured_key(
+            ev_obj.vk_code,
+            ev_obj.scan_code,
+            ev_obj.extended,
+            format_static_key_name(ev_obj.vk_code, extended=ev_obj.extended),
+        )
+
+    def _apply_captured_key(
+        self, vk_code: int, scan_code: int, extended: bool, key_name: str
+    ) -> None:
+        self._key_vk_code = int(vk_code)
+        self._key_scan_code = int(scan_code)
+        self._key_extended = bool(extended)
+        self._key_name = key_name or format_static_key_name(vk_code, extended=extended)
+        self._key_badge.setText(self._key_name)
+        self.cancel_key_capture()
+        self._on_any_value_changed()
+
+    def cancel_key_capture(self) -> None:
+        if not self._capturing_key and not self._capture_key_btn.isChecked():
+            return
+        self._capturing_key = False
+        if self._capture_session_id is not None and self._hotkey_manager is not None:
+            sid = self._capture_session_id
+            self._capture_session_id = None
+            self._hotkey_manager.cancel_capture(sid)
+        else:
+            self.releaseKeyboard()
+        self._capture_key_btn.blockSignals(True)
+        self._capture_key_btn.setChecked(False)
+        self._capture_key_btn.setText(LABEL_CAPTURE_KEY)
+        self._capture_key_btn.blockSignals(False)
+        if self._on_key_capture_state_changed is not None:
+            self._on_key_capture_state_changed(False)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self.cancel_key_capture()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._capturing_key and not self._use_hook_capture:
+            if event.key() == Qt.Key.Key_Escape:
+                self.cancel_key_capture()
+                event.accept()
+                return
+            vk = int(event.nativeVirtualKey() or 0)
+            sc = int(event.nativeScanCode() or 0)
+            if vk == 0:
+                qt_k = event.key()
+                if Qt.Key.Key_A <= qt_k <= Qt.Key.Key_Z:
+                    vk = int(qt_k)
+                elif Qt.Key.Key_0 <= qt_k <= Qt.Key.Key_9:
+                    vk = int(qt_k)
+                elif qt_k == Qt.Key.Key_Space:
+                    vk = 0x20
+            if vk > 0 or sc > 0:
+                name = format_static_key_name(vk) if vk > 0 else f"SC_{sc}"
+                self._apply_captured_key(vk, sc, False, name)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def get_config(self) -> AutoClickerConfig:
+        is_kb = self._target_combo.currentData() == "keyboard"
+        hold_val = int(self._hold_ms_spin.value())
         return AutoClickerConfig(
             button=self._button_combo.currentData(),
             click_type=self._type_combo.currentData(),
@@ -571,16 +770,24 @@ class AutoClickerTab(QWidget):
             seconds=int(self._seconds_spin.value()),
             milliseconds=int(self._ms_spin.value()),
             jitter_ms=int(self._jitter_spin.value()),
-            click_hold_ms=int(self._hold_ms_spin.value()),
+            click_hold_ms=self._saved_click_hold_ms if is_kb else hold_val,
             repeat_mode="count" if self._rb_count.isChecked() else "infinite",
             repeat_count=int(self._repeat_count_spin.value()),
             position_mode="fixed" if self._rb_fixed_pos.isChecked() else "current",
             fixed_x=int(self._x_spin.value()),
             fixed_y=int(self._y_spin.value()),
             position_jitter_px=int(self._pos_jitter_spin.value()),
+            target_kind="keyboard" if is_kb else "mouse",
+            key_vk_code=self._key_vk_code,
+            key_scan_code=self._key_scan_code,
+            key_extended=self._key_extended,
+            key_name=self._key_name,
+            key_hold_ms=hold_val if is_kb else self._saved_key_hold_ms,
+            activation_mode="hold" if self._activation_combo.currentData() == "hold" else "toggle",
         )
 
     def set_config(self, config: AutoClickerConfig) -> None:
+        self.cancel_key_capture()
         widgets = (
             self._hours_spin,
             self._minutes_spin,
@@ -588,8 +795,10 @@ class AutoClickerTab(QWidget):
             self._ms_spin,
             self._jitter_spin,
             self._hold_ms_spin,
+            self._target_combo,
             self._button_combo,
             self._type_combo,
+            self._activation_combo,
             self._rb_infinite,
             self._rb_count,
             self._repeat_count_spin,
@@ -602,12 +811,26 @@ class AutoClickerTab(QWidget):
         for w in widgets:
             w.blockSignals(True)
 
+        self._saved_click_hold_ms = config.click_hold_ms
+        self._saved_key_hold_ms = config.key_hold_ms
+        self._key_vk_code = config.key_vk_code
+        self._key_scan_code = config.key_scan_code
+        self._key_extended = config.key_extended
+        self._key_name = config.key_name
+        self._key_badge.setText(self._key_name)
+
         self._hours_spin.setValue(config.hours)
         self._minutes_spin.setValue(config.minutes)
         self._seconds_spin.setValue(config.seconds)
         self._ms_spin.setValue(config.milliseconds)
         self._jitter_spin.setValue(config.jitter_ms)
-        self._hold_ms_spin.setValue(config.click_hold_ms)
+        self._hold_ms_spin.setValue(
+            config.key_hold_ms if config.target_kind == "keyboard" else config.click_hold_ms
+        )
+
+        tgt_idx = self._target_combo.findData(config.target_kind)
+        if tgt_idx >= 0:
+            self._target_combo.setCurrentIndex(tgt_idx)
 
         btn_idx = self._button_combo.findData(config.button)
         if btn_idx >= 0:
@@ -616,6 +839,10 @@ class AutoClickerTab(QWidget):
         type_idx = self._type_combo.findData(config.click_type)
         if type_idx >= 0:
             self._type_combo.setCurrentIndex(type_idx)
+
+        act_idx = self._activation_combo.findData(config.activation_mode)
+        if act_idx >= 0:
+            self._activation_combo.setCurrentIndex(act_idx)
 
         self._rb_count.setChecked(config.repeat_mode == "count")
         self._rb_infinite.setChecked(config.repeat_mode != "count")
@@ -629,6 +856,7 @@ class AutoClickerTab(QWidget):
 
         for w in widgets:
             w.blockSignals(False)
+        self.set_click_count(self._last_click_count)
         self._update_dynamic_controls()
 
     def set_picked_position(self, x: int, y: int) -> None:
@@ -644,7 +872,10 @@ class AutoClickerTab(QWidget):
         self._other_busy = bool(other_busy)
         clicker_active = state != "idle"
         active = clicker_active or self._other_busy
+        if active:
+            self.cancel_key_capture()
         self._pick_btn.setEnabled(not active)
+        self._capture_key_btn.setEnabled(not active)
         self._preset_combo.setEnabled(not active)
         self._save_preset_btn.setEnabled(not active)
         self._del_preset_btn.setEnabled(
@@ -659,8 +890,10 @@ class AutoClickerTab(QWidget):
             self._ms_spin,
             self._jitter_spin,
             self._hold_ms_spin,
+            self._target_combo,
             self._button_combo,
             self._type_combo,
+            self._activation_combo,
             self._rb_infinite,
             self._rb_count,
             self._repeat_count_spin,
@@ -677,7 +910,9 @@ class AutoClickerTab(QWidget):
         self._refresh_toggle_button()
 
     def set_click_count(self, count: int) -> None:
-        self._clicks_label.setText(f"Cliques: {count}")
+        self._last_click_count = int(count)
+        prefix = "Teclas" if self._target_combo.currentData() == "keyboard" else "Cliques"
+        self._clicks_label.setText(f"{prefix}: {self._last_click_count}")
 
     def _on_any_value_changed(self) -> None:
         if self._preset_combo.currentIndex() > 0:
@@ -695,6 +930,14 @@ class AutoClickerTab(QWidget):
         self.config_changed.emit()
 
     def _update_dynamic_controls(self) -> None:
+        is_kb = self._target_combo.currentData() == "keyboard"
+        self._click_title.setText(LABEL_CARD_KEY if is_kb else LABEL_CARD_CLICK)
+        self._button_label.setVisible(not is_kb)
+        self._button_combo.setVisible(not is_kb)
+        self._key_label.setVisible(is_kb)
+        self._key_row_widget.setVisible(is_kb)
+        self._pos_card.setVisible(not is_kb)
+
         if self._state == "idle" and not self._other_busy:
             is_hold = self._type_combo.currentData() == "hold"
             self._repeat_count_spin.setEnabled(
@@ -703,19 +946,28 @@ class AutoClickerTab(QWidget):
             self._rb_count.setEnabled(not is_hold)
             self._rb_infinite.setEnabled(not is_hold)
             self._hold_ms_spin.setEnabled(not is_hold)
-            fixed = self._rb_fixed_pos.isChecked()
+            fixed = self._rb_fixed_pos.isChecked() and not is_kb
             self._x_spin.setEnabled(fixed)
             self._y_spin.setEnabled(fixed)
             self._pos_jitter_spin.setEnabled(fixed)
 
         if int(self._hold_ms_spin.value()) == 0:
             self._hold_ms_spin.setToolTip(
-                "0 ms dispara clique em lote único [S2]. Jogos 3D/60 Hz (ex.: Roblox/Unity) recomendam >= 10 ms."
+                LABEL_HOLD_KEY_ZERO_TOOLTIP
+                if is_kb
+                else "0 ms dispara clique em lote único [S2]. Jogos 3D/60 Hz (ex.: Roblox/Unity) recomendam >= 10 ms."
             )
         else:
             self._hold_ms_spin.setToolTip(
-                "Tempo que o botão fica pressionado em cada clique (jogos 60 Hz)."
+                LABEL_HOLD_KEY_TOOLTIP
+                if is_kb
+                else "Tempo que o botão fica pressionado em cada clique (jogos 60 Hz)."
             )
+
+        self._extras_host.sync_height()
+        self._fixed_host.sync_height()
+        self._activation_host.sync_height()
+        self._refresh_hold_warning()
 
         cfg = self.get_config()
         if cfg.click_type == "hold":
@@ -758,3 +1010,28 @@ class AutoClickerTab(QWidget):
 
         _repolish(self._effective_label)
         _repolish(self._ms_spin)
+
+    def _refresh_hold_warning(self) -> None:
+        is_hold_mode = self._activation_combo.currentData() == "hold"
+        if not is_hold_mode:
+            self._hold_warning_lbl.setVisible(False)
+            return
+        t = get_tokens(self._theme)
+        trigger = self._hotkeys.autoclicker_toggle
+        msg = ""
+        if trigger is None:
+            msg = LABEL_HOLD_NO_HOTKEY
+        else:
+            is_kb = self._target_combo.currentData() == "keyboard"
+            if is_kb and trigger.vk_code == self._key_vk_code:
+                msg = LABEL_HOLD_CONFLICT
+            elif not is_kb and trigger.mouse_button_name == self._button_combo.currentData():
+                msg = LABEL_HOLD_CONFLICT
+        if msg:
+            self._hold_warning_lbl.setStyleSheet(
+                f"color: {t['warning']}; font-size: 11px; font-weight: 600;"
+            )
+            self._hold_warning_lbl.setText(msg)
+            self._hold_warning_lbl.setVisible(True)
+        else:
+            self._hold_warning_lbl.setVisible(False)

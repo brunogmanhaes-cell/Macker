@@ -489,16 +489,21 @@ class MiniPipWindow(QWidget):
         other_active = bool(any_busy) and not clicker_active
         self._preset_combo.setEnabled(not clicker_active and not other_active)
         self._clicker_btn.setEnabled(clicker_active or not other_active)
-        self._clicker_summary.setText(config.summary_label())
+        hold_tag = " (Hold)" if config.activation_mode == "hold" else ""
+        self._clicker_summary.setText(f"{config.summary_label()}{hold_tag}")
         is_clamped = config.click_type != "hold" and config.is_interval_clamped
         self._clicker_summary.setProperty("clamped", "true" if is_clamped else "false")
         self._clicker_summary.setToolTip(CLAMPED_INTERVAL_TOOLTIP if is_clamped else "")
         _repolish(self._clicker_summary)
         self._clicks_badge.setText(str(clicks))
         pos_txt = (
-            f"{config.fixed_x}, {config.fixed_y}"
-            if config.position_mode == "fixed"
-            else "Cursor"
+            "Teclado"
+            if config.target_kind == "keyboard"
+            else (
+                f"{config.fixed_x}, {config.fixed_y}"
+                if config.position_mode == "fixed"
+                else "Cursor"
+            )
         )
         self._clicker_meta.setText(f"Alvo: {target_label}  •  {pos_txt}")
         self._refresh_buttons()

@@ -19,10 +19,12 @@ from macker.native.win32_types import (
     CTRL_VKS,
     MODIFIER_VKS,
     SHIFT_VKS,
+    VK_XBUTTON1,
+    VK_XBUTTON2,
     get_cursor_pos,
 )
 
-GUARD_MOUSE_OWNER = "user_input_guard"
+GUARD_MOUSE_OWNER = "stop_on_move"
 
 
 class UserInputGuard:
@@ -88,12 +90,21 @@ class UserInputGuard:
 
         self._hook_manager.add_keyboard_listener(self._on_keyboard_event)
         self._hook_manager.add_mouse_listener(self._on_mouse_event)
-        self._hook_manager.set_mouse_requirement(
-            GUARD_MOUSE_OWNER,
-            buttons=True,
-            movement=True,
-            throttle_ms=15,
-        )
+        set_src = getattr(self._hook_manager, "set_mouse_capture_source", None)
+        if callable(set_src):
+            set_src(
+                GUARD_MOUSE_OWNER,
+                buttons=True,
+                movement=True,
+                throttle_ms=15,
+            )
+        else:
+            self._hook_manager.set_mouse_requirement(
+                GUARD_MOUSE_OWNER,
+                buttons=True,
+                movement=True,
+                throttle_ms=15,
+            )
 
     def disarm(self) -> None:
         """Desativa o monitoramento e libera o requisito WH_MOUSE_LL imediatamente."""
@@ -166,6 +177,10 @@ class UserInputGuard:
                     return
                 reason = "mouse_move"
             elif ev.event_type in ("down", "wheel"):
+                if ev.event_type == "down" and ev.button in ("x1", "x2"):
+                    btn_vk = VK_XBUTTON1 if ev.button == "x1" else VK_XBUTTON2
+                    if self._matches_any_hotkey_locked(btn_vk):
+                        return
                 reason = f"mouse_{ev.event_type}"
             else:
                 return

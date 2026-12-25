@@ -209,9 +209,9 @@ class Win32InputSimulator:
         norm_y = int(round(((y - vy) * 65535) / denom_y))
         return max(0, min(65535, norm_x)), max(0, min(65535, norm_y))
 
-    def _send_key(
+    def _build_key_input(
         self, vk_code: int, scan_code: int, extended: bool, is_up: bool
-    ) -> None:
+    ) -> INPUT:
         vk = int(vk_code)
         sc = 0 if vk in _VK_ONLY_KEYS else (int(scan_code) or vk_to_scan_code(vk))
         flags = KEYEVENTF_KEYUP if is_up else 0
@@ -238,13 +238,26 @@ class Win32InputSimulator:
 
         inp = INPUT(type=INPUT_KEYBOARD)
         inp.union.ki = ki
-        self._dispatch_send(inp)
+        return inp
+
+    def _send_key(
+        self, vk_code: int, scan_code: int, extended: bool, is_up: bool
+    ) -> None:
+        self._dispatch_send(self._build_key_input(vk_code, scan_code, extended, is_up))
 
     def key_down(self, vk_code: int, scan_code: int, extended: bool = False) -> None:
         self._send_key(vk_code, scan_code, extended, is_up=False)
 
     def key_up(self, vk_code: int, scan_code: int, extended: bool = False) -> None:
         self._send_key(vk_code, scan_code, extended, is_up=True)
+
+    def key_tap(self, vk_code: int, scan_code: int, extended: bool = False) -> None:
+        """Envia key_down + key_up em um único lote SendInput com MACKER_EXTRA_INFO."""
+        batch = [
+            self._build_key_input(vk_code, scan_code, extended, is_up=False),
+            self._build_key_input(vk_code, scan_code, extended, is_up=True),
+        ]
+        self._dispatch_send_batch(batch)
 
     def mouse_move(self, x: int, y: int) -> None:
         nx, ny = self._normalize_virtual_desktop(

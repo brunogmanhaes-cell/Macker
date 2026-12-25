@@ -5,7 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from macker.models import KeyboardAction, MacroDocument, MouseEvent
+from macker.core.mouse_simplify import preview_simplify_mouse_movement
+from macker.models import (
+    HumanizationConfig,
+    KeyboardAction,
+    MacroDocument,
+    MouseEvent,
+)
+from macker.models.events import _new_id
 
 _MAX_HISTORY = 100
 
@@ -95,6 +102,10 @@ class MacroEditorService:
         self._document.infinite_repeat = document.infinite_repeat
         self._document.playback_speed = document.playback_speed
         self._document.cycle_delay_ms = document.cycle_delay_ms
+        self._document.playback_activation_mode = document.playback_activation_mode
+        self._document.humanization = HumanizationConfig.from_dict(
+            document.humanization.to_dict()
+        )
         self._normalize_keyboard_order()
         self._dirty = bool(dirty)
 
@@ -410,6 +421,81 @@ class MacroEditorService:
         for ev in self._document.mouse_events:
             ev.timestamp_ms = max(0, ev.timestamp_ms - offset)
         return offset
+
+    def simplify_mouse_movement(self, epsilon_px: float = 2.0) -> tuple[int, int]:
+        """Simplifica trechos contíguos de `move` via RDP em 1 passo atômico de Undo."""
+        simplified, before_count, after_count = preview_simplify_mouse_movement(
+            self._document.mouse_events, epsilon_px
+        )
+        if after_count < before_count:
+            self._push_undo()
+            self._document.mouse_events = simplified
+        return before_count, after_count
+
+    def append_document(
+        self,
+        extra: MacroDocument,
+        *,
+        gap_ms: int = 100,
+    ) -> None:
+        """Anexa eventos de `extra` ao final da macro atual em 1 passo atômico de Undo."""
+        if isinstance(gap_ms, bool) or not isinstance(gap_ms, int) or gap_ms < 0:
+            raise ValueError(f"gap_ms deve ser inteiro >= 0: {gap_ms!r}")
+        if extra.is_empty:
+            return
+
+        base_offset = (
+            0
+            if self._document.is_empty
+            else (self._document.total_duration_ms + gap_ms)
+        )
+        self._push_undo()
+        used_ids = {a.id for a in self._document.keyboard_actions} | {
+            m.id for m in self._document.mouse_events
+        }
+
+        for action in extra.keyboard_actions:
+            new_id = action.id
+            if not new_id or new_id in used_ids:
+                new_id = _new_id("kb")
+                while new_id in used_ids:
+                    new_id = _new_id("kb")
+            used_ids.add(new_id)
+            self._document.keyboard_actions.append(
+                KeyboardAction(
+                    id=new_id,
+                    vk_code=action.vk_code,
+                    scan_code=action.scan_code,
+                    extended=action.extended,
+                    key_name=action.key_name,
+                    start_ms=action.start_ms + base_offset,
+                    duration_ms=action.duration_ms,
+                    editable=True,
+                )
+            )
+
+        for ev in extra.mouse_events:
+            new_id = ev.id
+            if not new_id or new_id in used_ids:
+                new_id = _new_id("ms")
+                while new_id in used_ids:
+                    new_id = _new_id("ms")
+            used_ids.add(new_id)
+            self._document.mouse_events.append(
+                MouseEvent(
+                    id=new_id,
+                    event_type=ev.event_type,
+                    timestamp_ms=ev.timestamp_ms + base_offset,
+                    x=ev.x,
+                    y=ev.y,
+                    button=ev.button,
+                    wheel_delta=ev.wheel_delta,
+                    editable=False,
+                )
+            )
+
+        self._normalize_keyboard_order()
+        self._document.mouse_events.sort(key=lambda item: item.timestamp_ms)
 
     def get_timeline(
         self, *, keyboard_only: bool = False, search_query: str = ""

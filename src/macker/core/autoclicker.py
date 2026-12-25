@@ -7,6 +7,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
 from macker.models import (
@@ -23,6 +24,16 @@ from macker.native.win32_window import (
 
 ClickerState = Literal["idle", "running", "paused_focus", "paused_user"]
 WaitFn = Callable[[float, threading.Event | None], bool]
+
+
+@dataclass
+class _HeldState:
+    mouse_button: str | None = None
+    key: tuple[int, int, bool] | None = None
+
+    @property
+    def is_held(self) -> bool:
+        return self.mouse_button is not None or self.key is not None
 
 
 class AutoClickerService:
@@ -202,7 +213,7 @@ class AutoClickerService:
     def _resolve_position(
         self, config: AutoClickerConfig
     ) -> tuple[int | None, int | None]:
-        if config.position_mode != "fixed":
+        if config.target_kind == "keyboard" or config.position_mode != "fixed":
             return None, None
         x = config.fixed_x
         y = config.fixed_y
@@ -212,23 +223,28 @@ class AutoClickerService:
             y += self._rng.randint(-r, r)
         return x, y
 
-    def _release_button(self, held_ref: list[str | None]) -> None:
-        if held_ref[0] is not None:
-            btn = held_ref[0]
-            held_ref[0] = None
+    def _release_held(self, held: _HeldState) -> None:
+        if held.mouse_button is not None:
+            btn = held.mouse_button
+            held.mouse_button = None
             with contextlib.suppress(Exception):
                 self._input.mouse_up(btn)
+        if held.key is not None:
+            vk, sc, ext = held.key
+            held.key = None
+            with contextlib.suppress(Exception):
+                self._input.key_up(vk, sc, ext)
 
     def _ensure_focus(
         self,
         run_id: int,
         stop_event: threading.Event,
         target: TargetWindowConfig,
-        held_ref: list[str | None],
+        held: _HeldState,
     ) -> bool:
         while not stop_event.is_set():
             if self._user_pause_event.is_set():
-                self._release_button(held_ref)
+                self._release_held(held)
                 self._emit_state(run_id, "paused_user")
                 while self._user_pause_event.is_set() and not stop_event.is_set():
                     if not self._wait_fn(self._clock() + 0.050, stop_event):
@@ -243,7 +259,7 @@ class AutoClickerService:
             if not target.is_window_targeted or self._focus_checker(target):
                 return True
 
-            self._release_button(held_ref)
+            self._release_held(held)
             self._emit_state(run_id, "paused_focus")
 
             while not stop_event.is_set():
@@ -273,7 +289,7 @@ class AutoClickerService:
         config: AutoClickerConfig,
         target: TargetWindowConfig,
     ) -> None:
-        held_ref: list[str | None] = [None]
+        held = _HeldState()
         timer_ctx = (
             HighResolutionTimer()
             if self._use_high_res_timer
@@ -288,28 +304,33 @@ class AutoClickerService:
                 refresh_metrics()
             with timer_ctx:
                 if config.click_type == "hold":
-                    self._run_hold_loop(run_id, stop_event, config, target, held_ref)
+                    self._run_hold_loop(run_id, stop_event, config, target, held)
                     return
 
                 max_clicks = (
                     config.repeat_count if config.repeat_mode == "count" else None
                 )
                 count = 0
+                active_hold_ms = (
+                    config.key_hold_ms
+                    if config.target_kind == "keyboard"
+                    else config.click_hold_ms
+                )
                 while not stop_event.is_set():
                     if max_clicks is not None and count >= max_clicks:
                         break
-                    if not self._ensure_focus(run_id, stop_event, target, held_ref):
+                    if not self._ensure_focus(run_id, stop_event, target, held):
                         break
 
                     cycle_start = self._clock()
                     delay_s = self._next_interval_seconds(config)
                     pos_x, pos_y = self._resolve_position(config)
-                    clicked = self._perform_click(
+                    clicked = self._perform_action(
                         config,
                         pos_x,
                         pos_y,
                         stop_event,
-                        held_ref,
+                        held,
                         effective_interval_s=delay_s,
                         target=target,
                     )
@@ -326,13 +347,11 @@ class AutoClickerService:
                         break
 
                     end_wait = cycle_start + delay_s
-                    if config.click_hold_ms > 0:
+                    if active_hold_ms > 0:
                         end_wait = max(end_wait, self._clock() + 0.002)
                     if target.is_window_targeted:
                         while not stop_event.is_set() and self._clock() < end_wait:
-                            if not self._ensure_focus(
-                                run_id, stop_event, target, held_ref
-                            ):
+                            if not self._ensure_focus(run_id, stop_event, target, held):
                                 return
                             step = min(end_wait, self._clock() + 0.050)
                             if not self._wait_fn(step, stop_event):
@@ -341,12 +360,10 @@ class AutoClickerService:
                         if not self._wait_fn(end_wait, stop_event):
                             break
                         if self._user_pause_event.is_set():
-                            if not self._ensure_focus(
-                                run_id, stop_event, target, held_ref
-                            ):
+                            if not self._ensure_focus(run_id, stop_event, target, held):
                                 return
         finally:
-            self._release_button(held_ref)
+            self._release_held(held)
             self._emit_state(run_id, "idle")
 
     def _run_hold_loop(
@@ -355,21 +372,30 @@ class AutoClickerService:
         stop_event: threading.Event,
         config: AutoClickerConfig,
         target: TargetWindowConfig,
-        held_ref: list[str | None],
+        held: _HeldState,
     ) -> None:
         while not stop_event.is_set():
-            if not self._ensure_focus(run_id, stop_event, target, held_ref):
+            if not self._ensure_focus(run_id, stop_event, target, held):
                 return
-            if held_ref[0] is None:
-                pos_x, pos_y = self._resolve_position(config)
-                if (
-                    self._on_app_mouse_move is not None
-                    and pos_x is not None
-                    and pos_y is not None
-                ):
-                    self._on_app_mouse_move(pos_x, pos_y)
-                self._input.mouse_down(config.button, pos_x, pos_y)
-                held_ref[0] = config.button
+            if not held.is_held:
+                if config.target_kind == "keyboard":
+                    key_sig = (
+                        config.key_vk_code,
+                        config.key_scan_code,
+                        config.key_extended,
+                    )
+                    self._input.key_down(*key_sig)
+                    held.key = key_sig
+                else:
+                    pos_x, pos_y = self._resolve_position(config)
+                    if (
+                        self._on_app_mouse_move is not None
+                        and pos_x is not None
+                        and pos_y is not None
+                    ):
+                        self._on_app_mouse_move(pos_x, pos_y)
+                    self._input.mouse_down(config.button, pos_x, pos_y)
+                    held.mouse_button = config.button
                 with self._lock:
                     self._clicks_performed += 1
             if not self._wait_fn(self._clock() + 0.050, stop_event):
@@ -400,12 +426,12 @@ class AutoClickerService:
 
     def _single_pulse(
         self,
-        button: str,
+        config: AutoClickerConfig,
         x: int | None,
         y: int | None,
         hold_s: float,
         stop_event: threading.Event,
-        held_ref: list[str | None],
+        held: _HeldState,
         *,
         target: TargetWindowConfig | None = None,
     ) -> bool:
@@ -414,28 +440,44 @@ class AutoClickerService:
                 return False
         if self._user_pause_event.is_set():
             return False
+
+        if config.target_kind == "keyboard":
+            vk, sc, ext = config.key_vk_code, config.key_scan_code, config.key_extended
+            if hold_s <= 0.0:
+                tap_fn = getattr(self._input, "key_tap", None)
+                if callable(tap_fn):
+                    tap_fn(vk, sc, ext)
+                    return True
+            self._input.key_down(vk, sc, ext)
+            held.key = (vk, sc, ext)
+            ok = True
+            if hold_s > 0.0:
+                ok = self._wait_with_focus_abort(hold_s, stop_event, target)
+            self._release_held(held)
+            return ok
+
         if self._on_app_mouse_move is not None and x is not None and y is not None:
             self._on_app_mouse_move(x, y)
         if hold_s <= 0.0:
             batch_click = getattr(self._input, "mouse_click", None)
             if callable(batch_click):
-                batch_click(button, x, y)
+                batch_click(config.button, x, y)
                 return True
-        self._input.mouse_down(button, x, y)
-        held_ref[0] = button
+        self._input.mouse_down(config.button, x, y)
+        held.mouse_button = config.button
         ok = True
         if hold_s > 0.0:
             ok = self._wait_with_focus_abort(hold_s, stop_event, target)
-        self._release_button(held_ref)
+        self._release_held(held)
         return ok
 
-    def _perform_click(
+    def _perform_action(
         self,
         config: AutoClickerConfig,
         x: int | None,
         y: int | None,
         stop_event: threading.Event,
-        held_ref: list[str | None],
+        held: _HeldState,
         *,
         effective_interval_s: float | None = None,
         target: TargetWindowConfig | None = None,
@@ -445,23 +487,28 @@ class AutoClickerService:
             if effective_interval_s is not None
             else (config.base_interval_ms / 1000.0)
         )
+        raw_hold_ms = (
+            config.key_hold_ms
+            if config.target_kind == "keyboard"
+            else config.click_hold_ms
+        )
         max_hold_s = max(0.0, eff_s - 0.002)
-        hold_s = min(config.click_hold_ms / 1000.0, max_hold_s) if config.click_hold_ms > 0 else 0.0
+        hold_s = min(raw_hold_ms / 1000.0, max_hold_s) if raw_hold_ms > 0 else 0.0
 
         if config.click_type == "single":
             return self._single_pulse(
-                config.button, x, y, hold_s, stop_event, held_ref, target=target
+                config, x, y, hold_s, stop_event, held, target=target
             )
         if config.click_type == "double":
             double_max = max(0.0, (eff_s - 0.004) / 3.0)
             double_hold_s = min(hold_s, double_max) if hold_s > 0 else 0.0
             if not self._single_pulse(
-                config.button,
+                config,
                 x,
                 y,
                 double_hold_s,
                 stop_event,
-                held_ref,
+                held,
                 target=target,
             ):
                 return False
@@ -469,7 +516,7 @@ class AutoClickerService:
                 return False
             gap_s = (
                 min(0.025, max(0.002, eff_s / 4.0))
-                if config.click_hold_ms > 0
+                if raw_hold_ms > 0
                 else min(0.025, eff_s / 4.0)
             )
             if gap_s > 0 and not self._wait_with_focus_abort(gap_s, stop_event, target):
@@ -478,12 +525,12 @@ class AutoClickerService:
                 if not self._focus_checker(target):
                     return False
             return self._single_pulse(
-                config.button,
+                config,
                 x,
                 y,
                 double_hold_s,
                 stop_event,
-                held_ref,
+                held,
                 target=target,
             )
         return True

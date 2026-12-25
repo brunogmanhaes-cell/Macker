@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 VK_NAMES: dict[int, str] = {
+    0x05: "Mouse X1",
+    0x06: "Mouse X2",
     0x08: "Backspace",
     0x09: "Tab",
     0x0D: "Enter",
@@ -67,6 +69,7 @@ CTRL_VKS: frozenset[int] = frozenset({0x11, 0xA2, 0xA3})
 SHIFT_VKS: frozenset[int] = frozenset({0x10, 0xA0, 0xA1})
 ALT_VKS: frozenset[int] = frozenset({0x12, 0xA4, 0xA5})
 MODIFIER_VKS: frozenset[int] = CTRL_VKS | SHIFT_VKS | ALT_VKS
+MOUSE_TRIGGER_VKS: frozenset[int] = frozenset({0x05, 0x06})
 
 
 def get_static_key_name(vk_code: int, extended: bool = False) -> str | None:

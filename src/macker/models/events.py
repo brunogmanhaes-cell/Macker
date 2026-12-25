@@ -9,6 +9,7 @@ from uuid import uuid4
 
 MouseEventType = Literal["move", "down", "up", "wheel"]
 MouseButton = Literal["left", "middle", "right", "x1", "x2"]
+ActivationMode = Literal["toggle", "hold"]
 _VALID_MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "middle", "right", "x1", "x2"})
 
 
@@ -288,6 +289,85 @@ class MouseEvent:
 
 
 @dataclass
+class HumanizationConfig:
+    """Parâmetros opcionais de humanização user-mode (defaults determinísticos)."""
+
+    speed_variance_pct: float = 0.0
+    key_duration_jitter_ms: int = 0
+    cycle_delay_jitter_ms: int = 0
+    smooth_mouse_curves: bool = False
+    curve_steps: int = 12
+
+    def __post_init__(self) -> None:
+        sv = _require_finite_float(self.speed_variance_pct, "speed_variance_pct")
+        self.speed_variance_pct = max(0.0, min(30.0, sv))
+
+        kdj = _require_int(self.key_duration_jitter_ms, "key_duration_jitter_ms")
+        self.key_duration_jitter_ms = max(0, min(100, kdj))
+
+        cdj = _require_int(self.cycle_delay_jitter_ms, "cycle_delay_jitter_ms")
+        self.cycle_delay_jitter_ms = max(0, min(5000, cdj))
+
+        if not isinstance(self.smooth_mouse_curves, bool):
+            raise ValueError(
+                f"smooth_mouse_curves inválido: {self.smooth_mouse_curves!r}"
+            )
+        steps = _require_int(self.curve_steps, "curve_steps")
+        self.curve_steps = max(2, min(30, steps))
+
+    @property
+    def is_active(self) -> bool:
+        return (
+            self.speed_variance_pct > 0.0
+            or self.key_duration_jitter_ms > 0
+            or self.cycle_delay_jitter_ms > 0
+            or self.smooth_mouse_curves
+        )
+
+    def summary_label(self) -> str:
+        if not self.is_active:
+            return "Desligada"
+        parts: list[str] = []
+        if self.speed_variance_pct > 0.0:
+            parts.append(f"±{self.speed_variance_pct:.0f}% vel")
+        if self.key_duration_jitter_ms > 0:
+            parts.append(f"±{self.key_duration_jitter_ms} ms")
+        if self.cycle_delay_jitter_ms > 0:
+            parts.append(f"±{self.cycle_delay_jitter_ms} ms pausa")
+        if self.smooth_mouse_curves:
+            parts.append("Curvas")
+        return " • ".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "speed_variance_pct": self.speed_variance_pct,
+            "key_duration_jitter_ms": self.key_duration_jitter_ms,
+            "cycle_delay_jitter_ms": self.cycle_delay_jitter_ms,
+            "smooth_mouse_curves": self.smooth_mouse_curves,
+            "curve_steps": self.curve_steps,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> HumanizationConfig:
+        if not data or not isinstance(data, dict):
+            return cls()
+        raw_sv = data.get("speed_variance_pct", 0.0)
+        raw_kdj = data.get("key_duration_jitter_ms", 0)
+        raw_cdj = data.get("cycle_delay_jitter_ms", 0)
+        raw_smooth = data.get("smooth_mouse_curves", False)
+        if not isinstance(raw_smooth, bool):
+            raw_smooth = False
+        raw_steps = data.get("curve_steps", 12)
+        return cls(
+            speed_variance_pct=0.0 if raw_sv is None else raw_sv,
+            key_duration_jitter_ms=0 if raw_kdj is None else raw_kdj,
+            cycle_delay_jitter_ms=0 if raw_cdj is None else raw_cdj,
+            smooth_mouse_curves=raw_smooth,
+            curve_steps=12 if raw_steps is None else raw_steps,
+        )
+
+
+@dataclass
 class MacroDocument:
     """Documento completo de uma macro gravada pelo Macker."""
 
@@ -300,6 +380,8 @@ class MacroDocument:
     infinite_repeat: bool = False
     playback_speed: float = 1.0
     cycle_delay_ms: int = 0
+    playback_activation_mode: ActivationMode = "toggle"
+    humanization: HumanizationConfig = field(default_factory=HumanizationConfig)
 
     def __post_init__(self) -> None:
         self.name = str(self.name or "Nova Macro")
@@ -314,6 +396,10 @@ class MacroDocument:
 
         delay = _require_int(self.cycle_delay_ms, "cycle_delay_ms")
         self.cycle_delay_ms = max(0, delay)
+        if self.playback_activation_mode not in ("toggle", "hold"):
+            raise ValueError(
+                f"playback_activation_mode inválido: {self.playback_activation_mode!r}"
+            )
 
         seen_ids: set[str] = set()
         for action in self.keyboard_actions:
@@ -353,6 +439,8 @@ class MacroDocument:
             "infinite_repeat": self.infinite_repeat,
             "playback_speed": self.playback_speed,
             "cycle_delay_ms": self.cycle_delay_ms,
+            "playback_activation_mode": self.playback_activation_mode,
+            "humanization": self.humanization.to_dict(),
             "keyboard_actions": [a.to_dict() for a in self.keyboard_actions],
             "mouse_events": [e.to_dict() for e in self.mouse_events],
         }
@@ -401,6 +489,15 @@ class MacroDocument:
         raw_delay = data.get("cycle_delay_ms", 0)
         delay = _require_int(0 if raw_delay is None else raw_delay, "cycle_delay_ms")
 
+        raw_act = str(data.get("playback_activation_mode") or "toggle").strip().lower()
+        act_mode: ActivationMode = "hold" if raw_act == "hold" else "toggle"
+        raw_hum = data.get("humanization")
+        humanization = (
+            HumanizationConfig.from_dict(raw_hum)
+            if isinstance(raw_hum, dict)
+            else HumanizationConfig()
+        )
+
         return cls(
             version=str(data.get("version") or "2.0"),
             name=str(data.get("name") or "Macro Sem Nome"),
@@ -409,6 +506,8 @@ class MacroDocument:
             infinite_repeat=infinite_repeat,
             playback_speed=speed,
             cycle_delay_ms=delay,
+            playback_activation_mode=act_mode,
+            humanization=humanization,
             keyboard_actions=[KeyboardAction.from_dict(item) for item in kb_list],
             mouse_events=[MouseEvent.from_dict(item) for item in ms_list],
         )

@@ -44,6 +44,7 @@ from .library import (
     save_macro_to_library,
 )
 from .logging_setup import get_default_log_path, setup_logging
+from .mouse_simplify import preview_simplify_mouse_movement, rdp_simplify_indices
 from .player import MacroPlayerService, PlaybackState, ScheduledInput, build_schedule
 from .recorder import LiveKeyHold, LiveRecordingSnapshot, MacroRecorderService
 from .sound_feedback import SoundEvent, play_feedback_tone
@@ -133,6 +134,8 @@ __all__ = [
     "parse_semver",
     "parse_sha256_sidecar",
     "play_feedback_tone",
+    "preview_simplify_mouse_movement",
+    "rdp_simplify_indices",
     "rename_library_macro",
     "save_config",
     "save_macro",

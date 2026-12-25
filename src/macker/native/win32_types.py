@@ -77,6 +77,10 @@ MOUSEEVENTF_ABSOLUTE = 0x8000
 XBUTTON1 = 0x0001
 XBUTTON2 = 0x0002
 
+# Virtual-Key codes para botões laterais do mouse (gatilhos Hold-to-Run / Hotkeys)
+VK_XBUTTON1 = 0x05
+VK_XBUTTON2 = 0x06
+
 # Métricas do Virtual Desktop (suporte a múltiplos monitores)
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77

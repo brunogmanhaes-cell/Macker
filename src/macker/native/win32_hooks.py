@@ -93,6 +93,7 @@ class Win32HookManager:
         self._keyboard_listeners: list[KeyboardListener] = []
         self._mouse_listeners: list[MouseListener] = []
         self._key_capture_callback: KeyboardListener | None = None
+        self._mouse_capture_callback: MouseListener | None = None
         self._ignore_external_injected = bool(ignore_external_injected)
 
         # Estado de instalação e filtro na origem (tupla imutável lida atomicamente no callback)
@@ -147,6 +148,11 @@ class Win32HookManager:
         with self._listeners_lock:
             self._key_capture_callback = callback
 
+    def set_mouse_capture_callback(self, callback: MouseListener | None) -> None:
+        """Define (ou limpa) listener temporário para captura de X1/X2 em atalhos."""
+        with self._listeners_lock:
+            self._mouse_capture_callback = callback
+
     def _recompute_mouse_cfg_locked(self) -> None:
         if not self._mouse_requirements:
             self._mouse_cfg = (False, False, 0.010)
@@ -181,6 +187,22 @@ class Win32HookManager:
                 self._mouse_requirements.pop(owner, None)
             self._recompute_mouse_cfg_locked()
         self._post_sync_mouse_hook()
+
+    def set_mouse_capture_source(
+        self,
+        source: str,
+        *,
+        buttons: bool,
+        movement: bool,
+        throttle_ms: int = 10,
+    ) -> None:
+        """Alias multi-consumidor (v3.2.0) sobre set_mouse_requirement."""
+        self.set_mouse_requirement(
+            source,
+            buttons=buttons,
+            movement=movement,
+            throttle_ms=throttle_ms,
+        )
 
     def clear_mouse_requirement(self, owner: str) -> None:
         """Remove os requisitos de captura WH_MOUSE_LL de um proprietário."""
@@ -256,6 +278,7 @@ class Win32HookManager:
             self._recompute_mouse_cfg_locked()
         self._kb_hook_installed = False
         self.set_key_capture_callback(None)
+        self.set_mouse_capture_callback(None)
 
         if self._hook_thread_id:
             user32.PostThreadMessageW(self._hook_thread_id, WM_QUIT, 0, 0)
@@ -447,6 +470,11 @@ class Win32HookManager:
                     if isinstance(event, RawKeyboardEvent)
                     else None
                 )
+                mouse_capture_cb = (
+                    self._mouse_capture_callback
+                    if isinstance(event, RawMouseEvent)
+                    else None
+                )
                 if isinstance(event, RawKeyboardEvent):
                     kb_listeners = list(self._keyboard_listeners)
                 else:
@@ -459,6 +487,18 @@ class Win32HookManager:
                     logger.exception("Erro no callback de captura de tecla")
                 if event.is_down:
                     continue
+
+            if (
+                mouse_capture_cb is not None
+                and isinstance(event, RawMouseEvent)
+                and event.event_type == "down"
+                and event.button in ("x1", "x2")
+            ):
+                try:
+                    mouse_capture_cb(event)
+                except Exception:
+                    logger.exception("Erro no callback de captura de mouse")
+                continue
 
             if isinstance(event, RawKeyboardEvent):
                 for kb_listener in kb_listeners:
