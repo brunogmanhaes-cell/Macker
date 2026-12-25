@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import queue
@@ -85,7 +86,12 @@ class Win32HookManager:
       diálogos de edição de tecla e configuração de atalhos compostos.
     """
 
-    def __init__(self, *, ignore_external_injected: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        ignore_external_injected: bool = False,
+        on_hook_error: Callable[[str], None] | None = None,
+    ) -> None:
         self._event_queue: queue.Queue[RawKeyboardEvent | RawMouseEvent | None] = (
             queue.Queue()
         )
@@ -95,6 +101,7 @@ class Win32HookManager:
         self._key_capture_callback: KeyboardListener | None = None
         self._mouse_capture_callback: MouseListener | None = None
         self._ignore_external_injected = bool(ignore_external_injected)
+        self._on_hook_error = on_hook_error
 
         # Estado de instalação e filtro na origem (tupla imutável lida atomicamente no callback)
         self._mouse_requirements: dict[str, tuple[bool, bool, float]] = {}
@@ -111,6 +118,7 @@ class Win32HookManager:
         self._dispatch_thread: threading.Thread | None = None
         self._hook_thread_id: int = 0
         self._kb_hook_installed = False
+        self._mouse_hook_installed = False
         self._last_error = ""
         self._ready_event = threading.Event()
         self._running = False
@@ -118,6 +126,10 @@ class Win32HookManager:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def is_mouse_hook_installed(self) -> bool:
+        return self._mouse_hook_installed
 
     @property
     def last_error(self) -> str:
@@ -277,6 +289,7 @@ class Win32HookManager:
             self._mouse_requirements.clear()
             self._recompute_mouse_cfg_locked()
         self._kb_hook_installed = False
+        self._mouse_hook_installed = False
         self.set_key_capture_callback(None)
         self.set_mouse_capture_callback(None)
 
@@ -305,17 +318,27 @@ class Win32HookManager:
     def _sync_mouse_hook_on_thread(self) -> None:
         """Deve rodar exclusivamente na HookThread."""
         if self._want_mouse_hook and not self._mouse_hook:
+            ctypes.set_last_error(0)
             self._mouse_hook = user32.SetWindowsHookExW(
                 WH_MOUSE_LL, self._mouse_proc, None, 0
             )
             if not self._mouse_hook:
-                logger.error(
-                    "Falha ao instalar WH_MOUSE_LL (GetLastError=%s)",
-                    ctypes.get_last_error(),
-                )
+                err = int(ctypes.get_last_error())
+                msg = f"Falha ao instalar WH_MOUSE_LL (GetLastError={err})"
+                self._last_error = msg
+                self._mouse_hook_installed = False
+                logger.error("%s", msg)
+                if self._on_hook_error is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_hook_error(msg)
+            else:
+                self._mouse_hook_installed = True
+                if "WH_MOUSE_LL" in self._last_error:
+                    self._last_error = ""
         elif not self._want_mouse_hook and self._mouse_hook:
             user32.UnhookWindowsHookEx(self._mouse_hook)
             self._mouse_hook = None
+            self._mouse_hook_installed = False
 
     def _hook_loop(self) -> None:
         msg = wintypes.MSG()
@@ -325,6 +348,7 @@ class Win32HookManager:
         self._kb_proc = HOOKPROC(self._keyboard_callback)
         self._mouse_proc = HOOKPROC(self._mouse_callback)
 
+        ctypes.set_last_error(0)
         self._kb_hook = user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, self._kb_proc, None, 0
         )
@@ -353,6 +377,7 @@ class Win32HookManager:
             if self._mouse_hook:
                 user32.UnhookWindowsHookEx(self._mouse_hook)
                 self._mouse_hook = None
+            self._mouse_hook_installed = False
             if self._kb_hook:
                 user32.UnhookWindowsHookEx(self._kb_hook)
                 self._kb_hook = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -97,13 +98,21 @@ def is_valid_custom_theme_id(theme_id: object) -> bool:
 
 def slugify_custom_theme_id(name: str, existing_ids: Iterable[str] = ()) -> str:
     """Gera um ID ``custom:<slug>`` único, válido e seguro para filesystem."""
-    normalized = unicodedata.normalize("NFKD", str(name or ""))
+    cleaned = str(name or "").strip()
+    normalized = unicodedata.normalize("NFKD", cleaned)
     ascii_text = normalized.encode("ascii", "ignore").decode("ascii").lower()
     raw_slug = _SLUG_NON_ALNUM_RE.sub("-", ascii_text)
     raw_slug = _MULTI_DASH_RE.sub("-", raw_slug).strip("-_")
 
     if not raw_slug or not raw_slug[0].isalnum():
-        raw_slug = raw_slug.lstrip("-_") or "tema"
+        stripped = raw_slug.lstrip("-_")
+        if stripped:
+            raw_slug = stripped
+        elif cleaned:
+            digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+            raw_slug = f"tema-{digest}"
+        else:
+            raw_slug = "tema"
 
     base = raw_slug[:MAX_CUSTOM_THEME_SLUG_LEN].rstrip("-_")
     if not base:

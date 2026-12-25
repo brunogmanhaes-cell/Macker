@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import time
 from ctypes import wintypes
@@ -55,6 +56,20 @@ class CliArgs:
     benchmark_output: Path | None = None
 
 
+def _is_unc_path_str(raw: str) -> bool:
+    return raw.startswith(("\\\\", "//"))
+
+
+def _resolve_cli_macro_path(path: Path) -> str:
+    raw = str(path)
+    if _is_unc_path_str(raw):
+        return raw
+    try:
+        return str(path.resolve())
+    except OSError:
+        return os.path.abspath(raw)
+
+
 def parse_cli_args(argv: list[str]) -> CliArgs:
     """Interpreta flags conhecidas e captura o primeiro arquivo de macro posicional."""
     restarting = False
@@ -65,16 +80,16 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
     skip_next = False
 
     for raw in argv:
+        arg = raw.strip()
         if expect_benchmark_output:
-            val = raw.strip()
-            if val:
-                benchmark_output = Path(val)
             expect_benchmark_output = False
-            continue
+            if arg and not arg.startswith("-"):
+                benchmark_output = Path(arg)
+                continue
         if skip_next:
             skip_next = False
-            continue
-        arg = raw.strip()
+            if not arg.startswith("--"):
+                continue
         if not arg:
             continue
         if arg == "--restarting":
@@ -99,7 +114,9 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
         if macro_file is None:
             candidate = Path(arg)
             lname = candidate.name.lower()
-            if candidate.exists() or any(lname.endswith(ext) for ext in _MACRO_SUFFIXES):
+            if candidate.is_file() or (
+                not candidate.is_dir() and any(lname.endswith(ext) for ext in _MACRO_SUFFIXES)
+            ):
                 macro_file = candidate
 
     return CliArgs(
@@ -175,7 +192,13 @@ def configure_application(app: QApplication) -> None:
 def _run_startup_benchmark(cli: CliArgs, t0: float) -> int:
     """Inicia a MainWindow sem hooks/mutex/IPC, mede startup_ms e encerra sem deadlock."""
     import json
-    import os
+
+    if cli.benchmark_output is not None and cli.benchmark_output.exists() and cli.benchmark_output.is_dir():
+        print(
+            f"Erro: --benchmark-output aponta para um diretório: {cli.benchmark_output}",
+            file=sys.stderr,
+        )
+        return 2
 
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
@@ -228,9 +251,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_startup_benchmark(cli, t0)
 
     guard = SingleInstanceGuard()
+    resolved_macro_str = (
+        _resolve_cli_macro_path(cli.macro_file) if cli.macro_file is not None else None
+    )
     if not guard.acquire(wait_timeout_s=3.0 if cli.restarting else 0.0):
-        action = "open_file" if cli.macro_file is not None else "activate"
-        target = str(cli.macro_file) if cli.macro_file is not None else None
+        action = "open_file" if resolved_macro_str is not None else "activate"
+        target = resolved_macro_str
         if send_ipc_command(action, target):
             return 0
         user32.MessageBoxW(
@@ -277,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
 
         window = MainWindow(
             enable_hooks=True,
-            initial_macro_file=cli.macro_file,
+            initial_macro_file=Path(resolved_macro_str) if resolved_macro_str is not None else None,
             is_restarting=cli.restarting,
             on_release_single_instance=_release_single_instance,
             on_reacquire_single_instance=_reacquire_single_instance,

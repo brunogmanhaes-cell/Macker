@@ -97,7 +97,9 @@ class KeyEditDialog(QDialog):
         self._start_spin.setRange(0, max_start)
         self._start_spin.setSingleStep(10)
         self._start_spin.setSuffix(" ms")
-        self._start_spin.setValue(initial_start)
+        self._start_spin.setValue(
+            max(self._start_spin.minimum(), min(self._start_spin.maximum(), int(initial_start)))
+        )
         form.addRow("Início:", self._start_spin)
 
         max_duration = min(2_147_483_647, max(86_400_000, int(initial_duration)))
@@ -105,7 +107,12 @@ class KeyEditDialog(QDialog):
         self._duration_spin.setRange(1, max_duration)
         self._duration_spin.setSingleStep(10)
         self._duration_spin.setSuffix(" ms")
-        self._duration_spin.setValue(initial_duration)
+        self._duration_spin.setValue(
+            max(
+                self._duration_spin.minimum(),
+                min(self._duration_spin.maximum(), int(initial_duration)),
+            )
+        )
         form.addRow("Duração:", self._duration_spin)
 
         root.addLayout(form)

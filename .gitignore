@@ -24,6 +24,10 @@ dist/
 macros/
 Architecture.md
 ROADMAP_*.md
+AUDITORIA*.md
+auditoria*.md
+*.macker
+/library_meta.json
 .DS_Store
 Thumbs.db
 .vscode/

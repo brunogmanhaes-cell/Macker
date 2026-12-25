@@ -7,6 +7,9 @@ from typing import Literal
 
 from macker.core.mouse_simplify import preview_simplify_mouse_movement
 from macker.models import (
+    MAX_EVENT_TIME_MS,
+    ActivationMode,
+    CaptureFilters,
     HumanizationConfig,
     KeyboardAction,
     MacroDocument,
@@ -15,6 +18,22 @@ from macker.models import (
 from macker.models.events import _new_id
 
 _MAX_HISTORY = 100
+
+
+@dataclass(slots=True)
+class _EditorSnapshot:
+    keyboard_actions: list[KeyboardAction]
+    mouse_events: list[MouseEvent]
+    name: str
+    version: str
+    capture_filters: CaptureFilters
+    playback_repeat: int
+    infinite_repeat: bool
+    playback_speed: float
+    cycle_delay_ms: int
+    playback_activation_mode: ActivationMode
+    humanization: HumanizationConfig
+    tags: list[str]
 
 
 class ReadOnlyEventError(PermissionError):
@@ -49,8 +68,8 @@ class MacroEditorService:
 
     def __init__(self, document: MacroDocument | None = None) -> None:
         self._document = document or MacroDocument()
-        self._undo_stack: list[tuple[list[KeyboardAction], list[MouseEvent]]] = []
-        self._redo_stack: list[tuple[list[KeyboardAction], list[MouseEvent]]] = []
+        self._undo_stack: list[_EditorSnapshot] = []
+        self._redo_stack: list[_EditorSnapshot] = []
         self._dirty = False
         self._saved_undo_depth: int | None = 0
 
@@ -93,7 +112,9 @@ class MacroEditorService:
         self._push_undo()
         self._document.name = document.name
         self._document.version = document.version
-        self._document.capture_filters = document.capture_filters
+        self._document.capture_filters = CaptureFilters.from_dict(
+            document.capture_filters.to_dict()
+        )
         self._document.keyboard_actions = [a.clone() for a in document.keyboard_actions]
         self._document.mouse_events = [
             MouseEvent.from_dict(m.to_dict()) for m in document.mouse_events
@@ -106,13 +127,45 @@ class MacroEditorService:
         self._document.humanization = HumanizationConfig.from_dict(
             document.humanization.to_dict()
         )
+        self._document.tags = list(document.tags)
         self._normalize_keyboard_order()
         self._dirty = bool(dirty)
 
-    def _snapshot(self) -> tuple[list[KeyboardAction], list[MouseEvent]]:
-        kb_copy = [a.clone() for a in self._document.keyboard_actions]
-        ms_copy = [MouseEvent.from_dict(m.to_dict()) for m in self._document.mouse_events]
-        return kb_copy, ms_copy
+    def _snapshot(self) -> _EditorSnapshot:
+        return _EditorSnapshot(
+            keyboard_actions=[a.clone() for a in self._document.keyboard_actions],
+            mouse_events=[
+                MouseEvent.from_dict(m.to_dict()) for m in self._document.mouse_events
+            ],
+            name=self._document.name,
+            version=self._document.version,
+            capture_filters=CaptureFilters.from_dict(
+                self._document.capture_filters.to_dict()
+            ),
+            playback_repeat=self._document.playback_repeat,
+            infinite_repeat=self._document.infinite_repeat,
+            playback_speed=self._document.playback_speed,
+            cycle_delay_ms=self._document.cycle_delay_ms,
+            playback_activation_mode=self._document.playback_activation_mode,
+            humanization=HumanizationConfig.from_dict(
+                self._document.humanization.to_dict()
+            ),
+            tags=list(self._document.tags),
+        )
+
+    def _apply_snapshot(self, snap: _EditorSnapshot) -> None:
+        self._document.keyboard_actions = snap.keyboard_actions
+        self._document.mouse_events = snap.mouse_events
+        self._document.name = snap.name
+        self._document.version = snap.version
+        self._document.capture_filters = snap.capture_filters
+        self._document.playback_repeat = snap.playback_repeat
+        self._document.infinite_repeat = snap.infinite_repeat
+        self._document.playback_speed = snap.playback_speed
+        self._document.cycle_delay_ms = snap.cycle_delay_ms
+        self._document.playback_activation_mode = snap.playback_activation_mode
+        self._document.humanization = snap.humanization
+        self._document.tags = list(snap.tags)
 
     def _push_undo(self) -> None:
         if (
@@ -134,9 +187,7 @@ class MacroEditorService:
         if not self._undo_stack:
             return False
         self._redo_stack.append(self._snapshot())
-        kb_prev, ms_prev = self._undo_stack.pop()
-        self._document.keyboard_actions = kb_prev
-        self._document.mouse_events = ms_prev
+        self._apply_snapshot(self._undo_stack.pop())
         self._dirty = (
             self._saved_undo_depth is None
             or len(self._undo_stack) != self._saved_undo_depth
@@ -147,9 +198,7 @@ class MacroEditorService:
         if not self._redo_stack:
             return False
         self._undo_stack.append(self._snapshot())
-        kb_next, ms_next = self._redo_stack.pop()
-        self._document.keyboard_actions = kb_next
-        self._document.mouse_events = ms_next
+        self._apply_snapshot(self._redo_stack.pop())
         self._dirty = (
             self._saved_undo_depth is None
             or len(self._undo_stack) != self._saved_undo_depth
@@ -223,9 +272,9 @@ class MacroEditorService:
         self, action_id: str, *, offset_ms: int = 50
     ) -> KeyboardAction:
         _, original = self._find_keyboard_action(action_id)
-        self._push_undo()
         copy = original.clone(new_id=True)
-        copy.start_ms = max(0, original.start_ms + int(offset_ms))
+        copy.start_ms = max(0, min(MAX_EVENT_TIME_MS, original.start_ms + int(offset_ms)))
+        self._push_undo()
         self._document.keyboard_actions.append(copy)
         self._normalize_keyboard_order()
         return copy
@@ -377,7 +426,7 @@ class MacroEditorService:
         id_set = set(unique_ids)
         for action in self._document.keyboard_actions:
             if action.id in id_set:
-                action.start_ms = max(0, action.start_ms + shift)
+                action.start_ms = max(0, min(MAX_EVENT_TIME_MS, action.start_ms + shift))
         self._normalize_keyboard_order()
         return len(targets)
 
@@ -449,11 +498,11 @@ class MacroEditorService:
             if self._document.is_empty
             else (self._document.total_duration_ms + gap_ms)
         )
-        self._push_undo()
         used_ids = {a.id for a in self._document.keyboard_actions} | {
             m.id for m in self._document.mouse_events
         }
 
+        new_kb_actions: list[KeyboardAction] = []
         for action in extra.keyboard_actions:
             new_id = action.id
             if not new_id or new_id in used_ids:
@@ -461,7 +510,7 @@ class MacroEditorService:
                 while new_id in used_ids:
                     new_id = _new_id("kb")
             used_ids.add(new_id)
-            self._document.keyboard_actions.append(
+            new_kb_actions.append(
                 KeyboardAction(
                     id=new_id,
                     vk_code=action.vk_code,
@@ -474,6 +523,7 @@ class MacroEditorService:
                 )
             )
 
+        new_ms_events: list[MouseEvent] = []
         for ev in extra.mouse_events:
             new_id = ev.id
             if not new_id or new_id in used_ids:
@@ -481,7 +531,7 @@ class MacroEditorService:
                 while new_id in used_ids:
                     new_id = _new_id("ms")
             used_ids.add(new_id)
-            self._document.mouse_events.append(
+            new_ms_events.append(
                 MouseEvent(
                     id=new_id,
                     event_type=ev.event_type,
@@ -494,6 +544,9 @@ class MacroEditorService:
                 )
             )
 
+        self._push_undo()
+        self._document.keyboard_actions.extend(new_kb_actions)
+        self._document.mouse_events.extend(new_ms_events)
         self._normalize_keyboard_order()
         self._document.mouse_events.sort(key=lambda item: item.timestamp_ms)
 

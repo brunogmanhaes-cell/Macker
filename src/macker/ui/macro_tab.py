@@ -1398,7 +1398,9 @@ class MacroTab(QWidget):
         thr_val = max(0, int(filters.mouse_move_throttle_ms))
         if thr_val > self._throttle_spin.maximum():
             self._throttle_spin.setMaximum(min(2_147_483_647, thr_val))
-        self._throttle_spin.setValue(thr_val)
+        self._throttle_spin.setValue(
+            max(self._throttle_spin.minimum(), min(self._throttle_spin.maximum(), thr_val))
+        )
         self._throttle_spin.setEnabled(filters.record_mouse_movement)
         for w in widgets:
             w.blockSignals(False)
@@ -1414,6 +1416,51 @@ class MacroTab(QWidget):
 
     def set_infinite_repeat(self, enabled: bool) -> None:
         self._infinity_btn.setChecked(bool(enabled))
+
+    def sync_metadata_from_document(self, *, sync_filters: bool = False) -> None:
+        """Ressincroniza controles de metadados da MacroTab com self._editor.document."""
+        document = self._editor.document
+        if sync_filters:
+            self.set_capture_filters(document.capture_filters)
+        widgets = (
+            self._name_edit,
+            self._speed_spin,
+            self._repeat_spin,
+            self._infinity_btn,
+            self._cycle_delay_spin,
+            self._activation_combo,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+
+        self._name_edit.setText(document.name)
+        self._speed_spin.setValue(document.playback_speed)
+        rep_val = max(1, int(document.playback_repeat))
+        if rep_val > self._repeat_spin.maximum():
+            self._repeat_spin.setMaximum(min(2_147_483_647, rep_val))
+        self._repeat_spin.setValue(
+            max(self._repeat_spin.minimum(), min(self._repeat_spin.maximum(), rep_val))
+        )
+        self._infinity_btn.setChecked(document.infinite_repeat)
+        self._repeat_spin.setEnabled(not self._is_busy and not document.infinite_repeat)
+
+        delay_val = max(0, int(document.cycle_delay_ms))
+        if delay_val > self._cycle_delay_spin.maximum():
+            self._cycle_delay_spin.setMaximum(min(2_147_483_647, delay_val))
+        self._cycle_delay_spin.setValue(
+            max(
+                self._cycle_delay_spin.minimum(),
+                min(self._cycle_delay_spin.maximum(), delay_val),
+            )
+        )
+        act_idx = self._activation_combo.findData(document.playback_activation_mode)
+        self._activation_combo.setCurrentIndex(act_idx if act_idx >= 0 else 0)
+
+        for w in widgets:
+            w.blockSignals(False)
+
+        self._update_infinity_icon()
+        self._refresh_humanization_label()
 
     def load_document_into_ui(
         self,
@@ -1431,44 +1478,7 @@ class MacroTab(QWidget):
         self._search_edit.clear()
         self._search_edit.blockSignals(False)
 
-        for w in (
-            self._name_edit,
-            self._speed_spin,
-            self._repeat_spin,
-            self._infinity_btn,
-            self._cycle_delay_spin,
-            self._activation_combo,
-        ):
-            w.blockSignals(True)
-
-        self._name_edit.setText(document.name)
-        self._speed_spin.setValue(document.playback_speed)
-        rep_val = max(1, int(document.playback_repeat))
-        if rep_val > self._repeat_spin.maximum():
-            self._repeat_spin.setMaximum(min(2_147_483_647, rep_val))
-        self._repeat_spin.setValue(rep_val)
-        self._infinity_btn.setChecked(document.infinite_repeat)
-        self._repeat_spin.setEnabled(not self._is_busy and not document.infinite_repeat)
-
-        delay_val = max(0, int(document.cycle_delay_ms))
-        if delay_val > self._cycle_delay_spin.maximum():
-            self._cycle_delay_spin.setMaximum(min(2_147_483_647, delay_val))
-        self._cycle_delay_spin.setValue(delay_val)
-        act_idx = self._activation_combo.findData(document.playback_activation_mode)
-        self._activation_combo.setCurrentIndex(act_idx if act_idx >= 0 else 0)
-
-        for w in (
-            self._name_edit,
-            self._speed_spin,
-            self._repeat_spin,
-            self._infinity_btn,
-            self._cycle_delay_spin,
-            self._activation_combo,
-        ):
-            w.blockSignals(False)
-
-        self._update_infinity_icon()
-        self._refresh_humanization_label()
+        self.sync_metadata_from_document()
         self.refresh_timeline()
 
     def set_runtime_state(
@@ -1946,11 +1956,13 @@ class MacroTab(QWidget):
 
     def _on_undo(self) -> None:
         if not self._is_busy and self._editor.undo():
+            self.sync_metadata_from_document()
             self.refresh_timeline()
             self.document_changed.emit()
 
     def _on_redo(self) -> None:
         if not self._is_busy and self._editor.redo():
+            self.sync_metadata_from_document()
             self.refresh_timeline()
             self.document_changed.emit()
 

@@ -22,6 +22,7 @@ from macker.native.win32_types import (
     VK_XBUTTON1,
     VK_XBUTTON2,
     get_cursor_pos,
+    is_vk_physically_down,
 )
 
 GUARD_MOUSE_OWNER = "stop_on_move"
@@ -38,12 +39,14 @@ class UserInputGuard:
         cursor_pos_fn: Callable[[], tuple[int, int]] = get_cursor_pos,
         clock: Callable[[], float] = time.perf_counter,
         grace_ms: int = 200,
+        key_state_fn: Callable[[int], bool] | None = None,
     ) -> None:
         self._hook_manager = hook_manager
         self._on_trigger = on_trigger
         self._cursor_pos_fn = cursor_pos_fn
         self._clock = clock
         self._grace_s = max(0, int(grace_ms)) / 1000.0
+        self._key_state_fn = key_state_fn
 
         self._lock = threading.Lock()
         self._armed = False
@@ -61,6 +64,22 @@ class UserInputGuard:
     def is_armed(self) -> bool:
         with self._lock:
             return self._armed
+
+    def _effective_key_state_fn(self) -> Callable[[int], bool] | None:
+        if self._key_state_fn is not None:
+            return self._key_state_fn
+        if (
+            isinstance(self._hook_manager, Win32HookManager)
+            and self._hook_manager.is_running
+        ):
+            return is_vk_physically_down
+        return None
+
+    def _reconcile_held_mods_locked(self) -> None:
+        fn = self._effective_key_state_fn()
+        if fn is None:
+            return
+        self._held_mods = {vk for vk in MODIFIER_VKS if fn(vk)}
 
     def arm(
         self,
@@ -85,6 +104,7 @@ class UserInputGuard:
             self._hotkeys = hk_copy
             self._initial_held_vks = held
             self._held_mods = {vk for vk in held if vk in MODIFIER_VKS}
+            self._reconcile_held_mods_locked()
             self._triggered = False
             self._armed = True
 
@@ -136,6 +156,7 @@ class UserInputGuard:
         self._on_trigger(action, reason)
 
     def _matches_any_hotkey_locked(self, vk_code: int) -> bool:
+        self._reconcile_held_mods_locked()
         ctrl = bool(self._held_mods & CTRL_VKS)
         shift = bool(self._held_mods & SHIFT_VKS)
         alt = bool(self._held_mods & ALT_VKS)

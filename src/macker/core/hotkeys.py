@@ -135,29 +135,55 @@ class GlobalHotkeyManager:
                 or self._single_key_capture_cb is not None
             )
 
+    def _clear_mouse_capture_locked(self) -> None:
+        set_ms_cap = getattr(self._hook_manager, "set_mouse_capture_callback", None)
+        if callable(set_ms_cap):
+            set_ms_cap(None)
+        if self._has_mouse_hook:
+            self._set_mouse_source("hotkey_capture", buttons=False)
+
+    def _drain_active_holds_locked(
+        self, *, autoclicker: bool = True, playback: bool = True
+    ) -> list[Callable[[], None]]:
+        to_call: list[Callable[[], None]] = []
+        if autoclicker and self._autoclicker_hold_active:
+            self._autoclicker_hold_active = False
+            self._active_autoclicker_hold_binding = None
+            if self._on_autoclicker_hold_stop is not None:
+                to_call.append(self._on_autoclicker_hold_stop)
+        if playback and self._playback_hold_active:
+            self._playback_hold_active = False
+            self._active_playback_hold_binding = None
+            if self._on_play_hold_stop is not None:
+                to_call.append(self._on_play_hold_stop)
+        return to_call
+
     def set_config(self, config: HotkeyConfig) -> None:
         with self._lock:
             self._config = HotkeyConfig.from_dict(config.to_dict())
             self._pressed_vks.clear()
-            self._autoclicker_hold_active = False
-            self._playback_hold_active = False
-            self._active_autoclicker_hold_binding = None
-            self._active_playback_hold_binding = None
+            to_call = self._drain_active_holds_locked()
             self._sync_mouse_capture_source_locked()
+        for cb in to_call:
+            cb()
 
     def set_autoclicker_activation_mode(self, mode: ActivationMode) -> None:
+        to_call: list[Callable[[], None]] = []
         with self._lock:
             self._autoclicker_activation_mode = "hold" if mode == "hold" else "toggle"
             if self._autoclicker_activation_mode != "hold":
-                self._autoclicker_hold_active = False
-                self._active_autoclicker_hold_binding = None
+                to_call = self._drain_active_holds_locked(autoclicker=True, playback=False)
+        for cb in to_call:
+            cb()
 
     def set_playback_activation_mode(self, mode: ActivationMode) -> None:
+        to_call: list[Callable[[], None]] = []
         with self._lock:
             self._playback_activation_mode = "hold" if mode == "hold" else "toggle"
             if self._playback_activation_mode != "hold":
-                self._playback_hold_active = False
-                self._active_playback_hold_binding = None
+                to_call = self._drain_active_holds_locked(autoclicker=False, playback=True)
+        for cb in to_call:
+            cb()
 
     def reset_hold_states(self) -> None:
         with self._lock:
@@ -196,10 +222,9 @@ class GlobalHotkeyManager:
             self._paused = True
             self._pause_keep_emergency_stop = bool(keep_emergency_stop)
             self._pressed_vks.clear()
-            self._autoclicker_hold_active = False
-            self._playback_hold_active = False
-            self._active_autoclicker_hold_binding = None
-            self._active_playback_hold_binding = None
+            to_call = self._drain_active_holds_locked()
+        for cb in to_call:
+            cb()
 
     def resume(self) -> None:
         with self._lock:
@@ -223,6 +248,7 @@ class GlobalHotkeyManager:
             self._paused = True
             self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
+            to_call = self._drain_active_holds_locked()
             self._capture_held_vks = pre_held
             self._single_key_capture_cb = None
             self._binding_capture_cb = on_captured
@@ -232,7 +258,9 @@ class GlobalHotkeyManager:
                 set_ms_cap(self._handle_mouse_capture_event)
             if self._has_mouse_hook:
                 self._set_mouse_source("hotkey_capture", buttons=True)
-            return session_id
+        for cb in to_call:
+            cb()
+        return session_id
 
     def start_single_key_capture(
         self, on_captured: Callable[[RawKeyboardEvent], None]
@@ -244,11 +272,15 @@ class GlobalHotkeyManager:
             self._paused = True
             self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
+            to_call = self._drain_active_holds_locked()
             self._capture_held_vks.clear()
             self._binding_capture_cb = None
             self._single_key_capture_cb = on_captured
             self._hook_manager.set_key_capture_callback(self._handle_capture_event)
-            return session_id
+            self._clear_mouse_capture_locked()
+        for cb in to_call:
+            cb()
+        return session_id
 
     def cancel_capture(self, session_id: int | None = None) -> bool:
         with self._lock:
@@ -262,11 +294,7 @@ class GlobalHotkeyManager:
             self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
             self._hook_manager.set_key_capture_callback(None)
-            set_ms_cap = getattr(self._hook_manager, "set_mouse_capture_callback", None)
-            if callable(set_ms_cap):
-                set_ms_cap(None)
-            if self._has_mouse_hook:
-                self._set_mouse_source("hotkey_capture", buttons=False)
+            self._clear_mouse_capture_locked()
             return True
 
     @staticmethod
@@ -294,10 +322,12 @@ class GlobalHotkeyManager:
 
             if self._single_key_capture_cb is not None:
                 single_result = (self._single_key_capture_cb, event)
+                self._capture_session_id += 1
                 self._single_key_capture_cb = None
                 self._capture_held_vks.clear()
                 self._paused = False
                 self._hook_manager.set_key_capture_callback(None)
+                self._clear_mouse_capture_locked()
             elif self._binding_capture_cb is not None:
                 if is_modifier_vk(event.vk_code):
                     # Aguarda a tecla principal da combinação (ex.: Ctrl + F1)
@@ -312,15 +342,12 @@ class GlobalHotkeyManager:
                     alt=alt,
                 )
                 binding_result = (self._binding_capture_cb, binding)
+                self._capture_session_id += 1
                 self._binding_capture_cb = None
                 self._capture_held_vks.clear()
                 self._paused = False
                 self._hook_manager.set_key_capture_callback(None)
-                set_ms_cap = getattr(self._hook_manager, "set_mouse_capture_callback", None)
-                if callable(set_ms_cap):
-                    set_ms_cap(None)
-                if self._has_mouse_hook:
-                    self._set_mouse_source("hotkey_capture", buttons=False)
+                self._clear_mouse_capture_locked()
 
         if single_result is not None:
             single_cb, ev = single_result
@@ -336,6 +363,7 @@ class GlobalHotkeyManager:
         binding_result: tuple[Callable[[HotkeyBinding], None], HotkeyBinding] | None = None
         with self._lock:
             if self._binding_capture_cb is None:
+                self._clear_mouse_capture_locked()
                 return
             ctrl = bool(self._capture_held_vks & CTRL_VKS)
             shift = bool(self._capture_held_vks & SHIFT_VKS)
@@ -346,15 +374,12 @@ class GlobalHotkeyManager:
                 alt = alt or any(self._key_state_fn(v) for v in ALT_VKS)
             binding = HotkeyBinding(vk_code=vk, ctrl=ctrl, shift=shift, alt=alt)
             binding_result = (self._binding_capture_cb, binding)
+            self._capture_session_id += 1
             self._binding_capture_cb = None
             self._capture_held_vks.clear()
             self._paused = False
             self._hook_manager.set_key_capture_callback(None)
-            set_ms_cap = getattr(self._hook_manager, "set_mouse_capture_callback", None)
-            if callable(set_ms_cap):
-                set_ms_cap(None)
-            if self._has_mouse_hook:
-                self._set_mouse_source("hotkey_capture", buttons=False)
+            self._clear_mouse_capture_locked()
         if binding_result is not None:
             binding_result[0](binding_result[1])
 
@@ -417,14 +442,20 @@ class GlobalHotkeyManager:
             self._hook_manager.add_mouse_listener(self._handle_mouse)
 
     def close(self) -> None:
-        self.reset_hold_states()
-        self.cancel_capture()
-        self._hook_manager.remove_keyboard_listener(self._handle_key)
-        if self._has_mouse_hook:
-            rm_ms = getattr(self._hook_manager, "remove_mouse_listener", None)
-            if callable(rm_ms):
-                rm_ms(self._handle_mouse)
-            self._set_mouse_source("hotkeys", buttons=False)
+        to_call: list[Callable[[], None]] = []
+        try:
+            with self._lock:
+                to_call = self._drain_active_holds_locked()
+            self.cancel_capture()
+            self._hook_manager.remove_keyboard_listener(self._handle_key)
+            if self._has_mouse_hook:
+                rm_ms = getattr(self._hook_manager, "remove_mouse_listener", None)
+                if callable(rm_ms):
+                    rm_ms(self._handle_mouse)
+                self._set_mouse_source("hotkeys", buttons=False)
+        finally:
+            for cb in to_call:
+                cb()
 
     def _release_holds_for_vk_locked(self, vk_code: int) -> list[Callable[[], None]]:
         to_call: list[Callable[[], None]] = []

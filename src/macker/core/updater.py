@@ -9,6 +9,7 @@ import os
 import re
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -494,6 +495,9 @@ class UpdateService:
             expected_filename=safe_name,
         )
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise _CancelledError("Download cancelado.")
+
         # 2. Baixa o binário em arquivo temporário dentro de dest_dir
         dest_root = Path(dest_dir)
         dest_root.mkdir(parents=True, exist_ok=True)
@@ -541,7 +545,23 @@ class UpdateService:
                     "Falha na verificação SHA-256: o arquivo baixado está corrompido ou adulterado."
                 )
 
-            os.replace(temp_path, final_path)
+            if cancel_event is not None and cancel_event.is_set():
+                raise _CancelledError("Download cancelado.")
+
+            retry_delays = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30)
+            for attempt in range(len(retry_delays) + 1):
+                try:
+                    os.replace(temp_path, final_path)
+                    break
+                except PermissionError:
+                    if attempt >= len(retry_delays):
+                        raise
+                    delay = retry_delays[attempt]
+                    if cancel_event is not None:
+                        if cancel_event.wait(delay):
+                            raise _CancelledError("Download cancelado.") from None
+                    else:
+                        time.sleep(delay)
             return final_path
         except BaseException:
             _safe_unlink(temp_path)

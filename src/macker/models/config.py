@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from macker.core.i18n import LanguageCode, normalize_language, tr
+from .language import LanguageCode, normalize_language, translate_model_text
 
 from .custom_theme import (
     CustomThemeSpec,
@@ -86,6 +86,18 @@ def _safe_int(value: Any, default: int, min_val: int, max_val: int) -> int:
         num = int(value)
     except (TypeError, ValueError):
         return default
+    return max(min_val, min(max_val, num))
+
+
+def _optional_int(value: Any, min_val: int, max_val: int) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return None
     return max(min_val, min(max_val, num))
 
 
@@ -311,13 +323,13 @@ class TargetWindowConfig:
 
     def display_label(self, *, language: LanguageCode | None = None) -> str:
         if self.mode != "window":
-            return tr("header.target_any", language=language)
+            return translate_model_text("header.target_any", language=language)
         if self.window_title and self.process_name:
             return f"{self.window_title} ({self.process_name})"
         return (
             self.window_title
             or self.process_name
-            or tr("header.target_none", language=language)
+            or translate_model_text("header.target_none", language=language)
         )
 
     def to_dict(self, *, include_hwnd: bool = True) -> dict[str, Any]:
@@ -421,20 +433,20 @@ class AutoClickerConfig:
 
     def summary_label(self, *, language: LanguageCode | None = None) -> str:
         prefix = (
-            tr("keypresser.prefix", language=language, key=self.key_name)
+            translate_model_text("keypresser.prefix", language=language, key=self.key_name)
             if self.target_kind == "keyboard"
             else self.button.capitalize()
         )
         if self.click_type == "hold":
-            return tr("clicker.summary_hold", language=language, prefix=prefix)
+            return translate_model_text("clicker.summary_hold", language=language, prefix=prefix)
         if self.is_interval_clamped:
-            return tr(
+            return translate_model_text(
                 "clicker.summary_clamped",
                 language=language,
                 prefix=prefix,
                 ms=self.base_interval_ms,
             )
-        return tr(
+        return translate_model_text(
             "clicker.summary_normal",
             language=language,
             prefix=prefix,
@@ -665,13 +677,10 @@ class AppConfig:
         self.config_version = _safe_int(self.config_version, 2, 1, 100)
         self.countdown_s = _safe_int(self.countdown_s, 0, 0, 10)
         self.pip_opacity = _safe_int(self.pip_opacity, 85, 55, 100)
-        if self.pip_x is not None and not isinstance(self.pip_x, bool):
-            self.pip_x = _safe_int(self.pip_x, 0, -32_768, 32_767)
-        else:
+        self.pip_x = _optional_int(self.pip_x, -32_768, 32_767)
+        self.pip_y = _optional_int(self.pip_y, -32_768, 32_767)
+        if (self.pip_x is None) != (self.pip_y is None):
             self.pip_x = None
-        if self.pip_y is not None and not isinstance(self.pip_y, bool):
-            self.pip_y = _safe_int(self.pip_y, 0, -32_768, 32_767)
-        else:
             self.pip_y = None
         self.last_macro_path = str(self.last_macro_path or "")
         self.macro_cards_collapsed = bool(self.macro_cards_collapsed)
@@ -685,6 +694,13 @@ class AppConfig:
             self.user_move_threshold_px, 40, 10, 500
         )
         self.ensure_default_profile()
+        for prof in self.profiles:
+            if (
+                prof.theme is not None
+                and prof.theme not in VALID_THEMES
+                and prof.theme not in seen_theme_ids
+            ):
+                prof.theme = None
 
     def ensure_default_profile(self) -> None:
         deduped: list[AppProfile] = []
@@ -802,10 +818,11 @@ class AppConfig:
             _logger.warning("AutoClickerConfig inválido em config.json, usando padrão: %s", exc)
             autoclicker = AutoClickerConfig()
 
-        raw_pip_x = data.get("pip_x")
-        raw_pip_y = data.get("pip_y")
-        pip_x = _safe_int(raw_pip_x, 0, -32_768, 32_767) if (raw_pip_x is not None and not isinstance(raw_pip_x, bool)) else None
-        pip_y = _safe_int(raw_pip_y, 0, -32_768, 32_767) if (raw_pip_y is not None and not isinstance(raw_pip_y, bool)) else None
+        pip_x = _optional_int(data.get("pip_x"), -32_768, 32_767)
+        pip_y = _optional_int(data.get("pip_y"), -32_768, 32_767)
+        if (pip_x is None) != (pip_y is None):
+            pip_x = None
+            pip_y = None
 
         target_window = TargetWindowConfig.from_dict(data.get("target_window"))
         target_window.hwnd = 0

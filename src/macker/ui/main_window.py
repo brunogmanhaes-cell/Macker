@@ -101,6 +101,7 @@ from macker.models import (
     AutoClickerConfig,
     CustomThemeSpec,
     HotkeyConfig,
+    HumanizationConfig,
     MacroDocument,
     PipMode,
     TargetWindowConfig,
@@ -168,6 +169,7 @@ class _SignalBridge(QObject):
     autoclicker_hold_stop_requested = Signal()
     play_hold_start_requested = Signal()
     play_hold_stop_requested = Signal()
+    hook_error_occurred = Signal(str)
 
 
 class MainWindow(QMainWindow):
@@ -234,7 +236,9 @@ class MainWindow(QMainWindow):
         # Camada nativa + Core
         self._bridge = _SignalBridge()
         self._input_simulator = Win32InputSimulator()
-        self._hook_manager = Win32HookManager()
+        self._hook_manager = Win32HookManager(
+            on_hook_error=self._bridge.hook_error_occurred.emit
+        )
         self._editor = MacroEditorService(
             MacroDocument(capture_filters=self._config.capture_filters)
         )
@@ -320,8 +324,11 @@ class MainWindow(QMainWindow):
         if self._config.always_on_top:
             self._apply_always_on_top(True)
 
-        if enable_hooks:
-            self._hook_manager.start()
+        if enable_hooks and not self._hook_manager.start():
+            self._on_hook_error(
+                self._hook_manager.last_error
+                or "Falha ao iniciar hooks globais Win32."
+            )
 
         if (
             self._enable_hooks
@@ -634,6 +641,7 @@ class MainWindow(QMainWindow):
         self._bridge.autoclicker_hold_stop_requested.connect(self._on_autoclicker_hold_stop)
         self._bridge.play_hold_start_requested.connect(self._on_play_hold_start)
         self._bridge.play_hold_stop_requested.connect(self._on_play_hold_stop)
+        self._bridge.hook_error_occurred.connect(self._on_hook_error)
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
@@ -1825,7 +1833,8 @@ class MainWindow(QMainWindow):
             doc.playback_speed = prev.playback_speed
             doc.cycle_delay_ms = prev.cycle_delay_ms
             doc.playback_activation_mode = prev.playback_activation_mode
-            doc.humanization = prev.humanization
+            doc.humanization = HumanizationConfig.from_dict(prev.humanization.to_dict())
+            doc.tags = list(prev.tags)
 
             self._macro_tab.load_document_into_ui(doc, dirty=True, undoable=True)
             self._sync_busy_states()
@@ -3296,6 +3305,11 @@ class MainWindow(QMainWindow):
         if action == "open_file" and file_path:
             self.open_macro_from_external_path(Path(file_path))
 
+    def _on_hook_error(self, message: str) -> None:
+        detail = str(message or "").strip() or "Erro nos hooks globais Win32."
+        _logger.warning("Aviso de hook global: %s", detail)
+        self.statusBar().showMessage(f"Aviso de hook global: {detail}", 8000)
+
     def open_macro_from_external_path(self, path: Path) -> bool:
         """Abre um arquivo de macro vindo da CLI ou IPC respeitando operações ativas e dirty."""
         if self._is_any_operation_active():
@@ -3303,9 +3317,18 @@ class MainWindow(QMainWindow):
                 "Pare a operação atual antes de abrir outro arquivo.", 5000
             )
             return False
+        raw_path = str(path)
+        if raw_path.startswith(("\\\\", "//")):
+            self.statusBar().showMessage(
+                "Caminho de rede UNC bloqueado por segurança.", 5000
+            )
+            return False
         if not self._confirm_discard_unsaved():
             return False
-        target = Path(path)
+        try:
+            target = Path(raw_path).resolve()
+        except OSError:
+            target = Path(os.path.abspath(raw_path))
         try:
             doc = load_macro(target)
         except Exception as exc:
@@ -3331,8 +3354,11 @@ class MainWindow(QMainWindow):
         if self._on_reacquire_single_instance is not None:
             self._on_reacquire_single_instance()
         self._hotkeys.reopen()
-        if self._enable_hooks:
-            self._hook_manager.start()
+        if self._enable_hooks and not self._hook_manager.start():
+            self._on_hook_error(
+                self._hook_manager.last_error
+                or "Falha ao reiniciar hooks globais Win32."
+            )
         if self._macros_dir is not None and self._macros_dir.exists():
             watched = self._macros_watcher.directories()
             if str(self._macros_dir) not in watched:

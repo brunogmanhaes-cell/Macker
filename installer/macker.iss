@@ -1,10 +1,10 @@
-﻿; Script Inno Setup 6 para o instalador nativo Windows do Macker v3.4.0
+﻿; Script Inno Setup 6 para o instalador nativo Windows do Macker v3.4.1
 
 #ifndef RootDir
   #define RootDir ".."
 #endif
 #ifndef AppVersion
-  #define AppVersion "3.4.0"
+  #define AppVersion "3.4.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\installer_stage"

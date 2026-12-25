@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal
 
-LanguageCode = Literal["pt_BR", "en_US"]
+from macker.models.language import (
+    DEFAULT_LANGUAGE as DEFAULT_LANGUAGE,
+    VALID_LANGUAGES as VALID_LANGUAGES,
+    LanguageCode as LanguageCode,
+    normalize_language as normalize_language,
+    register_translator,
+)
 
-DEFAULT_LANGUAGE: LanguageCode = "pt_BR"
-VALID_LANGUAGES: tuple[LanguageCode, ...] = ("pt_BR", "en_US")
 LANGUAGE_LABELS: dict[LanguageCode, str] = {
     "pt_BR": "Português (Brasil)",
     "en_US": "English (US)",
@@ -911,19 +914,6 @@ _CATALOGS: dict[LanguageCode, Mapping[str, str]] = {
 }
 
 
-def normalize_language(value: object) -> LanguageCode:
-    """Normaliza código de idioma com fallback seguro para ``pt_BR``."""
-    if not isinstance(value, str):
-        return DEFAULT_LANGUAGE
-    cleaned = value.strip().replace("-", "_")
-    low = cleaned.lower()
-    if low in ("en", "en_us"):
-        return "en_US"
-    if low in ("pt", "pt_br"):
-        return "pt_BR"
-    return DEFAULT_LANGUAGE
-
-
 def get_language() -> LanguageCode:
     """Retorna o idioma ativo do processo."""
     return _ACTIVE_LANGUAGE
@@ -959,3 +949,6 @@ def tr(
         return template.format(**kwargs)
     except (KeyError, ValueError, IndexError):
         return template
+
+
+register_translator(tr)

@@ -22,8 +22,11 @@ from macker.native.win32_types import (
     CTRL_VKS,
     MODIFIER_VKS,
     SHIFT_VKS,
+    VK_XBUTTON1,
+    VK_XBUTTON2,
     get_key_name,
     is_modifier_vk,
+    is_vk_physically_down,
 )
 from macker.native.win32_window import is_point_in_pid
 
@@ -117,6 +120,16 @@ class MacroRecorderService:
             return (event.scan_code, event.extended)
         return (event.vk_code,)
 
+    def _effective_key_state_fn(self) -> Callable[[int], bool] | None:
+        if self._key_state_fn is not None:
+            return self._key_state_fn
+        if (
+            isinstance(self._hook_manager, Win32HookManager)
+            and self._hook_manager.is_running
+        ):
+            return is_vk_physically_down
+        return None
+
     def start(
         self,
         filters: CaptureFilters,
@@ -128,6 +141,7 @@ class MacroRecorderService:
         initial_held_vks: Iterable[int] | None = None,
     ) -> None:
         with self._lifecycle_lock:
+            key_state_fn = self._effective_key_state_fn()
             with self._lock:
                 if self._is_recording:
                     return
@@ -147,12 +161,12 @@ class MacroRecorderService:
                 self._mouse_events.clear()
 
                 held_init = {int(v) for v in (initial_held_vks or ())}
-                if self._key_state_fn is not None:
+                if key_state_fn is not None:
                     check_vks = set(MODIFIER_VKS) | {
                         b.vk_code for b in self._ignored_bindings
                     }
                     for vk in check_vks:
-                        if self._key_state_fn(vk):
+                        if key_state_fn(vk):
                             held_init.add(vk)
                 self._held_vks = set(held_init)
                 suppressed_start: set[int] = set()
@@ -172,11 +186,15 @@ class MacroRecorderService:
                 btn_cap = self._filters.record_mouse_buttons
                 mov_cap = self._filters.record_mouse_movement
                 thr_ms = self._filters.mouse_move_throttle_ms
+                has_combo_mouse_binding = any(
+                    b.is_mouse_button and (b.ctrl or b.shift or b.alt)
+                    for b in self._ignored_bindings
+                )
 
             if self._hook_manager is not None:
                 if rec_kb:
                     self._hook_manager.add_keyboard_listener(self.handle_keyboard_event)
-                if need_mouse:
+                if need_mouse or (rec_kb and has_combo_mouse_binding):
                     self._hook_manager.add_mouse_listener(self.handle_mouse_event)
                 set_src = getattr(self._hook_manager, "set_mouse_capture_source", None)
                 if callable(set_src):
@@ -453,6 +471,7 @@ class MacroRecorderService:
     def handle_mouse_event(self, event: RawMouseEvent) -> None:
         """Processa evento bruto de mouse respeitando filtros e ignorando cliques no Macker."""
         counts: tuple[int, int] | None = None
+        key_state_fn = self._effective_key_state_fn()
 
         with self._lock:
             if not self._is_recording:
@@ -476,46 +495,96 @@ class MacroRecorderService:
                     return
                 self._last_move_ms = now_ms
             elif event.event_type in ("down", "up", "wheel"):
-                if not self._filters.record_mouse_buttons:
-                    return
-                if event.button in ("x1", "x2") and any(
-                    b.mouse_button_name == event.button for b in self._ignored_bindings
-                ):
-                    return
-                is_closing_tracked_button = (
-                    event.event_type == "up"
-                    and bool(event.button)
-                    and event.button in self._pressed_mouse_buttons
-                )
-                # Evita vazar clique iniciado no botão Gravar/Parar, mas nunca bloqueia MouseUp de botão segurado
                 if (
-                    not is_closing_tracked_button
-                    and self._ignore_pid > 0
-                    and self._point_in_pid(event.x, event.y, self._ignore_pid)
+                    event.event_type == "down"
+                    and event.button in ("x1", "x2")
+                    and self._ignored_bindings
                 ):
-                    return
-                if event.event_type == "down" and event.button:
-                    self._pressed_mouse_buttons[event.button] = (event.x, event.y)
-                elif event.event_type == "up" and event.button:
-                    # Descarta um MouseUp órfão no início da gravação (ex.: soltar botão Gravar)
-                    if not is_closing_tracked_button:
+                    btn_vk = VK_XBUTTON1 if event.button == "x1" else VK_XBUTTON2
+                    mods_held = set(self._held_vks)
+                    if not self._filters.record_keyboard and key_state_fn is not None:
+                        for mvk in MODIFIER_VKS:
+                            if key_state_fn(mvk):
+                                mods_held.add(mvk)
+                    ctrl = bool(mods_held & CTRL_VKS)
+                    shift = bool(mods_held & SHIFT_VKS)
+                    alt = bool(mods_held & ALT_VKS)
+                    matched_binding: HotkeyBinding | None = None
+                    for binding in self._ignored_bindings:
+                        if binding.matches(btn_vk, ctrl=ctrl, shift=shift, alt=alt):
+                            matched_binding = binding
+                            break
+                    if matched_binding is not None:
+                        closed_long_mod = self._discard_pending_modifiers_for_binding(
+                            matched_binding, now_ms
+                        )
+                        if closed_long_mod:
+                            counts = (
+                                len(self._keyboard_actions),
+                                len(self._mouse_events),
+                            )
+                        if counts is None:
+                            return
+                        # Emitirá counts fora do lock sem gravar o clique de mouse
+                        emit_only = True
+                    else:
+                        emit_only = False
+                else:
+                    emit_only = False
+
+                if emit_only:
+                    pass
+                else:
+                    if not self._filters.record_mouse_buttons:
                         return
-                    self._pressed_mouse_buttons.pop(event.button, None)
+                    is_closing_tracked_button = (
+                        event.event_type == "up"
+                        and bool(event.button)
+                        and event.button in self._pressed_mouse_buttons
+                    )
+                    # Evita vazar clique iniciado no botão Gravar/Parar, mas nunca bloqueia MouseUp de botão segurado
+                    if (
+                        not is_closing_tracked_button
+                        and self._ignore_pid > 0
+                        and self._point_in_pid(event.x, event.y, self._ignore_pid)
+                    ):
+                        return
+                    if event.event_type == "down" and event.button:
+                        self._pressed_mouse_buttons[event.button] = (event.x, event.y)
+                    elif event.event_type == "up" and event.button:
+                        # Descarta um MouseUp órfão no início da gravação (ex.: soltar botão Gravar)
+                        if not is_closing_tracked_button:
+                            return
+                        self._pressed_mouse_buttons.pop(event.button, None)
+
+                    self._mouse_events.append(
+                        MouseEvent(
+                            event_type=event.event_type,  # type: ignore[arg-type]
+                            timestamp_ms=now_ms,
+                            x=event.x,
+                            y=event.y,
+                            button=event.button,  # type: ignore[arg-type]
+                            wheel_delta=event.wheel_delta,
+                            editable=False,
+                        )
+                    )
+                    counts = (len(self._keyboard_actions), len(self._mouse_events))
             else:
                 return
 
-            self._mouse_events.append(
-                MouseEvent(
-                    event_type=event.event_type,  # type: ignore[arg-type]
-                    timestamp_ms=now_ms,
-                    x=event.x,
-                    y=event.y,
-                    button=event.button,  # type: ignore[arg-type]
-                    wheel_delta=event.wheel_delta,
-                    editable=False,
+            if event.event_type == "move":
+                self._mouse_events.append(
+                    MouseEvent(
+                        event_type=event.event_type,  # type: ignore[arg-type]
+                        timestamp_ms=now_ms,
+                        x=event.x,
+                        y=event.y,
+                        button=event.button,  # type: ignore[arg-type]
+                        wheel_delta=event.wheel_delta,
+                        editable=False,
+                    )
                 )
-            )
-            counts = (len(self._keyboard_actions), len(self._mouse_events))
+                counts = (len(self._keyboard_actions), len(self._mouse_events))
 
         if counts is not None and self._on_counts_changed is not None:
             self._on_counts_changed(*counts)

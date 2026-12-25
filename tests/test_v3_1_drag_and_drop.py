@@ -48,7 +48,7 @@ def _mime_for_paths(*paths: Path | str) -> QMimeData:
 
 def _drag_enter(mime: QMimeData) -> QDragEnterEvent:
     return QDragEnterEvent(
-        QPointF(20, 20).toPoint(),
+        QPointF(20.0, 20.0),
         Qt.DropAction.CopyAction,
         mime,
         Qt.MouseButton.LeftButton,

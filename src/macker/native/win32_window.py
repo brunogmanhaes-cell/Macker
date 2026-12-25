@@ -236,6 +236,28 @@ def get_foreground_window_info() -> WindowInfo | None:
     return WindowInfo(hwnd=hwnd, title=title, process_name=proc, pid=pid)
 
 
+def _is_owned_by(
+    fg_hwnd: int,
+    target_hwnd: int,
+    owner_hwnd_fn,
+    *,
+    max_depth: int = 8,
+) -> bool:
+    current = int(fg_hwnd or 0)
+    visited: set[int] = {current}
+    for _ in range(max_depth):
+        owner = int(owner_hwnd_fn(current) or 0)
+        if owner <= 0:
+            return False
+        if owner == target_hwnd:
+            return True
+        if owner in visited:
+            return False
+        visited.add(owner)
+        current = owner
+    return False
+
+
 def matches_target_window(
     target: TargetWindowConfig,
     fg: WindowInfo | None,
@@ -243,6 +265,7 @@ def matches_target_window(
     hwnd_exists_fn=is_window_valid,
     hwnd_process_fn=None,
     owner_hwnd_fn=get_owner_hwnd,
+    hwnd_visible_fn=None,
 ) -> bool:
     """Verifica passivamente se a janela em foco corresponde ao alvo configurado."""
     if not target.is_window_targeted:
@@ -267,11 +290,23 @@ def matches_target_window(
         else:
             hwnd_proc = target_proc
 
+        if hwnd_visible_fn is not None:
+            target_visible = bool(hwnd_visible_fn(target.hwnd))
+        elif hwnd_exists_fn is is_window_valid:
+            target_visible = bool(user32.IsWindowVisible(int(target.hwnd))) and not is_window_cloaked(
+                int(target.hwnd)
+            )
+        else:
+            target_visible = True
+
         hwnd_still_belongs = (not target_proc) or (hwnd_proc == target_proc)
         if hwnd_still_belongs:
-            return int(owner_hwnd_fn(fg.hwnd) or 0) == target.hwnd
+            if _is_owned_by(fg.hwnd, target.hwnd, owner_hwnd_fn):
+                return True
+            if target_visible:
+                return False
 
-    # Fallback quando o app foi reiniciado ou o HWND antigo foi reciclado para outro processo
+    # Fallback quando o app foi reiniciado, HWND foi reciclado ou está oculto/cloaked
     fg_proc = fg.process_name.strip().lower()
     fg_title = fg.title.strip().lower()
     if target_proc:
@@ -295,7 +330,12 @@ def find_target_hwnd(target: TargetWindowConfig) -> int:
     target_proc = target.process_name.strip().lower()
     target_title = target.window_title.strip().lower()
 
-    if target.hwnd > 0 and is_window_valid(target.hwnd):
+    if (
+        target.hwnd > 0
+        and is_window_valid(target.hwnd)
+        and bool(user32.IsWindowVisible(target.hwnd))
+        and not is_window_cloaked(target.hwnd)
+    ):
         if not target_proc:
             return target.hwnd
         hwnd_proc = get_process_name_for_hwnd(target.hwnd).strip().lower()

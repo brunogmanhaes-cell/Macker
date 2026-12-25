@@ -12,6 +12,13 @@ MouseButton = Literal["left", "middle", "right", "x1", "x2"]
 ActivationMode = Literal["toggle", "hold"]
 _VALID_MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "middle", "right", "x1", "x2"})
 
+MAX_EVENT_TIME_MS = 86_400_000
+MAX_PLAYBACK_REPEAT = 10_000_000
+MIN_COORD = -32_768
+MAX_COORD = 32_767
+MIN_WHEEL_DELTA = -32_768
+MAX_WHEEL_DELTA = 32_767
+
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid4().hex[:8]}"
@@ -126,12 +133,16 @@ class KeyboardAction:
         self.key_name = self.key_name.strip()
 
         self.start_ms = _require_int(self.start_ms, "start_ms")
-        if self.start_ms < 0:
-            raise ValueError(f"start_ms não pode ser negativo: {self.start_ms}")
+        if not (0 <= self.start_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"start_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.start_ms}"
+            )
 
         self.duration_ms = _require_int(self.duration_ms, "duration_ms")
-        if self.duration_ms < 1:
-            raise ValueError(f"duration_ms deve ser >= 1: {self.duration_ms}")
+        if not (1 <= self.duration_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"duration_ms fora do intervalo [1..{MAX_EVENT_TIME_MS}]: {self.duration_ms}"
+            )
 
         self.extended = bool(self.extended)
         self.id = str(self.id).strip() if self.id is not None else ""
@@ -217,12 +228,22 @@ class MouseEvent:
             raise ValueError(f"Tipo de evento de mouse inválido: {self.event_type}")
 
         self.timestamp_ms = _require_int(self.timestamp_ms, "timestamp_ms")
-        if self.timestamp_ms < 0:
-            raise ValueError(f"timestamp_ms não pode ser negativo: {self.timestamp_ms}")
+        if not (0 <= self.timestamp_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"timestamp_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.timestamp_ms}"
+            )
 
         self.x = _require_int(self.x, "x")
         self.y = _require_int(self.y, "y")
+        if not (MIN_COORD <= self.x <= MAX_COORD):
+            raise ValueError(f"x fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.x}")
+        if not (MIN_COORD <= self.y <= MAX_COORD):
+            raise ValueError(f"y fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.y}")
         self.wheel_delta = _require_int(self.wheel_delta, "wheel_delta")
+        if not (MIN_WHEEL_DELTA <= self.wheel_delta <= MAX_WHEEL_DELTA):
+            raise ValueError(
+                f"wheel_delta fora do intervalo [{MIN_WHEEL_DELTA}..{MAX_WHEEL_DELTA}]: {self.wheel_delta}"
+            )
 
         if self.event_type in ("down", "up"):
             if not isinstance(self.button, str):
@@ -389,6 +410,10 @@ class MacroDocument:
         self.version = str(self.version or "2.0")
 
         raw_repeat = _require_int(self.playback_repeat, "playback_repeat")
+        if raw_repeat > MAX_PLAYBACK_REPEAT:
+            raise ValueError(
+                f"playback_repeat fora do intervalo [1..{MAX_PLAYBACK_REPEAT}]: {raw_repeat}"
+            )
         self.playback_repeat = max(1, raw_repeat)
         self.infinite_repeat = bool(self.infinite_repeat)
 
@@ -396,6 +421,10 @@ class MacroDocument:
         self.playback_speed = max(0.1, min(10.0, speed))
 
         delay = _require_int(self.cycle_delay_ms, "cycle_delay_ms")
+        if delay > MAX_EVENT_TIME_MS:
+            raise ValueError(
+                f"cycle_delay_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {delay}"
+            )
         self.cycle_delay_ms = max(0, delay)
         if self.playback_activation_mode not in ("toggle", "hold"):
             raise ValueError(
