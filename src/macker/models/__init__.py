@@ -1,11 +1,13 @@
 """Modelos de dados de eventos, documentos de macro e configurações do Macker v2.1."""
 
 from .config import (
+    DEFAULT_PROFILE_ID,
     MIN_AUTOCLICKER_INTERVAL_MS,
     VALID_THEMES,
     VALID_USER_INPUT_ACTIONS,
     ActivationMode,
     AppConfig,
+    AppProfile,
     AutoClickerButton,
     AutoClickerConfig,
     AutoClickerPreset,
@@ -37,6 +39,7 @@ from .key_names import (
 __all__ = [
     "ALT_VKS",
     "CTRL_VKS",
+    "DEFAULT_PROFILE_ID",
     "MIN_AUTOCLICKER_INTERVAL_MS",
     "MODIFIER_VKS",
     "SHIFT_VKS",
@@ -45,6 +48,7 @@ __all__ = [
     "VK_NAMES",
     "ActivationMode",
     "AppConfig",
+    "AppProfile",
     "AutoClickerButton",
     "AutoClickerConfig",
     "AutoClickerPreset",

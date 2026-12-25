@@ -23,7 +23,12 @@ def get_default_config_path() -> Path:
     return get_user_data_dir() / "config.json"
 
 
-def _write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
+def get_default_library_meta_path() -> Path:
+    """Retorna o caminho de library_meta.json FORA de macros/ (zero loop no watcher)."""
+    return get_default_config_path().parent / "library_meta.json"
+
+
+def write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.{uuid4().hex[:6]}.tmp")
     content = json.dumps(payload, indent=2, ensure_ascii=False)
@@ -46,6 +51,9 @@ def _write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
                 tmp_path.unlink()
         raise
     return target
+
+
+_write_json_atomic = write_json_atomic
 
 
 def save_macro(document: MacroDocument, path: str | Path) -> Path:

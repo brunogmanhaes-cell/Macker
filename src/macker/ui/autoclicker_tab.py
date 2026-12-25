@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from macker.core.autoclicker import ClickerState
 from macker.core.hotkeys import GlobalHotkeyManager
+from macker.core.i18n import tr
 from macker.models import (
     MIN_AUTOCLICKER_INTERVAL_MS,
     AutoClickerConfig,
@@ -635,6 +636,67 @@ class AutoClickerTab(QWidget):
         self._hotkeys = HotkeyConfig.from_dict(hotkeys.to_dict())
         self._refresh_toggle_button()
 
+    def retranslate_ui(self) -> None:
+        is_kb = self._target_combo.currentData() == "keyboard"
+        self._save_preset_btn.setText(tr("clicker.save_preset"))
+        self._del_preset_btn.setText(tr("clicker.delete_preset"))
+        self._rb_infinite.setText(tr("clicker.repeat_infinite"))
+        self._rb_count.setText(tr("clicker.repeat_count"))
+        self._rb_current_pos.setText(tr("clicker.pos_current"))
+        self._rb_fixed_pos.setText(tr("clicker.pos_fixed"))
+        self._pick_btn.setText(tr("clicker.pick_btn"))
+        self._pick_btn.setToolTip(tr("clicker.pick_tooltip"))
+        self._capture_key_btn.setText(
+            tr("keypresser.capturing_btn")
+            if self._capturing_key
+            else tr("keypresser.capture_btn")
+        )
+        self._click_title.setText(
+            tr("clicker.card_key") if is_kb else tr("clicker.card_click")
+        )
+        self._button_label.setText(tr("clicker.button_label"))
+        self._key_label.setText(tr("keypresser.key_label"))
+        self._preset_combo.blockSignals(True)
+        self._preset_combo.setItemText(0, tr("common.custom"))
+        self._preset_combo.blockSignals(False)
+
+        cur_tgt = self._target_combo.currentData()
+        self._target_combo.blockSignals(True)
+        self._target_combo.setItemText(0, tr("clicker.target_mouse"))
+        self._target_combo.setItemText(1, tr("clicker.target_keyboard"))
+        idx = self._target_combo.findData(cur_tgt)
+        self._target_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._target_combo.blockSignals(False)
+
+        self._button_combo.blockSignals(True)
+        for i, key in enumerate(
+            (
+                "clicker.button_left",
+                "clicker.button_middle",
+                "clicker.button_right",
+                "clicker.button_x1",
+                "clicker.button_x2",
+            )
+        ):
+            self._button_combo.setItemText(i, tr(key))
+        self._button_combo.blockSignals(False)
+
+        self._type_combo.blockSignals(True)
+        for i, key in enumerate(
+            ("clicker.type_single", "clicker.type_double", "clicker.type_hold")
+        ):
+            self._type_combo.setItemText(i, tr(key))
+        self._type_combo.blockSignals(False)
+
+        self._activation_combo.blockSignals(True)
+        self._activation_combo.setItemText(0, tr("clicker.activation_toggle"))
+        self._activation_combo.setItemText(1, tr("clicker.activation_hold"))
+        self._activation_combo.blockSignals(False)
+
+        self.set_click_count(self._last_click_count)
+        self._refresh_toggle_button()
+        self._update_dynamic_controls()
+
     def _refresh_toggle_button(self) -> None:
         t = get_tokens(self._theme)
         binding = self._hotkeys.autoclicker_toggle
@@ -642,19 +704,19 @@ class AutoClickerTab(QWidget):
 
         if self._state == "running":
             self._toggle_btn.setProperty("state", "running")
-            self._toggle_btn.setText(f"Parar{suffix}")
+            self._toggle_btn.setText(f"{tr('clicker.stop')}{suffix}")
             self._toggle_btn.setIcon(make_icon("stop", "#FFFFFF", 15))
         elif self._state == "paused_focus":
             self._toggle_btn.setProperty("state", "paused_focus")
-            self._toggle_btn.setText("Parar (Foco)")
+            self._toggle_btn.setText(tr("clicker.stop_focus"))
             self._toggle_btn.setIcon(make_icon("stop", "#FFFFFF", 15))
         elif self._state == "paused_user":
             self._toggle_btn.setProperty("state", "paused_user")
-            self._toggle_btn.setText("Retomar")
+            self._toggle_btn.setText(tr("clicker.resume"))
             self._toggle_btn.setIcon(make_icon("play", "#FFFFFF", 15))
         else:
             self._toggle_btn.setProperty("state", "idle")
-            self._toggle_btn.setText(f"Iniciar{suffix}")
+            self._toggle_btn.setText(f"{tr('clicker.start')}{suffix}")
             self._toggle_btn.setIcon(make_icon("play", t["accent_fg"], 15))
         _repolish(self._toggle_btn)
 
@@ -911,8 +973,12 @@ class AutoClickerTab(QWidget):
 
     def set_click_count(self, count: int) -> None:
         self._last_click_count = int(count)
-        prefix = "Teclas" if self._target_combo.currentData() == "keyboard" else "Cliques"
-        self._clicks_label.setText(f"{prefix}: {self._last_click_count}")
+        key = (
+            "clicker.count_keys"
+            if self._target_combo.currentData() == "keyboard"
+            else "clicker.count_clicks"
+        )
+        self._clicks_label.setText(tr(key, count=self._last_click_count))
 
     def _on_any_value_changed(self) -> None:
         if self._preset_combo.currentIndex() > 0:

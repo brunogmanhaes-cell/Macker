@@ -587,3 +587,76 @@ def test_ui_smoke_fusion_and_watcher_no_probe_loop(
         win.shutdown()
         win.close()
         clear_default_macros_dir_cache()
+
+
+def test_v3_3_e2e_i18n_library_profiles_and_command_palette(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from macker.core.i18n import set_language
+    from macker.core.storage import save_config
+    from macker.models import AppConfig, AppProfile
+
+    cfg_file = tmp_path / "config.json"
+    lib_dir = tmp_path / "macros"
+    legacy_dir = tmp_path / "legacy_macros"
+    clear_default_macros_dir_cache()
+    monkeypatch.setattr("macker.core.storage.get_default_config_path", lambda: cfg_file)
+    monkeypatch.setattr("macker.core.library.get_default_macros_dir", lambda: lib_dir)
+    monkeypatch.setattr("macker.core.library.get_legacy_macros_dir", lambda: legacy_dir)
+
+    macro_p = save_macro_to_library(
+        MacroDocument(name="RaidCombo", tags=["boss"]),
+        directory=lib_dir,
+        category="RPG",
+        extension=".macker",
+    )
+    save_config(
+        AppConfig(
+            profiles=[
+                AppProfile.create_default(),
+                AppProfile(id="rpg", name="RPG Mode", macro_category="RPG", theme="nord"),
+            ]
+        ),
+        cfg_file,
+    )
+
+    set_language("pt_BR")
+    win = MainWindow(enable_hooks=False)
+    try:
+        win.show()
+        # 1. Favorito + tags salvos fora de macros/
+        win._on_toggle_favorite_macro(str(macro_p), True)
+        assert (tmp_path / "library_meta.json").is_file()
+        assert not (lib_dir / "library_meta.json").exists()
+
+        # 2. Execução via CommandRegistry (Perfil + Tema + Idioma)
+        cmds = {c.id: c for c in win._command_registry.collect()}
+        cmds["profile:rpg"].action()
+        assert win._config.active_profile_id == "rpg"
+        assert win._theme == "nord"
+        cmds["lang:en_US"].action()
+        assert win._config.language == "en_US"
+        assert win._macro_tab._record_btn.text() == "Record"
+
+        # 3. Geometria 680x480 em en_US e pt_BR
+        for lang in ("en_US", "pt_BR"):
+            win._on_language_changed(lang)
+            win.resize(680, 480)
+            qt_app.processEvents()
+            hdr_rect = _rect_in(win._header_host, win)
+            stk_rect = _rect_in(win._stack, win)
+            assert hdr_rect.bottom() < stk_rect.top()
+            mt = win._macro_tab
+            assert mt._table.height() >= 180
+            scroll_body = mt._scroll.widget()
+            assert scroll_body is not None
+            assert scroll_body.width() <= mt._scroll.viewport().width()
+
+        assert win._macro_tab._record_btn.text() == "Gravar"
+    finally:
+        set_language("pt_BR")
+        win._force_quit = True
+        win.shutdown()
+        win.close()
+        qt_app.processEvents()
+        clear_default_macros_dir_cache()

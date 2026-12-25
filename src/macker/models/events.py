@@ -382,6 +382,7 @@ class MacroDocument:
     cycle_delay_ms: int = 0
     playback_activation_mode: ActivationMode = "toggle"
     humanization: HumanizationConfig = field(default_factory=HumanizationConfig)
+    tags: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.name = str(self.name or "Nova Macro")
@@ -400,6 +401,17 @@ class MacroDocument:
             raise ValueError(
                 f"playback_activation_mode inválido: {self.playback_activation_mode!r}"
             )
+        dedup_tags: list[str] = []
+        seen_tags: set[str] = set()
+        for raw_tag in self.tags or []:
+            if not isinstance(raw_tag, str):
+                continue
+            cleaned_tag = raw_tag.strip()
+            if not cleaned_tag or cleaned_tag.lower() in seen_tags:
+                continue
+            seen_tags.add(cleaned_tag.lower())
+            dedup_tags.append(cleaned_tag)
+        self.tags = dedup_tags
 
         seen_ids: set[str] = set()
         for action in self.keyboard_actions:
@@ -431,7 +443,7 @@ class MacroDocument:
         return not self.keyboard_actions and not self.mouse_events
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "version": self.version,
             "name": self.name,
             "capture_filters": self.capture_filters.to_dict(),
@@ -444,6 +456,9 @@ class MacroDocument:
             "keyboard_actions": [a.to_dict() for a in self.keyboard_actions],
             "mouse_events": [e.to_dict() for e in self.mouse_events],
         }
+        if self.tags:
+            payload["tags"] = list(self.tags)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MacroDocument:
@@ -497,6 +512,12 @@ class MacroDocument:
             if isinstance(raw_hum, dict)
             else HumanizationConfig()
         )
+        raw_tags = data.get("tags")
+        tags = (
+            [t for t in raw_tags if isinstance(t, str)]
+            if isinstance(raw_tags, list)
+            else []
+        )
 
         return cls(
             version=str(data.get("version") or "2.0"),
@@ -508,6 +529,7 @@ class MacroDocument:
             cycle_delay_ms=delay,
             playback_activation_mode=act_mode,
             humanization=humanization,
+            tags=tags,
             keyboard_actions=[KeyboardAction.from_dict(item) for item in kb_list],
             mouse_events=[MouseEvent.from_dict(item) for item in ms_list],
         )

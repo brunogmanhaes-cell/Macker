@@ -2,6 +2,17 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.3.0] — 2026-12-24
+
+### Adicionado
+- **Multi-idioma ao vivo (`PT-BR` / `EN-US` — `3.8`):** motor puro Python em `core/i18n.py` (sem `.qm`/`lrelease`), paridade 100% de chaves e placeholders validada em testes, seletor em Configurações e `retranslate_ui()` instantâneo em todas as abas, cabeçalho, timeline, PiP, bandeja e diálogos (mantendo `"pt_BR"` como padrão).
+- **Biblioteca Profissional (`3.2`):** suporte recursivo a subpastas/categorias em `macros/` (com desambiguação escopada por pasta), favoritos `★` e tags em `library_meta.json` atômico **fora de `macros/`** (`%APPDATA%\Macker\` ou `<portable>\data\`), `MacroDocument.tags` opcional, faixa compacta de filtros/busca na `MacroTab`, preservação de subpasta ao salvar/renomear macro *dirty*, `QFileSystemWatcher` dinâmico (adiado durante operação ativa) e prefixos `★` / `[Categoria]` no PiP.
+- **Perfis por Jogo / Aplicativo (`3.4`):** `AppProfile` com perfil `"default"` protegido contra exclusão/renomeação, `ProfileEditDialog` e card **Perfis** em Configurações (criar do atual/em branco, editar, duplicar, renomear, excluir), seletor compacto no cabeçalho e no PiP, aplicação atômica com **rollback transacional** em erro, herança automática de `emergency_stop`, limpeza de `_pressed_vks` em `GlobalHotkeyManager.set_config()` e bloqueio estrito durante operações ativas.
+- **Paleta de Comandos (`Ctrl+K` — `3.5`):** `CommandPaletteDialog(QDialog)` modal estilizado pelo tema ativo (nunca `Qt.WindowType.Popup`), `CommandRegistry` extensível com 6 provedores dinâmicos (Macros, Presets, Perfis, Temas, Idiomas e Ações Rápidas), busca case/acento-insensível com ranking fuzzy e bônus de favoritos, 5 guardas de segurança (`activeModalWidget`, captura de hotkey, gravação/picker/PiP/countdown, foco em inputs de texto e reentrância) e `GlobalHotkeyManager.pause(keep_emergency_stop=...)`.
+
+### Retrocompatibilidade
+- Configurações antigas (`config.json`) sem `language`, `profiles` ou `active_profile_id` preservam todos os campos raiz e iniciam com `"pt_BR"` e perfil `"default"`. `library_meta.json` é opcional e estritamente read-only durante listagem.
+
 ## [3.2.0] — 2026-12-24
 
 ### Adicionado

@@ -50,6 +50,7 @@ class GlobalHotkeyManager:
 
         self._lock = threading.Lock()
         self._paused = False
+        self._pause_keep_emergency_stop = False
         self._pressed_vks: set[int] = set()
 
         self._on_record_toggle: Callable[[], None] | None = None
@@ -126,9 +127,22 @@ class GlobalHotkeyManager:
         need_mouse = any(b.is_mouse_button for b in self._config.all_bindings())
         self._set_mouse_source("hotkeys", buttons=need_mouse)
 
+    @property
+    def is_capturing(self) -> bool:
+        with self._lock:
+            return (
+                self._binding_capture_cb is not None
+                or self._single_key_capture_cb is not None
+            )
+
     def set_config(self, config: HotkeyConfig) -> None:
         with self._lock:
             self._config = HotkeyConfig.from_dict(config.to_dict())
+            self._pressed_vks.clear()
+            self._autoclicker_hold_active = False
+            self._playback_hold_active = False
+            self._active_autoclicker_hold_binding = None
+            self._active_playback_hold_binding = None
             self._sync_mouse_capture_source_locked()
 
     def set_autoclicker_activation_mode(self, mode: ActivationMode) -> None:
@@ -176,10 +190,11 @@ class GlobalHotkeyManager:
             self._on_play_hold_start = on_play_hold_start
             self._on_play_hold_stop = on_play_hold_stop
 
-    def pause(self) -> None:
-        """Pausa temporariamente o disparo de hotkeys."""
+    def pause(self, *, keep_emergency_stop: bool = False) -> None:
+        """Pausa temporariamente o disparo de hotkeys (opcionalmente preservando kill-switch)."""
         with self._lock:
             self._paused = True
+            self._pause_keep_emergency_stop = bool(keep_emergency_stop)
             self._pressed_vks.clear()
             self._autoclicker_hold_active = False
             self._playback_hold_active = False
@@ -189,6 +204,7 @@ class GlobalHotkeyManager:
     def resume(self) -> None:
         with self._lock:
             self._paused = False
+            self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
 
     # --- Captura direta via hook Win32 (evita bug L/R Shift/Ctrl/Alt do Qt) ---
@@ -205,6 +221,7 @@ class GlobalHotkeyManager:
             if self._key_state_fn is not None:
                 pre_held |= {vk for vk in MODIFIER_VKS if self._key_state_fn(vk)}
             self._paused = True
+            self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
             self._capture_held_vks = pre_held
             self._single_key_capture_cb = None
@@ -225,6 +242,7 @@ class GlobalHotkeyManager:
             self._capture_session_id += 1
             session_id = self._capture_session_id
             self._paused = True
+            self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
             self._capture_held_vks.clear()
             self._binding_capture_cb = None
@@ -241,6 +259,7 @@ class GlobalHotkeyManager:
             self._single_key_capture_cb = None
             self._capture_held_vks.clear()
             self._paused = False
+            self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
             self._hook_manager.set_key_capture_callback(None)
             set_ms_cap = getattr(self._hook_manager, "set_mouse_capture_callback", None)
@@ -386,6 +405,7 @@ class GlobalHotkeyManager:
         """Reanexa o listener de teclado/mouse após cancelamento de reinício elevado (UAC)."""
         with self._lock:
             self._paused = False
+            self._pause_keep_emergency_stop = False
             self._pressed_vks.clear()
             self._autoclicker_hold_active = False
             self._playback_hold_active = False
@@ -460,7 +480,7 @@ class GlobalHotkeyManager:
                 else:
                     return
             else:
-                if self._paused:
+                if self._paused and not self._pause_keep_emergency_stop:
                     return
 
                 self._reconcile_pressed_locked(exclude_vk=vk_code)
@@ -490,7 +510,9 @@ class GlobalHotkeyManager:
                     if is_active and self._on_emergency_stop is not None:
                         callbacks_to_run.append(self._on_emergency_stop)
 
-                if not callbacks_to_run:
+                if self._paused:
+                    pass
+                elif not callbacks_to_run:
                     if cfg.record_toggle and cfg.record_toggle.matches(
                         vk_code, ctrl=ctrl, shift=shift, alt=alt
                     ):

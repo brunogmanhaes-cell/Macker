@@ -117,12 +117,13 @@ def get_default_macros_dir_for_mode(
 
 def get_runtime_summary() -> dict[str, str]:
     """Resumo legível do ambiente atual para exibição na aba Configurações."""
+    from macker.core.i18n import tr
     from macker.core.library import get_default_macros_dir
 
     mode = detect_runtime_mode()
     return {
         "mode": mode,
-        "mode_label": _MODE_LABELS[mode],
+        "mode_label": tr(f"system.mode.{mode}"),
         "macros_dir": str(get_default_macros_dir()),
         "config_dir": str(get_user_data_dir()),
     }

@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from macker.core.editor import TimelineItem
+from macker.core.i18n import tr
 from macker.core.recorder import LiveRecordingSnapshot
 from macker.ui.theme import ThemeName, get_tokens, normalize_theme
 
@@ -191,6 +192,18 @@ class TimelineTableModel(QAbstractTableModel):
             return 0
         return len(self.HEADERS)
 
+    def retranslate_ui(self) -> None:
+        """Atualiza cabeçalhos e coluna Tipo sem resetar seleção ou scroll."""
+        self.headerDataChanged.emit(
+            Qt.Orientation.Horizontal, 0, len(self.HEADERS) - 1
+        )
+        if self._items:
+            self.dataChanged.emit(
+                self.index(0, 1),
+                self.index(len(self._items) - 1, 1),
+                [Qt.ItemDataRole.DisplayRole],
+            )
+
     def headerData(
         self,
         section: int,
@@ -202,7 +215,15 @@ class TimelineTableModel(QAbstractTableModel):
             and role == Qt.ItemDataRole.DisplayRole
             and 0 <= section < len(self.HEADERS)
         ):
-            return self.HEADERS[section]
+            keys = (
+                "timeline.col_index",
+                "timeline.col_type",
+                "timeline.col_event",
+                "timeline.col_start",
+                "timeline.col_duration",
+                "timeline.col_bar",
+            )
+            return tr(keys[section])
         return None
 
     def data(
@@ -225,7 +246,11 @@ class TimelineTableModel(QAbstractTableModel):
             if col == 0:
                 return str(index.row() + 1)
             if col == 1:
-                return "Teclado" if item.category == "keyboard" else "Mouse"
+                return (
+                    tr("timeline.type_kb")
+                    if item.category == "keyboard"
+                    else tr("timeline.type_ms")
+                )
             if col == 2:
                 return item.label
             if col == 3:

@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from macker.core.i18n import LanguageCode, normalize_language, tr
+
 from .events import CaptureFilters
 from .key_names import (
     ALT_VKS,
@@ -53,6 +55,7 @@ VALID_THEMES: tuple[ThemeMode, ...] = (
 )
 PipMode = Literal["macro", "autoclicker"]
 
+DEFAULT_PROFILE_ID = "default"
 MIN_AUTOCLICKER_INTERVAL_MS = 10
 
 
@@ -300,12 +303,16 @@ class TargetWindowConfig:
             self.hwnd or self.process_name or self.window_title
         )
 
-    def display_label(self) -> str:
+    def display_label(self, *, language: LanguageCode | None = None) -> str:
         if self.mode != "window":
-            return "Qualquer janela"
+            return tr("header.target_any", language=language)
         if self.window_title and self.process_name:
             return f"{self.window_title} ({self.process_name})"
-        return self.window_title or self.process_name or "Nenhuma janela selecionada"
+        return (
+            self.window_title
+            or self.process_name
+            or tr("header.target_none", language=language)
+        )
 
     def to_dict(self, *, include_hwnd: bool = True) -> dict[str, Any]:
         return {
@@ -406,17 +413,27 @@ class AutoClickerConfig:
     def base_interval_ms(self) -> int:
         return max(MIN_AUTOCLICKER_INTERVAL_MS, self.raw_interval_ms)
 
-    def summary_label(self) -> str:
+    def summary_label(self, *, language: LanguageCode | None = None) -> str:
         prefix = (
-            f"Tecla {self.key_name}"
+            tr("keypresser.prefix", language=language, key=self.key_name)
             if self.target_kind == "keyboard"
             else self.button.capitalize()
         )
         if self.click_type == "hold":
-            return f"{prefix} • Segurar"
+            return tr("clicker.summary_hold", language=language, prefix=prefix)
         if self.is_interval_clamped:
-            return f"{prefix} • {self.base_interval_ms} ms (mín.)"
-        return f"{prefix} • {self.base_interval_ms} ms"
+            return tr(
+                "clicker.summary_clamped",
+                language=language,
+                prefix=prefix,
+                ms=self.base_interval_ms,
+            )
+        return tr(
+            "clicker.summary_normal",
+            language=language,
+            prefix=prefix,
+            ms=self.base_interval_ms,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -501,11 +518,85 @@ class AutoClickerPreset:
 
 
 @dataclass
+class AppProfile:
+    """Perfil por jogo / aplicativo (janela alvo, categoria, macro, preset, tema e atalhos)."""
+
+    id: str
+    name: str
+    target_window: TargetWindowConfig = field(default_factory=TargetWindowConfig)
+    macro_category: str = ""
+    default_macro_path: str = ""
+    autoclicker_preset: str = ""
+    theme: ThemeMode | None = None
+    hotkeys_override: HotkeyConfig | None = None
+
+    def __post_init__(self) -> None:
+        self.id = str(self.id or "").strip() or DEFAULT_PROFILE_ID
+        self.name = str(self.name or "").strip() or (
+            "Padrão" if self.id.lower() == DEFAULT_PROFILE_ID else self.id
+        )
+        self.target_window.hwnd = 0
+        self.macro_category = str(self.macro_category or "").strip().replace("\\", "/").strip("/")
+        self.default_macro_path = str(self.default_macro_path or "").strip()
+        self.autoclicker_preset = str(self.autoclicker_preset or "").strip()
+        if self.theme is not None and self.theme not in VALID_THEMES:
+            self.theme = None
+
+    @classmethod
+    def create_default(cls) -> AppProfile:
+        return cls(id=DEFAULT_PROFILE_ID, name="Padrão")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "target_window": self.target_window.to_dict(include_hwnd=False),
+            "macro_category": self.macro_category,
+            "default_macro_path": self.default_macro_path,
+            "autoclicker_preset": self.autoclicker_preset,
+            "theme": self.theme,
+            "hotkeys_override": (
+                self.hotkeys_override.to_dict()
+                if self.hotkeys_override is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AppProfile:
+        if not isinstance(data, dict):
+            raise ValueError("AppProfile deve ser um objeto JSON.")
+        raw_id = str(data.get("id") or "").strip()
+        raw_name = str(data.get("name") or "").strip()
+        if not raw_id:
+            raise ValueError("AppProfile sem 'id' válido.")
+        tw = TargetWindowConfig.from_dict(data.get("target_window"))
+        tw.hwnd = 0
+        raw_theme = data.get("theme")
+        theme: ThemeMode | None = raw_theme if raw_theme in VALID_THEMES else None
+        raw_hk = data.get("hotkeys_override")
+        hk_override = (
+            HotkeyConfig.from_dict(raw_hk) if isinstance(raw_hk, dict) else None
+        )
+        return cls(
+            id=raw_id,
+            name=raw_name or raw_id,
+            target_window=tw,
+            macro_category=str(data.get("macro_category") or ""),
+            default_macro_path=str(data.get("default_macro_path") or ""),
+            autoclicker_preset=str(data.get("autoclicker_preset") or ""),
+            theme=theme,
+            hotkeys_override=hk_override,
+        )
+
+
+@dataclass
 class AppConfig:
     """Configurações persistentes da aplicação Macker v2.3."""
 
     config_version: int = 2
     theme: ThemeMode = "dark"
+    language: LanguageCode = "pt_BR"
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
     capture_filters: CaptureFilters = field(default_factory=CaptureFilters)
     autoclicker: AutoClickerConfig = field(default_factory=AutoClickerConfig)
@@ -532,10 +623,13 @@ class AppConfig:
     stop_on_user_input: bool = False
     user_input_action: UserInputAction = "stop"
     user_move_threshold_px: int = 40
+    profiles: list[AppProfile] = field(default_factory=lambda: [AppProfile.create_default()])
+    active_profile_id: str = DEFAULT_PROFILE_ID
 
     def __post_init__(self) -> None:
         if self.theme not in VALID_THEMES:
             self.theme = "dark"
+        self.language = normalize_language(self.language)
         if self.pip_last_mode not in ("macro", "autoclicker"):
             self.pip_last_mode = "macro"
         self.config_version = _safe_int(self.config_version, 2, 1, 100)
@@ -560,11 +654,53 @@ class AppConfig:
         self.user_move_threshold_px = _safe_int(
             self.user_move_threshold_px, 40, 10, 500
         )
+        self.ensure_default_profile()
+
+    def ensure_default_profile(self) -> None:
+        deduped: list[AppProfile] = []
+        seen_ids: set[str] = set()
+        for prof in self.profiles:
+            if not isinstance(prof, AppProfile):
+                continue
+            key = prof.id.strip().lower()
+            if not key or key in seen_ids:
+                continue
+            seen_ids.add(key)
+            prof.target_window.hwnd = 0
+            deduped.append(prof)
+        if DEFAULT_PROFILE_ID not in seen_ids:
+            deduped.insert(0, AppProfile.create_default())
+        self.profiles = deduped
+        active = str(self.active_profile_id or "").strip().lower()
+        if active not in seen_ids and active != DEFAULT_PROFILE_ID:
+            self.active_profile_id = DEFAULT_PROFILE_ID
+        else:
+            for prof in self.profiles:
+                if prof.id.lower() == active:
+                    self.active_profile_id = prof.id
+                    break
+            else:
+                self.active_profile_id = DEFAULT_PROFILE_ID
+
+    def get_profile(self, profile_id: str) -> AppProfile | None:
+        target = str(profile_id or "").strip().lower()
+        for prof in self.profiles:
+            if prof.id.lower() == target:
+                return prof
+        return None
+
+    def get_active_profile(self) -> AppProfile:
+        self.ensure_default_profile()
+        found = self.get_profile(self.active_profile_id)
+        if found is not None:
+            return found
+        return self.profiles[0]
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "config_version": 2,
             "theme": self.theme,
+            "language": self.language,
             "hotkeys": self.hotkeys.to_dict(),
             "capture_filters": self.capture_filters.to_dict(),
             "autoclicker": self.autoclicker.to_dict(),
@@ -593,6 +729,8 @@ class AppConfig:
             "stop_on_user_input": bool(self.stop_on_user_input),
             "user_input_action": self.user_input_action,
             "user_move_threshold_px": int(self.user_move_threshold_px),
+            "profiles": [p.to_dict() for p in self.profiles],
+            "active_profile_id": self.active_profile_id,
         }
 
     @classmethod
@@ -639,9 +777,33 @@ class AppConfig:
         target_window = TargetWindowConfig.from_dict(data.get("target_window"))
         target_window.hwnd = 0
 
+        raw_profiles = data.get("profiles")
+        profiles: list[AppProfile] = []
+        seen_profile_ids: set[str] = set()
+        if isinstance(raw_profiles, list):
+            for item in raw_profiles:
+                if not isinstance(item, dict):
+                    _logger.warning("Descartando perfil não-objeto em config.json: %r", item)
+                    continue
+                try:
+                    prof = AppProfile.from_dict(item)
+                except (ValueError, TypeError, KeyError) as exc:
+                    _logger.warning("Descartando perfil corrompido em config.json: %s", exc)
+                    continue
+                key = prof.id.strip().lower()
+                if key in seen_profile_ids:
+                    _logger.warning("Descartando perfil duplicado em config.json: %s", prof.id)
+                    continue
+                seen_profile_ids.add(key)
+                profiles.append(prof)
+        if not profiles:
+            profiles = [AppProfile.create_default()]
+        raw_active_profile = str(data.get("active_profile_id") or DEFAULT_PROFILE_ID).strip()
+
         return cls(
             config_version=_safe_int(data.get("config_version", 2), 2, 1, 100),
             theme=data.get("theme", "dark"),
+            language=normalize_language(data.get("language", "pt_BR")),
             hotkeys=HotkeyConfig.from_dict(data.get("hotkeys")),
             capture_filters=CaptureFilters.from_dict(data.get("capture_filters")),
             autoclicker=autoclicker,
@@ -688,4 +850,6 @@ class AppConfig:
             user_move_threshold_px=_safe_int(
                 data.get("user_move_threshold_px", 40), 40, 10, 500
             ),
+            profiles=profiles,
+            active_profile_id=raw_active_profile,
         )

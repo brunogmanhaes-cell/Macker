@@ -20,9 +20,16 @@ from PySide6.QtWidgets import (
 )
 
 from macker.core.autoclicker import ClickerState
+from macker.core.i18n import tr
 from macker.core.library import LibraryMacroEntry
 from macker.core.player import PlaybackState
-from macker.models import AutoClickerConfig, AutoClickerPreset, PipMode
+from macker.models import (
+    DEFAULT_PROFILE_ID,
+    AppProfile,
+    AutoClickerConfig,
+    AutoClickerPreset,
+    PipMode,
+)
 from macker.ui.autoclicker_tab import CLAMPED_INTERVAL_TOOLTIP
 from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, load_app_icon, make_icon
@@ -45,6 +52,7 @@ class MiniPipWindow(QWidget):
     library_macro_selected = Signal(str)
     clicker_toggle_requested = Signal()
     preset_selected = Signal(str)
+    profile_selected = Signal(str)
     position_changed = Signal(int, int)
 
     def __init__(self, theme: ThemeName = "dark", parent: QWidget | None = None) -> None:
@@ -65,6 +73,7 @@ class MiniPipWindow(QWidget):
         self._countdown_left = 0
         self._pending_macro_library: tuple[list[LibraryMacroEntry], str, str | None] | None = None
         self._pending_clicker_presets: tuple[list[AutoClickerPreset], str] | None = None
+        self._pending_profiles: tuple[list[AppProfile], str, bool] | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -112,6 +121,17 @@ class MiniPipWindow(QWidget):
         self._status_pill.setProperty("state", "idle")
         self._status_pill.setProperty("pulse", "off")
 
+        self._profile_combo = StableComboBox()
+        self._profile_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._profile_combo.setMinimumContentsLength(6)
+        self._profile_combo.setMaximumWidth(120)
+        self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._profile_combo.addItem("Padrão", DEFAULT_PROFILE_ID)
+        self._profile_combo.activated.connect(self._on_profile_activated)
+        self._profile_combo.popup_hidden.connect(self._on_profile_popup_hidden)
+
         self._expand_btn = QPushButton()
         self._expand_btn.setObjectName("pipIconBtn")
         self._expand_btn.setIconSize(QSize(14, 14))
@@ -123,6 +143,7 @@ class MiniPipWindow(QWidget):
 
         top_row.addWidget(self._btn_mode_macro)
         top_row.addWidget(self._btn_mode_clicker)
+        top_row.addWidget(self._profile_combo)
         top_row.addStretch(1)
         top_row.addWidget(self._status_pill)
         top_row.addWidget(self._expand_btn)
@@ -274,6 +295,7 @@ class MiniPipWindow(QWidget):
         popup_open = (
             self._macro_lib_combo.is_popup_open()
             or self._preset_combo.is_popup_open()
+            or self._profile_combo.is_popup_open()
         )
         if popup_open or (self._auto_fade and self._hovered):
             self.setWindowOpacity(1.0)
@@ -351,6 +373,50 @@ class MiniPipWindow(QWidget):
         if self._pending_clicker_presets is not None:
             QTimer.singleShot(0, self._flush_pending_clicker_presets)
 
+    def _on_profile_popup_hidden(self) -> None:
+        self._apply_opacity()
+        if self._pending_profiles is not None:
+            QTimer.singleShot(0, self._flush_pending_profiles)
+
+    def _flush_pending_profiles(self) -> None:
+        if self._pending_profiles is None or self._profile_combo.is_popup_open():
+            return
+        profiles, active_id, busy = self._pending_profiles
+        self._pending_profiles = None
+        self.set_profiles(profiles, active_id, busy=busy)
+
+    def set_profiles(
+        self, profiles: list[AppProfile], active_id: str, *, busy: bool = False
+    ) -> None:
+        if self._profile_combo.is_popup_open():
+            self._pending_profiles = (list(profiles), active_id, bool(busy))
+            return
+        self._pending_profiles = None
+        desired = [(p.name, p.id) for p in profiles] or [("Padrão", DEFAULT_PROFILE_ID)]
+        active_low = str(active_id or DEFAULT_PROFILE_ID).strip().lower()
+        sel_idx = 0
+        for idx, (_name, pid) in enumerate(desired):
+            if pid.lower() == active_low:
+                sel_idx = idx
+                break
+        current_items = [
+            (self._profile_combo.itemText(i), str(self._profile_combo.itemData(i) or ""))
+            for i in range(self._profile_combo.count())
+        ]
+        if current_items != desired or self._profile_combo.currentIndex() != sel_idx:
+            self._profile_combo.blockSignals(True)
+            if current_items != desired:
+                self._profile_combo.clear()
+                for label, data in desired:
+                    self._profile_combo.addItem(label, data)
+            self._profile_combo.setCurrentIndex(sel_idx)
+            self._profile_combo.blockSignals(False)
+        self._profile_combo.setEnabled(not busy)
+
+    def _on_profile_activated(self, index: int) -> None:
+        prof_id = str(self._profile_combo.itemData(index) or DEFAULT_PROFILE_ID)
+        self.profile_selected.emit(prof_id)
+
     def _flush_pending_clicker_presets(self) -> None:
         if (
             self._pending_clicker_presets is None
@@ -378,7 +444,13 @@ class MiniPipWindow(QWidget):
         matched_idx = -1
         for idx, entry in enumerate(entries):
             pstr = str(entry.path)
-            entry_items.append((entry.name, pstr))
+            if entry.favorite or entry.category:
+                fav_prefix = "★ " if entry.favorite else ""
+                cat_prefix = f"[{entry.category}] " if entry.category else ""
+                label = f"{fav_prefix}{cat_prefix}{entry.name}"
+            else:
+                label = entry.name
+            entry_items.append((label, pstr))
             if norm_current and self._norm_path(pstr) == norm_current:
                 matched_idx = idx
 
@@ -511,42 +583,55 @@ class MiniPipWindow(QWidget):
     def set_clicker_clicks(self, clicks: int) -> None:
         self._clicks_badge.setText(str(clicks))
 
+    def retranslate_ui(self) -> None:
+        self.setWindowTitle(tr("pip.window_title"))
+        self._btn_mode_macro.setText(tr("pip.mode_macro"))
+        self._btn_mode_clicker.setText(tr("pip.mode_clicker"))
+        self._expand_btn.setToolTip(tr("pip.expand_tooltip"))
+        self._macro_lib_combo.setToolTip(tr("pip.macro_combo_tooltip"))
+        self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._refresh_buttons()
+
     def _refresh_buttons(self) -> None:
         t = get_tokens(self._theme)
 
         if self._countdown_kind == "record":
             self._rec_btn.setProperty("state", "countdown")
-            self._rec_btn.setText(f"Cancelar ({self._countdown_left}s)")
+            self._rec_btn.setText(
+                tr("macro.cancel_countdown", seconds=self._countdown_left)
+            )
             self._rec_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
         elif self._recording:
             self._rec_btn.setProperty("state", "recording")
-            self._rec_btn.setText("Parar")
+            self._rec_btn.setText(tr("macro.stop"))
             self._rec_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
         else:
             self._rec_btn.setProperty("state", "idle")
-            self._rec_btn.setText("Gravar")
+            self._rec_btn.setText(tr("macro.record"))
             self._rec_btn.setIcon(make_icon("record", t["danger"], 13))
         _repolish(self._rec_btn)
 
         if self._countdown_kind == "play":
             self._play_btn.setProperty("state", "playing")
-            self._play_btn.setText(f"Cancelar ({self._countdown_left}s)")
+            self._play_btn.setText(
+                tr("macro.cancel_countdown", seconds=self._countdown_left)
+            )
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
         elif self._playback_state == "running":
             self._play_btn.setProperty("state", "playing")
-            self._play_btn.setText("Parar")
+            self._play_btn.setText(tr("macro.stop"))
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
         elif self._playback_state == "paused_focus":
             self._play_btn.setProperty("state", "paused_focus")
-            self._play_btn.setText("Parar (Foco)")
+            self._play_btn.setText(tr("clicker.stop_focus"))
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
         elif self._playback_state == "paused_user":
             self._play_btn.setProperty("state", "paused_user")
-            self._play_btn.setText("Retomar")
+            self._play_btn.setText(tr("macro.resume"))
             self._play_btn.setIcon(make_icon("play", "#FFFFFF", 13))
         else:
             self._play_btn.setProperty("state", "idle")
-            self._play_btn.setText("Reproduzir")
+            self._play_btn.setText(tr("macro.play"))
             self._play_btn.setIcon(make_icon("play", t["accent_fg"], 13))
         _repolish(self._play_btn)
 
@@ -555,19 +640,19 @@ class MiniPipWindow(QWidget):
 
         if self._clicker_state == "running":
             self._clicker_btn.setProperty("state", "running")
-            self._clicker_btn.setText("Parar")
+            self._clicker_btn.setText(tr("clicker.stop"))
             self._clicker_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         elif self._clicker_state == "paused_focus":
             self._clicker_btn.setProperty("state", "paused_focus")
-            self._clicker_btn.setText("Parar (Foco)")
+            self._clicker_btn.setText(tr("clicker.stop_focus"))
             self._clicker_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         elif self._clicker_state == "paused_user":
             self._clicker_btn.setProperty("state", "paused_user")
-            self._clicker_btn.setText("Retomar")
+            self._clicker_btn.setText(tr("clicker.resume"))
             self._clicker_btn.setIcon(make_icon("play", "#FFFFFF", 14))
         else:
             self._clicker_btn.setProperty("state", "idle")
-            self._clicker_btn.setText("Iniciar")
+            self._clicker_btn.setText(tr("clicker.start"))
             self._clicker_btn.setIcon(make_icon("play", t["accent_fg"], 14))
         _repolish(self._clicker_btn)
 

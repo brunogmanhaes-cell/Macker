@@ -37,6 +37,7 @@
   - **Atalhos globais compostos** (`Ctrl+F1`, `Shift+Esc`, etc.), começando em branco para configuração livre, com **detector de conflitos** e bloqueio de combinações de alto risco (`Alt+F4`, `Ctrl+Alt+Del`, `Win`, etc.).
   - ***Stop on User Movement*:** opção configurável para **parar** ou **pausar** automaticamente (com Safety Release imediato) ao detectar movimento físico do mouse ou tecla do usuário durante reprodução/Auto Clicker.
   - **Guia rápido de 3 passos** no primeiro uso (reabrível em **Configurações → Guia rápido**) e **verificador de atualizações integrado** com validação obrigatória de SHA-256 (stdlib Python pura, sem `Qt6Network.dll`).
+  - **Multi-idioma (`PT-BR` / `EN-US`)**, **Biblioteca Profissional** (subpastas/categorias, favoritos `★`, tags fora de `macros/` e busca instantânea), **Perfis por Jogo/Aplicativo** (troca atômica pelo cabeçalho ou PiP) e **Paleta de Comandos (`Ctrl+K`)**.
   - **8 temas visuais de alto contraste** (**Grafite Escuro**, **Claro**, **Meia-Noite**, **Ametista**, **Esmeralda**, **Rosé Pine**, **Obsidiana Âmbar** e **Nord Ártico**) com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
 
 ---
@@ -45,12 +46,12 @@
 
 Baixe a versão mais recente na [página de Releases](https://github.com/brunogmanhaes-cell/Macker/releases/latest):
 
-1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.2.0-win64.exe` (+ `.sha256`)
+1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.3.0-win64.exe` (+ `.sha256`)
    - Instala por usuário sem exigir senha de Administrador (`%LOCALAPPDATA%\Programs\Macker`), com opção no assistente para instalar para todos os usuários (`C:\Program Files\Macker`).
    - Abertura rápida (`--onedir` interno), atalhos no Menu Iniciar/Área de Trabalho, associação de duplo clique para `.macker` e menu de contexto *"Abrir com Macker"* em `.json` (sem alterar seu editor padrão).
    - **Onde ficam suas macros (Modo Instalado):** `%APPDATA%\Macker\macros\` (acessível pelo botão *"Abrir pasta"* nas abas **Macro** e **Configurações**), preservadas em atualizações, elevações UAC e desinstalações.
 
-2. **Versão Portátil:** `Macker-Portable-v3.2.0-win64.zip` (+ `.sha256`)
+2. **Versão Portátil:** `Macker-Portable-v3.3.0-win64.zip` (+ `.sha256`)
    - Não requer instalação. Descompacte em qualquer pasta ou pendrive e execute `Macker.exe`.
    - Com `portable.flag` presente, suas macros (`macros\`), configurações e logs (`data\`) ficam 100% autocontidos na própria pasta portátil.
 

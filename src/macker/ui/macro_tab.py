@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -56,6 +57,7 @@ from macker.core.editor import (
     TimelineItem,
 )
 from macker.core.hotkeys import GlobalHotkeyManager
+from macker.core.i18n import tr
 from macker.core.library import LibraryMacroEntry, is_supported_macro_file
 from macker.core.mouse_simplify import preview_simplify_mouse_movement
 from macker.core.player import PlaybackState
@@ -286,6 +288,11 @@ class MacroTab(QWidget):
     rename_macro_requested = Signal(str)
     delete_macro_requested = Signal(str)
     open_macros_folder_requested = Signal()
+    library_filter_changed = Signal()
+    favorite_macro_toggled = Signal(str, bool)
+    edit_macro_tags_requested = Signal(str)
+    move_macro_category_requested = Signal(str)
+    create_category_requested = Signal()
     cards_collapsed_changed = Signal(bool)
     filters_changed = Signal()
     document_changed = Signal()
@@ -321,6 +328,7 @@ class MacroTab(QWidget):
         self._cards_collapsed = False
         self._compact_buttons = False
         self._pending_library_update: tuple[list[LibraryMacroEntry], str | None] | None = None
+        self._library_entry_map: dict[str, LibraryMacroEntry] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -471,6 +479,76 @@ class MacroTab(QWidget):
             self._top_bar_host.addWidget(w)
 
         root.addWidget(self._top_bar_host)
+
+        # --- 1b. Faixa compacta de organização da biblioteca (3.2) ---
+        self._lib_filter_host = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
+
+        self._category_filter_combo = StableComboBox()
+        self._category_filter_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._category_filter_combo.setMinimumContentsLength(10)
+        self._category_filter_combo.setMinimumWidth(115)
+        self._category_filter_combo.setMaximumWidth(175)
+        self._category_filter_combo.setMinimumHeight(26)
+        self._category_filter_combo.setToolTip(tr("library.cat_tooltip"))
+        self._category_filter_combo.addItem(tr("library.cat_all"), "__all__")
+        self._category_filter_combo.addItem(tr("library.cat_root"), "")
+        self._category_filter_combo.currentIndexChanged.connect(
+            self.library_filter_changed.emit
+        )
+
+        self._favorites_only_btn = QPushButton("★")
+        self._favorites_only_btn.setObjectName("iconToolBtn")
+        self._favorites_only_btn.setCheckable(True)
+        self._favorites_only_btn.setFixedSize(28, 26)
+        self._favorites_only_btn.setToolTip(tr("library.fav_only_tooltip"))
+        self._favorites_only_btn.toggled.connect(self.library_filter_changed.emit)
+
+        self._library_search_edit = QLineEdit()
+        self._library_search_edit.setPlaceholderText(tr("library.search_placeholder"))
+        self._library_search_edit.setClearButtonEnabled(True)
+        self._library_search_edit.setMinimumWidth(110)
+        self._library_search_edit.setMaximumWidth(165)
+        self._library_search_edit.setMinimumHeight(26)
+        self._library_search_edit.setToolTip(tr("library.search_tooltip"))
+        self._library_search_edit.textChanged.connect(self.library_filter_changed.emit)
+
+        self._favorite_current_btn = QPushButton("☆")
+        self._favorite_current_btn.setObjectName("iconToolBtn")
+        self._favorite_current_btn.setCheckable(True)
+        self._favorite_current_btn.setFixedSize(28, 26)
+        self._favorite_current_btn.setToolTip(tr("library.fav_toggle_tooltip"))
+        self._favorite_current_btn.setEnabled(False)
+        self._favorite_current_btn.clicked.connect(self._on_favorite_current_clicked)
+
+        self._organize_macro_btn = QPushButton(tr("library.organize_btn"))
+        self._organize_macro_btn.setObjectName("ghostBtn")
+        self._organize_macro_btn.setMinimumHeight(26)
+        self._organize_macro_btn.setToolTip(tr("library.organize_tooltip"))
+        self._organize_menu = QMenu(self)
+        self._act_edit_tags = self._organize_menu.addAction(
+            tr("library.action_edit_tags"), self._on_edit_tags_clicked
+        )
+        self._act_move_cat = self._organize_menu.addAction(
+            tr("library.action_move_category"), self._on_move_category_clicked
+        )
+        self._organize_menu.addSeparator()
+        self._act_new_cat = self._organize_menu.addAction(
+            tr("library.action_new_category"), self.create_category_requested.emit
+        )
+        self._organize_macro_btn.setMenu(self._organize_menu)
+
+        for w in (
+            self._category_filter_combo,
+            self._favorites_only_btn,
+            self._library_search_edit,
+            self._favorite_current_btn,
+            self._organize_macro_btn,
+        ):
+            self._lib_filter_host.addWidget(w)
+
+        root.addWidget(self._lib_filter_host)
 
         # --- 2. Cards adaptativos (2 colunas >= 760 px, empilhados < 760 px, recolhíveis [S1]) ---
         self._cards_container = QWidget()
@@ -792,6 +870,7 @@ class MacroTab(QWidget):
     def _sync_flow_containers(self) -> None:
         for host in (
             self._top_bar_host,
+            self._lib_filter_host,
             self._checks_host,
             self._params_host,
             self._toolbar_host,
@@ -914,12 +993,19 @@ class MacroTab(QWidget):
             return
         self._pending_library_update = None
 
-        desired: list[tuple[str, str]] = [("Macros salvas...", "")]
+        self._library_entry_map = {str(e.path): e for e in entries}
+        desired: list[tuple[str, str]] = [(tr("library.placeholder"), "")]
         selected_idx = 0
         norm_current = self._norm_path(current_path)
         for entry in entries:
             pstr = str(entry.path)
-            desired.append((entry.name, pstr))
+            if entry.favorite or entry.category:
+                fav_prefix = "★ " if entry.favorite else ""
+                cat_prefix = f"[{entry.category}] " if entry.category else ""
+                label = f"{fav_prefix}{cat_prefix}{entry.name}"
+            else:
+                label = entry.name
+            desired.append((label, pstr))
             if norm_current and self._norm_path(pstr) == norm_current:
                 selected_idx = len(desired) - 1
 
@@ -931,11 +1017,104 @@ class MacroTab(QWidget):
             self._library_combo.blockSignals(True)
             if current_items != desired:
                 self._library_combo.clear()
-                for label, data in desired:
+                for idx, (label, data) in enumerate(desired):
                     self._library_combo.addItem(label, data)
+                    if data and data in self._library_entry_map:
+                        ent = self._library_entry_map[data]
+                        if ent.tags:
+                            self._library_combo.setItemData(
+                                idx,
+                                f"Tags: {', '.join(ent.tags)}",
+                                Qt.ItemDataRole.ToolTipRole,
+                            )
             self._library_combo.setCurrentIndex(selected_idx)
             self._library_combo.blockSignals(False)
         self._update_library_action_buttons()
+        self._sync_favorite_button_state()
+
+    def get_library_filters(self) -> tuple[str | None, bool, str]:
+        """Retorna (category | None, favorites_only, query)."""
+        cat_data = self._category_filter_combo.currentData()
+        category: str | None = None if cat_data in (None, "__all__") else str(cat_data)
+        return (
+            category,
+            self._favorites_only_btn.isChecked(),
+            self._library_search_edit.text().strip(),
+        )
+
+    def set_library_categories(
+        self, categories: list[str], *, select_category: str | None = None
+    ) -> None:
+        cur = (
+            select_category
+            if select_category is not None
+            else self._category_filter_combo.currentData()
+        )
+        desired: list[tuple[str, str]] = [
+            (tr("library.cat_all"), "__all__"),
+            (tr("library.cat_root"), ""),
+            *((c, c) for c in categories),
+        ]
+        existing = [
+            (
+                self._category_filter_combo.itemText(i),
+                str(self._category_filter_combo.itemData(i)),
+            )
+            for i in range(self._category_filter_combo.count())
+        ]
+        if existing != desired:
+            self._category_filter_combo.blockSignals(True)
+            self._category_filter_combo.clear()
+            for label, val in desired:
+                self._category_filter_combo.addItem(label, val)
+            idx = self._category_filter_combo.findData(
+                "__all__" if cur is None else cur
+            )
+            self._category_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self._category_filter_combo.blockSignals(False)
+        elif select_category is not None:
+            idx = self._category_filter_combo.findData(
+                "__all__" if select_category == "__all__" else select_category
+            )
+            self._category_filter_combo.blockSignals(True)
+            self._category_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self._category_filter_combo.blockSignals(False)
+
+    def set_selected_library_category(self, category: str | None) -> None:
+        target = "__all__" if not category else category
+        idx = self._category_filter_combo.findData(target)
+        self._category_filter_combo.blockSignals(True)
+        self._category_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._category_filter_combo.blockSignals(False)
+
+    def _sync_favorite_button_state(self) -> None:
+        path_str = self._current_library_path()
+        ent = self._library_entry_map.get(path_str) if path_str else None
+        is_fav = bool(ent.favorite) if ent is not None else False
+        has_sel = bool(path_str) and not self._is_busy
+        self._favorite_current_btn.setEnabled(has_sel)
+        self._favorite_current_btn.blockSignals(True)
+        self._favorite_current_btn.setChecked(is_fav)
+        self._favorite_current_btn.setText("★" if is_fav else "☆")
+        self._favorite_current_btn.blockSignals(False)
+        self._act_edit_tags.setEnabled(has_sel)
+        self._act_move_cat.setEnabled(has_sel)
+
+    def _on_favorite_current_clicked(self, checked: bool) -> None:
+        path_str = self._current_library_path()
+        if path_str and not self._is_busy:
+            self._favorite_current_btn.setText("★" if checked else "☆")
+            self.favorite_macro_toggled.emit(path_str, bool(checked))
+
+    def _on_edit_tags_clicked(self) -> None:
+        path_str = self._current_library_path()
+        if path_str and not self._is_busy:
+            self.edit_macro_tags_requested.emit(path_str)
+
+    def _on_move_category_clicked(self) -> None:
+        path_str = self._current_library_path()
+        if path_str and not self._is_busy:
+            self.move_macro_category_requested.emit(path_str)
 
     def _on_library_combo_activated(self, index: int) -> None:
         path_str = str(self._library_combo.itemData(index) or "")
@@ -978,18 +1157,26 @@ class MacroTab(QWidget):
         # Botão unificado Gravar / Parar
         if self._countdown_kind == "record":
             self._record_btn.setProperty("state", "countdown")
-            self._record_btn.setText(f"Cancelar ({self._countdown_left}s)")
-            self._record_btn.setToolTip("Cancelar contagem regressiva")
+            self._record_btn.setText(
+                tr("macro.cancel_countdown", seconds=self._countdown_left)
+            )
+            self._record_btn.setToolTip(
+                tr("macro.cancel_countdown", seconds=self._countdown_left)
+            )
             self._record_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         elif self._recording:
             self._record_btn.setProperty("state", "recording")
-            txt, tip = self._format_btn_text("Parar", self._hotkeys.record_toggle)
+            txt, tip = self._format_btn_text(
+                tr("macro.stop"), self._hotkeys.record_toggle
+            )
             self._record_btn.setText(txt)
             self._record_btn.setToolTip(tip)
             self._record_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         else:
             self._record_btn.setProperty("state", "idle")
-            txt, tip = self._format_btn_text("Gravar", self._hotkeys.record_toggle)
+            txt, tip = self._format_btn_text(
+                tr("macro.record"), self._hotkeys.record_toggle
+            )
             self._record_btn.setText(txt)
             self._record_btn.setToolTip(tip)
             self._record_btn.setIcon(make_icon("record", t["danger"], 14))
@@ -998,33 +1185,97 @@ class MacroTab(QWidget):
         # Botão unificado Reproduzir / Parar
         if self._countdown_kind == "play":
             self._play_btn.setProperty("state", "playing")
-            self._play_btn.setText(f"Cancelar ({self._countdown_left}s)")
-            self._play_btn.setToolTip("Cancelar contagem regressiva")
+            self._play_btn.setText(
+                tr("macro.cancel_countdown", seconds=self._countdown_left)
+            )
+            self._play_btn.setToolTip(
+                tr("macro.cancel_countdown", seconds=self._countdown_left)
+            )
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         elif self._playback_state == "running":
             self._play_btn.setProperty("state", "playing")
-            txt, tip = self._format_btn_text("Parar", self._hotkeys.play_toggle)
+            txt, tip = self._format_btn_text(
+                tr("macro.stop"), self._hotkeys.play_toggle
+            )
             self._play_btn.setText(txt)
             self._play_btn.setToolTip(tip)
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         elif self._playback_state == "paused_focus":
             self._play_btn.setProperty("state", "paused_focus")
-            self._play_btn.setText("Parar (Foco)")
-            self._play_btn.setToolTip("Pausado aguardando foco na janela alvo — clique para parar")
+            self._play_btn.setText(tr("clicker.stop_focus"))
+            self._play_btn.setToolTip(tr("hud.paused_focus"))
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
         elif self._playback_state == "paused_user":
             self._play_btn.setProperty("state", "paused_user")
-            self._play_btn.setText("Retomar")
-            self._play_btn.setToolTip("Pausado por movimento do usuário — clique para retomar")
+            self._play_btn.setText(tr("macro.resume"))
+            self._play_btn.setToolTip(tr("status.user_paused"))
             self._play_btn.setIcon(make_icon("play", "#FFFFFF", 14))
         else:
             self._play_btn.setProperty("state", "idle")
-            txt, tip = self._format_btn_text("Reproduzir", self._hotkeys.play_toggle)
+            txt, tip = self._format_btn_text(
+                tr("macro.play"), self._hotkeys.play_toggle
+            )
             self._play_btn.setText(txt)
             self._play_btn.setToolTip(tip)
             self._play_btn.setIcon(make_icon("play", t["accent_fg"], 14))
         _repolish(self._play_btn)
         self._top_bar_host.sync_height()
+
+    def retranslate_ui(self) -> None:
+        self._append_record_btn.setText(tr("macro.append_record"))
+        self._append_record_btn.setToolTip(tr("macro.append_record_tooltip"))
+        self._new_btn.setText(tr("macro.new_btn"))
+        self._open_btn.setText(tr("macro.open_btn"))
+        self._open_btn.setToolTip(tr("macro.open_tooltip"))
+        self._save_btn.setText(tr("macro.save_btn"))
+        self._save_btn.setToolTip(tr("macro.save_tooltip"))
+        self._toggle_cards_btn.setText(
+            tr("macro.cards_show") if self._cards_collapsed else tr("macro.cards_hide")
+        )
+        self._toggle_cards_btn.setToolTip(tr("macro.cards_toggle_tooltip"))
+        self._cb_keyboard.setText(tr("macro.filter_keyboard"))
+        self._cb_mouse_buttons.setText(tr("macro.filter_mouse_clicks"))
+        self._cb_mouse_move.setText(tr("macro.filter_mouse_move"))
+        self._add_key_btn.setText(tr("macro.add_key"))
+        self._edit_key_btn.setText(tr("macro.edit_key"))
+        self._trim_btn.setText(tr("macro.trim"))
+        self._simplify_mouse_btn.setText(tr("macro.simplify"))
+        self._shift_btn.setText(tr("macro.shift"))
+        self._remove_all_key_btn.setText(tr("macro.remove_all_key"))
+        self._delete_btn.setText(tr("macro.delete"))
+        self._search_edit.setPlaceholderText(tr("macro.search_placeholder"))
+        self._cb_keyboard_only.setText(tr("macro.keyboard_only"))
+        self._humanize_btn.setText(tr("macro.humanize_btn"))
+        self._library_combo.blockSignals(True)
+        if self._library_combo.count() > 0:
+            self._library_combo.setItemText(0, tr("library.placeholder"))
+        self._library_combo.blockSignals(False)
+        self._library_combo.setToolTip(tr("library.combo_tooltip"))
+        self._duplicate_macro_btn.setToolTip(tr("library.duplicate_tooltip"))
+        self._rename_macro_btn.setToolTip(tr("library.rename_tooltip"))
+        self._delete_macro_btn.setToolTip(tr("library.delete_tooltip"))
+        self._open_folder_btn.setToolTip(tr("library.open_folder_tooltip"))
+        self._category_filter_combo.blockSignals(True)
+        if self._category_filter_combo.count() >= 2:
+            self._category_filter_combo.setItemText(0, tr("library.cat_all"))
+            self._category_filter_combo.setItemText(1, tr("library.cat_root"))
+        self._category_filter_combo.blockSignals(False)
+        self._category_filter_combo.setToolTip(tr("library.cat_tooltip"))
+        self._favorites_only_btn.setToolTip(tr("library.fav_only_tooltip"))
+        self._library_search_edit.setPlaceholderText(tr("library.search_placeholder"))
+        self._library_search_edit.setToolTip(tr("library.search_tooltip"))
+        self._favorite_current_btn.setToolTip(tr("library.fav_toggle_tooltip"))
+        self._organize_macro_btn.setText(tr("library.organize_btn"))
+        self._organize_macro_btn.setToolTip(tr("library.organize_tooltip"))
+        self._act_edit_tags.setText(tr("library.action_edit_tags"))
+        self._act_move_cat.setText(tr("library.action_move_category"))
+        self._act_new_cat.setText(tr("library.action_new_category"))
+        self._refresh_humanization_label()
+        self._model.retranslate_ui()
+        self._refresh_action_buttons()
+        if not self._recording:
+            self.refresh_timeline()
+        self._sync_flow_containers()
 
     def get_capture_filters(self) -> CaptureFilters:
         return CaptureFilters(
@@ -1160,6 +1411,10 @@ class MacroTab(QWidget):
 
         for widget in (
             self._library_combo,
+            self._category_filter_combo,
+            self._favorites_only_btn,
+            self._library_search_edit,
+            self._organize_macro_btn,
             self._new_btn,
             self._open_btn,
             self._save_btn,
@@ -1181,6 +1436,7 @@ class MacroTab(QWidget):
             widget.setEnabled(not busy)
 
         self._update_library_action_buttons()
+        self._sync_favorite_button_state()
         self._throttle_spin.setEnabled(not busy and self._cb_mouse_move.isChecked())
         self._repeat_spin.setEnabled(not busy and not self._infinity_btn.isChecked())
         self._refresh_action_buttons()
@@ -1542,7 +1798,10 @@ class MacroTab(QWidget):
                 self.status_hint.emit("Nenhum ponto redundante encontrado.")
 
     def _refresh_humanization_label(self) -> None:
-        self._humanize_lbl.setText(self._editor.document.humanization.summary_label())
+        hum = self._editor.document.humanization
+        self._humanize_lbl.setText(
+            hum.summary_label() if hum.is_active else tr("macro.humanize_off")
+        )
 
     def _on_open_humanization_dialog(self) -> None:
         if self._is_busy:

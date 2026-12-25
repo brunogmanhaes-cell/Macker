@@ -28,10 +28,13 @@ from PySide6.QtGui import (
     QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
+    QKeySequence,
     QResizeEvent,
+    QShortcut,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QComboBox,
     QFileDialog,
@@ -39,6 +42,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -63,23 +67,38 @@ from macker.core import (
     UpdateCheckResult,
     UpdateService,
     UserInputGuard,
+    create_library_category,
     delete_library_macro,
     duplicate_library_macro,
     ensure_macros_dir,
+    list_library_categories,
     list_library_macros,
     load_config,
+    load_library_meta,
     load_macro,
     load_macro_from_library,
     migrate_legacy_macros,
+    move_library_macro,
     play_feedback_tone,
     rename_library_macro,
     save_config,
+    save_library_meta,
     save_macro_to_library,
+)
+from macker.core.i18n import (
+    LANGUAGE_LABELS,
+    VALID_LANGUAGES,
+    normalize_language,
+    set_language,
+    tr,
 )
 from macker.core.library import is_supported_macro_file, sanitize_macro_filename
 from macker.core.storage import save_macro
 from macker.models import (
+    DEFAULT_PROFILE_ID,
     AppConfig,
+    AppProfile,
+    AutoClickerConfig,
     HotkeyConfig,
     MacroDocument,
     PipMode,
@@ -96,13 +115,18 @@ from macker.native import (
     restart_as_admin,
 )
 from macker.ui.autoclicker_tab import AutoClickerTab
+from macker.ui.command_palette import (
+    CommandItem,
+    CommandPaletteDialog,
+    CommandRegistry,
+)
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.live_hud import LiveHudOverlay
 from macker.ui.macro_tab import MacroTab
 from macker.ui.mini_pip_window import MiniPipWindow
 from macker.ui.onboarding_dialog import OnboardingDialog
 from macker.ui.position_picker_overlay import PositionPickerOverlay
-from macker.ui.settings_tab import SettingsTab
+from macker.ui.settings_tab import ProfileEditDialog, SettingsTab
 from macker.ui.stable_combo import StableComboBox
 from macker.ui.update_dialog import UpdateDialog
 from macker.ui.theme import (
@@ -110,6 +134,7 @@ from macker.ui.theme import (
     build_stylesheet,
     get_tokens,
     is_dark_theme,
+    list_themes,
     load_app_icon,
     make_icon,
     normalize_theme,
@@ -169,9 +194,12 @@ class MainWindow(QMainWindow):
         self._on_release_single_instance = on_release_single_instance
         self._on_reacquire_single_instance = on_reacquire_single_instance
         self._config: AppConfig = load_config()
+        set_language(self._config.language)
         self._theme: ThemeName = normalize_theme(self._config.theme)
         self._current_macro_path: Path | None = None
         self._macros_dir: Path | None = None
+        self._library_meta = load_library_meta()
+        self._pending_library_watcher_refresh = False
         self._force_quit = False
 
         self._countdown_kind: str | None = None
@@ -180,6 +208,11 @@ class MainWindow(QMainWindow):
         self._visible_windows: list[WindowInfo] = []
         self._library_entries: list[LibraryMacroEntry] = []
         self._pending_target_refresh: bool | None = None
+        self._pending_profile_refresh = False
+        self._effective_hotkeys = HotkeyConfig.from_dict(self._config.hotkeys.to_dict())
+        self._is_capturing_key = False
+        self._palette_open = False
+        self._command_registry = CommandRegistry()
 
         self._rail_user_override: bool | None = None
         self._rail_compact = False
@@ -255,7 +288,7 @@ class MainWindow(QMainWindow):
         self._macros_watch_debounce = QTimer(self)
         self._macros_watch_debounce.setSingleShot(True)
         self._macros_watch_debounce.setInterval(150)
-        self._macros_watch_debounce.timeout.connect(self._refresh_macro_library)
+        self._macros_watch_debounce.timeout.connect(self._on_macros_watcher_debounced)
 
         # Overlays e PiP contextual
         self._hud = LiveHudOverlay(theme=self._theme)
@@ -265,6 +298,12 @@ class MainWindow(QMainWindow):
         self._picker_overlay.cancelled.connect(self._on_position_pick_cancelled)
 
         self._build_ui()
+        self._register_command_palette_providers()
+        self._palette_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._palette_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._palette_shortcut.activated.connect(
+            lambda: self.open_command_palette(from_shortcut=True)
+        )
         self._connect_signals()
         self._apply_theme(self._theme)
         self._apply_loaded_config()
@@ -333,6 +372,11 @@ class MainWindow(QMainWindow):
             other_busy=(macro_busy or picker_busy),
         )
         self._settings_tab.set_operations_busy(any_busy)
+        if hasattr(self, "_profile_combo"):
+            self._profile_combo.setEnabled(not any_busy)
+        if not any_busy and self._pending_library_watcher_refresh:
+            self._pending_library_watcher_refresh = False
+            QTimer.singleShot(0, self._on_macros_watcher_debounced)
         self._sync_pip_view()
 
     def _stop_active_operations_for_dialog(self) -> None:
@@ -437,11 +481,10 @@ class MainWindow(QMainWindow):
         tb_lay = QHBoxLayout(target_box)
         tb_lay.setContentsMargins(0, 0, 0, 0)
         tb_lay.setSpacing(6)
-        target_lbl = QLabel("Alvo:")
+        target_lbl = QLabel(tr("header.target_label"))
         target_lbl.setObjectName("mutedLabel")
-        target_lbl.setToolTip(
-            "Foco Seguro: pausa automaticamente se a janela alvo perder o foco."
-        )
+        target_lbl.setToolTip(tr("header.target_tooltip"))
+        self._target_lbl = target_lbl
 
         self._target_combo = StableComboBox()
         self._target_combo.setSizeAdjustPolicy(
@@ -477,6 +520,14 @@ class MainWindow(QMainWindow):
         self._pin_btn.setToolTip("Sempre no topo (Pin)")
         self._pin_btn.toggled.connect(self._on_pin_toggled)
 
+        self._palette_btn = QPushButton("Ctrl+K")
+        self._palette_btn.setObjectName("pipBtn")
+        self._palette_btn.setIconSize(QSize(13, 13))
+        self._palette_btn.setToolTip(tr("palette.title"))
+        self._palette_btn.clicked.connect(
+            lambda: self.open_command_palette(from_shortcut=False)
+        )
+
         self._pip_btn = QPushButton("PiP")
         self._pip_btn.setObjectName("pipBtn")
         self._pip_btn.setIconSize(QSize(14, 14))
@@ -488,9 +539,23 @@ class MainWindow(QMainWindow):
         self._status_pill.setProperty("state", "idle")
         self._status_pill.setProperty("pulse", "off")
 
+        self._profile_combo = StableComboBox()
+        self._profile_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._profile_combo.setMinimumContentsLength(6)
+        self._profile_combo.setMinimumWidth(105)
+        self._profile_combo.setMaximumWidth(145)
+        self._profile_combo.setMinimumHeight(28)
+        self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._profile_combo.activated.connect(self._on_header_profile_activated)
+        self._profile_combo.popup_hidden.connect(self._flush_pending_profile_refresh)
+
         for w in (
             self._page_heading,
+            self._profile_combo,
             target_box,
+            self._palette_btn,
             self._pin_btn,
             self._pip_btn,
             self._status_pill,
@@ -580,6 +645,15 @@ class MainWindow(QMainWindow):
         self._macro_tab.rename_macro_requested.connect(self._on_rename_library_macro)
         self._macro_tab.delete_macro_requested.connect(self._on_delete_library_macro)
         self._macro_tab.open_macros_folder_requested.connect(self._on_open_macros_folder)
+        self._macro_tab.library_filter_changed.connect(self._refresh_macro_library)
+        self._macro_tab.favorite_macro_toggled.connect(self._on_toggle_favorite_macro)
+        self._macro_tab.edit_macro_tags_requested.connect(self._on_edit_macro_tags)
+        self._macro_tab.move_macro_category_requested.connect(
+            self._on_move_macro_category
+        )
+        self._macro_tab.create_category_requested.connect(
+            self._on_create_library_category
+        )
         self._macro_tab.cards_collapsed_changed.connect(self._on_cards_collapsed_changed)
         self._macro_tab.filters_changed.connect(self._schedule_config_save)
         self._macro_tab.document_changed.connect(self._on_document_changed)
@@ -596,6 +670,15 @@ class MainWindow(QMainWindow):
         # SettingsTab
         self._settings_tab.hotkeys_changed.connect(self._on_hotkeys_changed)
         self._settings_tab.theme_changed.connect(self._on_theme_changed)
+        self._settings_tab.language_changed.connect(self._on_language_changed)
+        self._settings_tab.profile_selected.connect(self._on_profile_selected)
+        self._settings_tab.profile_create_requested.connect(self._on_create_profile)
+        self._settings_tab.profile_edit_requested.connect(self._on_edit_profile)
+        self._settings_tab.profile_duplicate_requested.connect(
+            self._on_duplicate_profile
+        )
+        self._settings_tab.profile_rename_requested.connect(self._on_rename_profile)
+        self._settings_tab.profile_delete_requested.connect(self._on_delete_profile)
         self._settings_tab.options_changed.connect(self._on_settings_options_changed)
         self._settings_tab.restart_admin_requested.connect(self._on_restart_as_admin)
         self._settings_tab.open_macros_folder_requested.connect(
@@ -622,6 +705,7 @@ class MainWindow(QMainWindow):
             lambda: self._toggle_autoclicker(from_pip=True)
         )
         self._pip.preset_selected.connect(self._on_pip_preset_selected)
+        self._pip.profile_selected.connect(self._on_profile_selected)
         self._pip.position_changed.connect(self._on_pip_position_changed)
 
     # --- Navegação & Rail Adaptativo ---
@@ -768,6 +852,11 @@ class MainWindow(QMainWindow):
             target_label=target_lbl,
             any_busy=any_busy,
         )
+        self._pip.set_profiles(
+            self._config.profiles,
+            self._config.active_profile_id,
+            busy=any_busy,
+        )
 
     # --- Pin Sempre no Topo [V2] ---
 
@@ -791,6 +880,7 @@ class MainWindow(QMainWindow):
         self._refresh_win_btn.setIcon(make_icon("refresh", t["text_muted"], 14))
         self._rail_toggle_btn.setIcon(make_icon("sidebar", t["text_muted"], 14))
         self._pip_btn.setIcon(make_icon("pip", t["text"], 14))
+        self._palette_btn.setIcon(make_icon("search", t["text_muted"], 13))
         pin_color = t["accent"] if self._pin_btn.isChecked() else t["text_muted"]
         self._pin_btn.setIcon(make_icon("pin", pin_color, 14))
 
@@ -835,6 +925,7 @@ class MainWindow(QMainWindow):
         self._pip.set_opacity_config(
             self._config.pip_opacity, self._config.pip_auto_fade
         )
+        self._sync_profile_combos()
         self._update_header_icons()
 
     def _on_cards_collapsed_changed(self, collapsed: bool) -> None:
@@ -865,17 +956,31 @@ class MainWindow(QMainWindow):
 
     # --- Pasta dedicada macros/, Watcher [S2], Gestão [S3] e Última Macro [S4] ---
 
+    def _sync_macros_watcher_paths(self) -> None:
+        if self._macros_dir is None or not self._macros_dir.exists():
+            return
+        desired: set[str] = {str(self._macros_dir)}
+        for cat in list_library_categories(self._macros_dir):
+            sub = self._macros_dir / Path(*cat.split("/"))
+            if sub.is_dir():
+                desired.add(str(sub))
+        current = set(self._macros_watcher.directories())
+        to_remove = sorted(current - desired)
+        to_add = sorted(desired - current)
+        if to_remove:
+            self._macros_watcher.removePaths(to_remove)
+        if to_add:
+            self._macros_watcher.addPaths(to_add)
+
     def _init_macros_folder_and_watcher(self) -> None:
         self._macros_dir = ensure_macros_dir()
+        self._library_meta = load_library_meta()
         migrated: list[Path] = []
         if not self._config.legacy_macros_migrated:
             migrated = migrate_legacy_macros(target_dir=self._macros_dir)
             self._config.legacy_macros_migrated = True
             self._schedule_config_save()
-        watched = self._macros_watcher.directories()
-        if watched:
-            self._macros_watcher.removePaths(watched)
-        self._macros_watcher.addPath(str(self._macros_dir))
+        self._sync_macros_watcher_paths()
 
         self._refresh_macro_library()
         if self._initial_macro_file is not None:
@@ -891,6 +996,22 @@ class MainWindow(QMainWindow):
 
     def _on_macros_dir_changed(self, _path: str) -> None:
         self._macros_watch_debounce.start()
+
+    def _on_macros_watcher_debounced(self) -> None:
+        if self._is_any_operation_active():
+            self._pending_library_watcher_refresh = True
+            return
+        self._pending_library_watcher_refresh = False
+        self._sync_macros_watcher_paths()
+        self._refresh_macro_library()
+
+    def _rel_macro_key(self, path: Path) -> str | None:
+        if self._macros_dir is None:
+            return None
+        try:
+            return path.resolve().relative_to(self._macros_dir.resolve()).as_posix()
+        except (OSError, ValueError):
+            return None
 
     def _reopen_last_macro(self, macros_dir: Path) -> bool:
         saved_path = (self._config.last_macro_path or "").strip()
@@ -920,12 +1041,116 @@ class MainWindow(QMainWindow):
         return True
 
     def _refresh_macro_library(self) -> None:
-        self._library_entries = list_library_macros(directory=self._macros_dir)
+        self._library_meta = load_library_meta()
+        categories = list_library_categories(self._macros_dir)
+        self._macro_tab.set_library_categories(categories)
+        cat_filter, fav_only, query = self._macro_tab.get_library_filters()
+        self._library_entries = list_library_macros(
+            directory=self._macros_dir,
+            recursive=True,
+            meta=self._library_meta,
+            category=cat_filter,
+            favorites_only=fav_only,
+            query=query,
+            favorites_first=(fav_only or any(
+                self._library_meta.get_entry(k).favorite
+                for k in self._library_meta.all_keys()
+            )),
+        )
         cur_path = str(self._current_macro_path) if self._current_macro_path else None
         self._macro_tab.set_library_entries(
             self._library_entries, current_path=cur_path
         )
         self._sync_pip_view()
+
+    def _on_toggle_favorite_macro(self, path_str: str, favorite: bool) -> None:
+        rel = self._rel_macro_key(Path(path_str))
+        if not rel:
+            return
+        self._library_meta.set_favorite(rel, favorite)
+        save_library_meta(self._library_meta)
+        self._refresh_macro_library()
+        name = Path(path_str).stem
+        key = "library.status_fav_added" if favorite else "library.status_fav_removed"
+        self.statusBar().showMessage(tr(key, name=name), 3000)
+
+    def _on_edit_macro_tags(self, path_str: str) -> None:
+        rel = self._rel_macro_key(Path(path_str))
+        if not rel:
+            return
+        cur_tags = ", ".join(self._library_meta.get_entry(rel).tags)
+        raw, ok = QInputDialog.getText(
+            self._dialog_parent(),
+            tr("library.dialog_tags_title"),
+            tr("library.dialog_tags_prompt"),
+            text=cur_tags,
+        )
+        if not ok:
+            return
+        tags = [part.strip() for part in raw.split(",") if part.strip()]
+        self._library_meta.set_tags(rel, tags)
+        save_library_meta(self._library_meta)
+        self._refresh_macro_library()
+        self.statusBar().showMessage(
+            tr("library.status_tags_updated", name=Path(path_str).stem), 3000
+        )
+
+    def _on_move_macro_category(self, path_str: str) -> None:
+        if self._is_any_operation_active() or self._macros_dir is None:
+            return
+        cats = ["", *list_library_categories(self._macros_dir)]
+        dest, ok = QInputDialog.getItem(
+            self._dialog_parent(),
+            tr("library.dialog_move_title"),
+            tr("library.dialog_move_prompt"),
+            cats,
+            0,
+            True,
+        )
+        if not ok:
+            return
+        src = Path(path_str)
+        try:
+            moved = move_library_macro(
+                src, dest, directory=self._macros_dir, meta_path=None
+            )
+            old_rel = self._rel_macro_key(src)
+            new_rel = self._rel_macro_key(moved)
+            if old_rel and new_rel and self._library_meta.rename_key(old_rel, new_rel):
+                save_library_meta(self._library_meta)
+        except Exception as exc:
+            QMessageBox.critical(self._dialog_parent(), tr("library.dialog_move_title"), str(exc))
+            return
+        if self._same_path(self._current_macro_path, src):
+            self._current_macro_path = moved
+            self._config.last_macro_path = str(moved)
+            self._schedule_config_save()
+        self._sync_macros_watcher_paths()
+        self._refresh_macro_library()
+        self.statusBar().showMessage(
+            tr("library.status_moved", category=dest or tr("library.cat_root")), 3500
+        )
+
+    def _on_create_library_category(self) -> None:
+        if self._is_any_operation_active() or self._macros_dir is None:
+            return
+        name, ok = QInputDialog.getText(
+            self._dialog_parent(),
+            tr("library.dialog_new_cat_title"),
+            tr("library.dialog_new_cat_prompt"),
+        )
+        if not ok or not name.strip():
+            return
+        try:
+            create_library_category(name.strip(), directory=self._macros_dir)
+        except Exception as exc:
+            QMessageBox.critical(self._dialog_parent(), tr("library.dialog_new_cat_title"), str(exc))
+            return
+        self._sync_macros_watcher_paths()
+        self._refresh_macro_library()
+        self.statusBar().showMessage(
+            tr("library.status_cat_created", name=name.strip()), 3500
+        )
 
     def _on_open_macros_folder(self) -> None:
         folder = ensure_macros_dir(self._macros_dir)
@@ -965,11 +1190,18 @@ class MainWindow(QMainWindow):
         if not src_path.exists():
             self._refresh_macro_library()
             return
+        old_rel = self._rel_macro_key(src_path)
         try:
             new_path = duplicate_library_macro(src_path)
         except Exception as exc:
             QMessageBox.critical(self._dialog_parent(), "Erro ao duplicar macro", str(exc))
             return
+        new_rel = self._rel_macro_key(new_path)
+        if old_rel and new_rel:
+            tags = self._library_meta.get_entry(old_rel).tags
+            if tags:
+                self._library_meta.set_tags(new_rel, tags)
+                save_library_meta(self._library_meta)
         self._refresh_macro_library()
         self.statusBar().showMessage(f"Cópia criada: {new_path.name}", 4000)
 
@@ -1003,24 +1235,37 @@ class MainWindow(QMainWindow):
         is_current = self._same_path(self._current_macro_path, old_path)
         try:
             if is_current and self._editor.is_dirty:
-                macros_dir = ensure_macros_dir(self._macros_dir)
+                target_dir = old_path.parent
                 doc = self._editor.document
                 doc.name = cleaned
                 doc.capture_filters = self._macro_tab.get_capture_filters()
                 ext = ".macker" if old_path.name.lower().endswith(".macker") else ".macker.json"
-                candidate_new = macros_dir / f"{sanitize_macro_filename(cleaned)}{ext}"
+                candidate_new = target_dir / f"{sanitize_macro_filename(cleaned)}{ext}"
                 if candidate_new.exists() and not self._same_path(old_path, candidate_new):
                     raise FileExistsError(
                         f"Já existe uma macro com o nome '{candidate_new.name}'."
                     )
                 new_path = save_macro_to_library(
-                    doc, name=cleaned, directory=macros_dir, extension=ext
+                    doc, name=cleaned, directory=target_dir, extension=ext
                 )
                 if not self._same_path(old_path, new_path) and old_path.exists():
                     delete_library_macro(old_path)
+                old_rel = self._rel_macro_key(old_path)
+                new_rel = self._rel_macro_key(new_path)
+                if old_rel and new_rel and self._library_meta.rename_key(old_rel, new_rel):
+                    save_library_meta(self._library_meta)
                 self._editor.mark_saved()
             else:
-                new_path = rename_library_macro(old_path, cleaned)
+                new_path = rename_library_macro(
+                    old_path,
+                    cleaned,
+                    meta_path=None,
+                    base_dir=self._macros_dir,
+                )
+                old_rel = self._rel_macro_key(old_path)
+                new_rel = self._rel_macro_key(new_path)
+                if old_rel and new_rel and self._library_meta.rename_key(old_rel, new_rel):
+                    save_library_meta(self._library_meta)
         except Exception as exc:
             QMessageBox.critical(self._dialog_parent(), "Erro ao renomear macro", str(exc))
             return
@@ -1054,11 +1299,14 @@ class MainWindow(QMainWindow):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
+        old_rel = self._rel_macro_key(target)
         try:
             delete_library_macro(target)
         except Exception as exc:
             QMessageBox.critical(self._dialog_parent(), "Erro ao excluir macro", str(exc))
             return
+        if old_rel and self._library_meta.remove_key(old_rel):
+            save_library_meta(self._library_meta)
 
         if self._same_path(self._current_macro_path, target):
             self._current_macro_path = None
@@ -1888,16 +2136,20 @@ class MainWindow(QMainWindow):
         library_target = macros_dir / f"{safe_name}{preferred_ext}"
 
         in_library = False
+        save_dir = macros_dir
         if self._current_macro_path is not None:
             try:
-                in_library = (
-                    self._current_macro_path.resolve().parent == macros_dir.resolve()
+                in_library = self._current_macro_path.resolve().is_relative_to(
+                    macros_dir.resolve()
                 )
+                if in_library:
+                    save_dir = self._current_macro_path.parent
             except OSError:
                 in_library = (
                     str(self._current_macro_path.parent).lower()
                     == str(macros_dir).lower()
                 )
+        library_target = save_dir / f"{safe_name}{preferred_ext}"
 
         if self._current_macro_path is not None and not in_library:
             target_path = self._current_macro_path
@@ -1924,7 +2176,7 @@ class MainWindow(QMainWindow):
                 saved = save_macro(doc, target_path)
             else:
                 saved = save_macro_to_library(
-                    doc, directory=macros_dir, extension=preferred_ext
+                    doc, directory=save_dir, extension=preferred_ext
                 )
         except Exception as exc:
             QMessageBox.critical(self._dialog_parent(), "Erro ao salvar", str(exc))
@@ -1946,24 +2198,817 @@ class MainWindow(QMainWindow):
     # --- Configurações, Tema e UAC ---
 
     def _on_capture_pause_hotkeys(self, capturing: bool) -> None:
+        self._is_capturing_key = bool(capturing)
+        if hasattr(self, "_palette_shortcut"):
+            self._palette_shortcut.setEnabled(not self._is_capturing_key)
         if capturing:
             self._hotkeys.pause()
         else:
             self._hotkeys.resume()
 
+    # --- Paleta de Comandos (Ctrl+K, v3.3.0 - 3.5) ---
+
+    def _close_open_stable_combos(self) -> None:
+        for combo in (
+            self._target_combo,
+            self._profile_combo,
+            self._macro_tab._library_combo,
+            self._macro_tab._category_filter_combo,
+            self._clicker_tab._preset_combo,
+            self._settings_tab._theme_combo,
+            self._settings_tab._language_combo,
+            self._settings_tab._profile_combo,
+        ):
+            if combo.is_popup_open():
+                combo.hidePopup()
+
+    def _can_open_command_palette(self, *, from_shortcut: bool = False) -> bool:
+        if self._palette_open:
+            return False
+        if QApplication.activeModalWidget() is not None:
+            return False
+        if (
+            self._is_capturing_key
+            or self._settings_tab.is_capturing()
+            or self._hotkeys.is_capturing
+        ):
+            return False
+        if (
+            self._recorder.is_recording
+            or self._picker_overlay.isVisible()
+            or self._countdown_kind is not None
+            or self._pip_active
+        ):
+            return False
+        if from_shortcut:
+            fw = QApplication.focusWidget()
+            if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+                return False
+        return True
+
+    def open_command_palette(self, *, from_shortcut: bool = False) -> bool:
+        if not self._can_open_command_palette(from_shortcut=from_shortcut):
+            return False
+        self._close_open_stable_combos()
+        busy = self._is_any_operation_active()
+        self._palette_open = True
+        self._hotkeys.pause(keep_emergency_stop=busy)
+        chosen: CommandItem | None = None
+        try:
+            dlg = CommandPaletteDialog(
+                self._command_registry,
+                theme=self._theme,
+                parent=self,
+            )
+            if dlg.exec() == dlg.DialogCode.Accepted:
+                chosen = dlg.selected_command
+        finally:
+            self._palette_open = False
+            if not self._is_capturing_key and not self._hotkeys.is_capturing:
+                self._hotkeys.resume()
+        if chosen is not None and chosen.enabled:
+            chosen.action()
+            return True
+        return False
+
+    def _run_library_macro_from_palette(self, path_str: str) -> None:
+        if self._is_any_operation_active():
+            return
+        self._on_load_from_library(path_str)
+        if self._same_path(self._current_macro_path, Path(path_str)):
+            self._toggle_playback(from_hotkey=False)
+
+    def _register_command_palette_providers(self) -> None:
+        reg = self._command_registry
+        reg.register_provider("macros", self._palette_macro_items)
+        reg.register_provider("presets", self._palette_preset_items)
+        reg.register_provider("profiles", self._palette_profile_items)
+        reg.register_provider("themes", self._palette_theme_items)
+        reg.register_provider("languages", self._palette_language_items)
+        reg.register_provider("actions", self._palette_quick_action_items)
+
+    def _open_macro_from_palette(self, path_str: str) -> None:
+        self._switch_page(0)
+        self._on_load_from_library(path_str)
+
+    def _apply_preset_from_palette(self, name: str) -> None:
+        self._switch_page(1)
+        self._clicker_tab.apply_preset_by_name(name)
+        self._sync_pip_view()
+
+    def _apply_profile_from_palette(self, profile_id: str) -> None:
+        self.apply_profile(profile_id, interactive=True)
+
+    def _simplify_mouse_from_palette(self) -> None:
+        self._switch_page(0)
+        self._macro_tab._on_simplify_mouse()
+
+    def _toggle_cards_from_palette(self) -> None:
+        self._switch_page(0)
+        self._macro_tab.set_cards_collapsed(
+            not self._macro_tab.is_cards_collapsed(), emit=True
+        )
+
+    def _make_action(self, fn: Callable[..., object], *args: object) -> Callable[[], None]:
+        def _runner() -> None:
+            fn(*args)
+
+        return _runner
+
+    def _palette_macro_items(self) -> list[CommandItem]:
+        busy = self._is_any_operation_active()
+        cat_lbl = tr("palette.cat_macro")
+        items: list[CommandItem] = []
+        for entry in self._library_entries:
+            pstr = str(entry.path)
+            prio = 20 if entry.favorite else 5
+            badge = "★" if entry.favorite else ""
+            kws = (entry.category, *entry.tags, "macro", "abrir", "open")
+            sub = entry.category or tr("palette.cmd_open_macro_sub")
+            items.append(
+                CommandItem(
+                    id=f"macro.open:{entry.relative_path or pstr}",
+                    title=entry.name,
+                    subtitle=sub,
+                    category=cat_lbl,
+                    keywords=kws,
+                    icon_name="star_filled" if entry.favorite else "macro",
+                    badge=badge,
+                    enabled=not busy,
+                    priority=prio,
+                    action=self._make_action(self._open_macro_from_palette, pstr),
+                )
+            )
+            items.append(
+                CommandItem(
+                    id=f"macro.run:{entry.relative_path or pstr}",
+                    title=entry.name,
+                    subtitle=tr("palette.cmd_run_macro_sub"),
+                    category=cat_lbl,
+                    keywords=(*kws, "play", "run", "reproduzir", "executar"),
+                    icon_name="play",
+                    badge=badge,
+                    enabled=not busy,
+                    priority=prio - 1,
+                    action=self._make_action(self._run_library_macro_from_palette, pstr),
+                )
+            )
+        return items
+
+    def _palette_preset_items(self) -> list[CommandItem]:
+        busy = self._is_any_operation_active()
+        cat_lbl = tr("palette.cat_preset")
+        items: list[CommandItem] = []
+        for preset in self._config.autoclicker_presets:
+            pname = preset.name
+            items.append(
+                CommandItem(
+                    id=f"preset:{pname}",
+                    title=pname,
+                    subtitle=preset.config.summary_label(),
+                    category=cat_lbl,
+                    keywords=("preset", "autoclicker", "clicker", "key", "tecla"),
+                    icon_name="clicker",
+                    enabled=not busy,
+                    priority=4,
+                    action=self._make_action(self._apply_preset_from_palette, pname),
+                )
+            )
+        return items
+
+    def _palette_profile_items(self) -> list[CommandItem]:
+        busy = self._is_any_operation_active()
+        cat_lbl = tr("palette.cat_profile")
+        active_low = self._config.active_profile_id.lower()
+        items: list[CommandItem] = []
+        for prof in self._config.profiles:
+            is_cur = prof.id.lower() == active_low
+            items.append(
+                CommandItem(
+                    id=f"profile:{prof.id}",
+                    title=prof.name,
+                    subtitle=prof.target_window.display_label(),
+                    category=cat_lbl,
+                    keywords=("profile", "perfil", "jogo", "game", prof.macro_category),
+                    icon_name="profile",
+                    badge="●" if is_cur else "",
+                    enabled=not busy,
+                    priority=8 if is_cur else 6,
+                    action=self._make_action(self._apply_profile_from_palette, prof.id),
+                )
+            )
+        return items
+
+    def _palette_theme_items(self) -> list[CommandItem]:
+        cat_lbl = tr("palette.cat_theme")
+        items: list[CommandItem] = []
+        for spec in list_themes():
+            is_cur = spec.id == self._theme
+            items.append(
+                CommandItem(
+                    id=f"theme:{spec.id}",
+                    title=spec.label,
+                    category=cat_lbl,
+                    keywords=("theme", "tema", "cor", "color", spec.id),
+                    icon_name="settings",
+                    badge="●" if is_cur else "",
+                    enabled=True,
+                    priority=3 if is_cur else 2,
+                    action=self._make_action(self._on_theme_changed, spec.id),
+                )
+            )
+        return items
+
+    def _palette_language_items(self) -> list[CommandItem]:
+        cat_lbl = tr("palette.cat_language")
+        cur_lang = normalize_language(self._config.language)
+        items: list[CommandItem] = []
+        for code in VALID_LANGUAGES:
+            is_cur = code == cur_lang
+            items.append(
+                CommandItem(
+                    id=f"lang:{code}",
+                    title=LANGUAGE_LABELS[code],
+                    category=cat_lbl,
+                    keywords=("language", "idioma", "lang", code),
+                    icon_name="command",
+                    badge="●" if is_cur else "",
+                    enabled=True,
+                    priority=2,
+                    action=self._make_action(self._on_language_changed, code),
+                )
+            )
+        return items
+
+    def _palette_quick_action_items(self) -> list[CommandItem]:
+        busy = self._is_any_operation_active()
+        act_lbl = tr("palette.cat_action")
+        nav_lbl = tr("palette.cat_nav")
+        return [
+            CommandItem(
+                id="action.stop_all",
+                title=tr("palette.cmd_stop_all"),
+                category=act_lbl,
+                keywords=("stop", "parar", "emergencia", "emergency", "kill"),
+                icon_name="stop",
+                enabled=True,
+                priority=100 if busy else 10,
+                action=self._emergency_stop_all,
+            ),
+            CommandItem(
+                id="action.record_toggle",
+                title=tr("palette.cmd_record_toggle"),
+                category=act_lbl,
+                keywords=("record", "gravar", "rec"),
+                icon_name="record",
+                enabled=not busy,
+                priority=9,
+                action=lambda: self._toggle_recording(from_hotkey=False),
+            ),
+            CommandItem(
+                id="action.play_toggle",
+                title=tr("palette.cmd_play_toggle"),
+                category=act_lbl,
+                keywords=("play", "reproduzir", "executar"),
+                icon_name="play",
+                enabled=not self._recorder.is_recording,
+                priority=9,
+                action=lambda: self._toggle_playback(from_hotkey=False),
+            ),
+            CommandItem(
+                id="action.clicker_toggle",
+                title=tr("palette.cmd_clicker_toggle"),
+                category=act_lbl,
+                keywords=("clicker", "autoclicker", "iniciar", "start"),
+                icon_name="clicker",
+                enabled=not (self._recorder.is_recording or self._player.is_playing),
+                priority=8,
+                action=lambda: self._toggle_autoclicker(from_hotkey=False),
+            ),
+            CommandItem(
+                id="action.pip_macro",
+                title=tr("palette.cmd_pip_macro"),
+                category=act_lbl,
+                keywords=("pip", "mini", "macro"),
+                icon_name="pip",
+                enabled=True,
+                priority=5,
+                action=lambda: self.enter_pip_mode("macro"),
+            ),
+            CommandItem(
+                id="action.pip_clicker",
+                title=tr("palette.cmd_pip_clicker"),
+                category=act_lbl,
+                keywords=("pip", "mini", "clicker"),
+                icon_name="pip",
+                enabled=True,
+                priority=5,
+                action=lambda: self.enter_pip_mode("autoclicker"),
+            ),
+            CommandItem(
+                id="action.toggle_pin",
+                title=tr("palette.cmd_toggle_pin"),
+                category=act_lbl,
+                keywords=("pin", "topo", "top"),
+                icon_name="pin",
+                enabled=True,
+                priority=4,
+                action=lambda: self._pin_btn.setChecked(not self._pin_btn.isChecked()),
+            ),
+            CommandItem(
+                id="action.new_macro",
+                title=tr("palette.cmd_new_macro"),
+                category=act_lbl,
+                keywords=("new", "nova", "macro"),
+                icon_name="macro",
+                enabled=not busy,
+                priority=4,
+                action=self._on_new_macro,
+            ),
+            CommandItem(
+                id="action.open_macro",
+                title=tr("palette.cmd_open_macro"),
+                category=act_lbl,
+                keywords=("open", "abrir", "macro", "file"),
+                icon_name="folder_open",
+                enabled=not busy,
+                priority=4,
+                action=self._on_open_macro,
+            ),
+            CommandItem(
+                id="action.save_macro",
+                title=tr("palette.cmd_save_macro"),
+                category=act_lbl,
+                keywords=("save", "salvar", "macro"),
+                icon_name="save",
+                enabled=not busy,
+                priority=4,
+                action=self._on_save_macro,
+            ),
+            CommandItem(
+                id="action.open_folder",
+                title=tr("palette.cmd_open_folder"),
+                category=act_lbl,
+                keywords=("folder", "pasta", "macros", "explorer"),
+                icon_name="folder_open",
+                enabled=True,
+                priority=4,
+                action=self._on_open_macros_folder,
+            ),
+            CommandItem(
+                id="action.check_updates",
+                title=tr("palette.cmd_check_updates"),
+                category=act_lbl,
+                keywords=("update", "atualizar", "atualizacoes", "release"),
+                icon_name="refresh",
+                enabled=True,
+                priority=3,
+                action=lambda: self._start_update_check(manual=True),
+            ),
+            CommandItem(
+                id="action.simplify_mouse",
+                title=tr("palette.cmd_simplify_mouse"),
+                category=act_lbl,
+                keywords=("mouse", "otimizar", "simplify", "rdp"),
+                icon_name="clicker",
+                enabled=not busy,
+                priority=3,
+                action=self._simplify_mouse_from_palette,
+            ),
+            CommandItem(
+                id="action.toggle_cards",
+                title=tr("palette.cmd_toggle_cards"),
+                category=act_lbl,
+                keywords=("cards", "ocultar", "mostrar", "collapse"),
+                icon_name="sidebar",
+                enabled=True,
+                priority=3,
+                action=self._toggle_cards_from_palette,
+            ),
+            CommandItem(
+                id="action.refresh_windows",
+                title=tr("palette.cmd_refresh_windows"),
+                category=act_lbl,
+                keywords=("refresh", "atualizar", "janelas", "windows"),
+                icon_name="refresh",
+                enabled=True,
+                priority=3,
+                action=lambda: self._refresh_target_windows(preserve_saved=True),
+            ),
+            CommandItem(
+                id="action.quick_guide",
+                title=tr("palette.cmd_quick_guide"),
+                category=act_lbl,
+                keywords=("guide", "guia", "onboarding", "ajuda", "help"),
+                icon_name="command",
+                enabled=not busy,
+                priority=2,
+                action=lambda: self.open_onboarding_dialog(mark_completed=True),
+            ),
+            CommandItem(
+                id="nav.macro",
+                title=tr("palette.cmd_go_macro"),
+                category=nav_lbl,
+                keywords=("tab", "aba", "macro"),
+                icon_name="macro",
+                enabled=True,
+                priority=2,
+                action=lambda: self._switch_page(0),
+            ),
+            CommandItem(
+                id="nav.clicker",
+                title=tr("palette.cmd_go_clicker"),
+                category=nav_lbl,
+                keywords=("tab", "aba", "autoclicker", "clicker"),
+                icon_name="clicker",
+                enabled=True,
+                priority=2,
+                action=lambda: self._switch_page(1),
+            ),
+            CommandItem(
+                id="nav.settings",
+                title=tr("palette.cmd_go_settings"),
+                category=nav_lbl,
+                keywords=("tab", "aba", "config", "settings", "configuracoes"),
+                icon_name="settings",
+                enabled=True,
+                priority=2,
+                action=lambda: self._switch_page(2),
+            ),
+        ]
+
     def _on_hotkeys_changed(self, hotkeys: HotkeyConfig) -> None:
         self._config.hotkeys = hotkeys
+        self._effective_hotkeys = HotkeyConfig.from_dict(hotkeys.to_dict())
         self._hotkeys.set_config(hotkeys)
         self._macro_tab.set_hotkey_labels(hotkeys)
         self._clicker_tab.set_hotkey_labels(hotkeys)
         self._clicker_tab._refresh_hold_warning()
         self._schedule_config_save()
 
+    # --- Perfis por Jogo / Aplicativo (v3.3.0 - 3.4) ---
+
+    def _flush_pending_profile_refresh(self) -> None:
+        if self._pending_profile_refresh and not self._profile_combo.is_popup_open():
+            self._pending_profile_refresh = False
+            self._sync_profile_combos()
+
+    def _sync_profile_combos(self) -> None:
+        self._config.ensure_default_profile()
+        if self._profile_combo.is_popup_open():
+            self._pending_profile_refresh = True
+        else:
+            self._pending_profile_refresh = False
+            self._profile_combo.blockSignals(True)
+            self._profile_combo.clear()
+            sel_idx = 0
+            active_low = self._config.active_profile_id.lower()
+            for idx, prof in enumerate(self._config.profiles):
+                self._profile_combo.addItem(prof.name, prof.id)
+                if prof.id.lower() == active_low:
+                    sel_idx = idx
+            if self._profile_combo.count() > 0:
+                self._profile_combo.setCurrentIndex(sel_idx)
+            self._profile_combo.blockSignals(False)
+        self._settings_tab.set_profiles(
+            self._config.profiles, self._config.active_profile_id
+        )
+        self._pip.set_profiles(
+            self._config.profiles,
+            self._config.active_profile_id,
+            busy=self._is_any_operation_active(),
+        )
+
+    def _on_header_profile_activated(self, index: int) -> None:
+        prof_id = str(self._profile_combo.itemData(index) or DEFAULT_PROFILE_ID)
+        self._on_profile_selected(prof_id)
+
+    def _on_profile_selected(self, profile_id: str) -> None:
+        if not self.apply_profile(profile_id, interactive=True):
+            self._sync_profile_combos()
+
+    def _resolve_effective_hotkeys(self, profile: AppProfile) -> HotkeyConfig:
+        if profile.hotkeys_override is None:
+            return HotkeyConfig.from_dict(self._config.hotkeys.to_dict())
+        eff = HotkeyConfig.from_dict(profile.hotkeys_override.to_dict())
+        if eff.emergency_stop is None and self._config.hotkeys.emergency_stop is not None:
+            eff.emergency_stop = self._config.hotkeys.emergency_stop
+        return eff
+
+    def _apply_effective_hotkeys(self, hotkeys: HotkeyConfig) -> None:
+        self._effective_hotkeys = HotkeyConfig.from_dict(hotkeys.to_dict())
+        self._hotkeys.pause()
+        try:
+            self._hotkeys.set_config(hotkeys)
+            self._macro_tab.set_hotkey_labels(hotkeys)
+            self._clicker_tab.set_hotkey_labels(hotkeys)
+            self._clicker_tab._refresh_hold_warning()
+        finally:
+            self._hotkeys.resume()
+
+    def _apply_profile_target(self, target: TargetWindowConfig) -> None:
+        safe_target = TargetWindowConfig.from_dict(target.to_dict(include_hwnd=False))
+        safe_target.hwnd = 0
+        self._config.target_window = safe_target
+        self._refresh_target_windows(preserve_saved=True)
+
+    def _apply_profile_macro_category(self, category: str) -> None:
+        self._macro_tab.set_selected_library_category(category or None)
+        self._refresh_macro_library()
+
+    def _apply_profile_default_macro(self, macro_path_str: str) -> None:
+        raw = macro_path_str.strip()
+        if not raw:
+            return
+        candidate = Path(raw)
+        if not candidate.is_file():
+            self.statusBar().showMessage(
+                tr("profiles.macro_missing", path=raw), 5000
+            )
+            return
+        doc = load_macro(candidate)
+        self._current_macro_path = candidate
+        self._config.last_macro_path = str(candidate)
+        self._macro_tab.set_capture_filters(doc.capture_filters)
+        self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._update_window_title()
+        self._refresh_macro_library()
+
+    def _apply_profile_preset(self, preset_name: str) -> None:
+        name = preset_name.strip()
+        if not name:
+            return
+        if any(p.name.lower() == name.lower() for p in self._config.autoclicker_presets):
+            self._clicker_tab.apply_preset_by_name(name)
+
+    def _apply_profile_theme(self, theme: ThemeName) -> None:
+        self._apply_theme(normalize_theme(theme))
+
+    def apply_profile(self, profile_id: str, *, interactive: bool = True) -> bool:
+        """Aplica perfil de forma atômica com rollback integral em erro."""
+        if self._is_any_operation_active():
+            self.statusBar().showMessage(tr("profiles.blocked_busy"), 4000)
+            return False
+        profile = self._config.get_profile(profile_id)
+        if profile is None:
+            return False
+
+        self._settings_tab.cancel_active_captures()
+        self._clicker_tab.cancel_key_capture()
+
+        target_macro_raw = profile.default_macro_path.strip()
+        if target_macro_raw and self._editor.is_dirty:
+            cand = Path(target_macro_raw)
+            if not self._same_path(self._current_macro_path, cand) and interactive:
+                if not self._confirm_discard_unsaved():
+                    return False
+
+        # Snapshot completo para rollback transacional
+        prev_profile_id = self._config.active_profile_id
+        prev_target = TargetWindowConfig.from_dict(
+            self._config.target_window.to_dict(include_hwnd=False)
+        )
+        prev_category, _prev_fav, _prev_query = self._macro_tab.get_library_filters()
+        prev_hotkeys = HotkeyConfig.from_dict(self._effective_hotkeys.to_dict())
+        prev_theme = self._theme
+        prev_macro_path = self._current_macro_path
+        prev_doc = MacroDocument.from_dict(self._editor.document.to_dict())
+        prev_dirty = self._editor.is_dirty
+        prev_clicker_cfg = AutoClickerConfig.from_dict(
+            self._clicker_tab.get_config().to_dict()
+        )
+
+        try:
+            self._config.active_profile_id = profile.id
+            self._apply_profile_target(profile.target_window)
+            self._apply_profile_macro_category(profile.macro_category)
+            self._apply_profile_default_macro(profile.default_macro_path)
+            self._apply_profile_preset(profile.autoclicker_preset)
+            self._apply_profile_theme(profile.theme or self._config.theme)
+            self._apply_effective_hotkeys(self._resolve_effective_hotkeys(profile))
+            self._sync_profile_combos()
+            self._sync_pip_view()
+            self._schedule_config_save()
+            self.statusBar().showMessage(
+                tr("profiles.switched", name=profile.name), 3500
+            )
+            return True
+        except Exception as exc:
+            _logger.warning("Erro ao aplicar perfil '%s', executando rollback: %s", profile.id, exc)
+            self._config.active_profile_id = prev_profile_id
+            self._config.target_window = prev_target
+            self._refresh_target_windows(preserve_saved=True)
+            self._macro_tab.set_selected_library_category(prev_category)
+            self._current_macro_path = prev_macro_path
+            self._macro_tab.load_document_into_ui(prev_doc, dirty=prev_dirty)
+            self._clicker_tab.set_config(prev_clicker_cfg)
+            self._apply_theme(prev_theme)
+            self._apply_effective_hotkeys(prev_hotkeys)
+            self._refresh_macro_library()
+            self._sync_profile_combos()
+            self._sync_pip_view()
+            return False
+
+    def _on_create_profile(self, from_current: bool) -> None:
+        if self._is_any_operation_active():
+            return
+        name, ok = QInputDialog.getText(
+            self._dialog_parent(),
+            tr("profiles.new_btn"),
+            tr("profiles.field_name"),
+        )
+        if not ok or not name.strip():
+            return
+        cleaned = name.strip()
+        slug = sanitize_macro_filename(cleaned).lower().replace(" ", "_")
+        base_id = slug or "profile"
+        new_id = base_id
+        suffix = 2
+        while self._config.get_profile(new_id) is not None:
+            new_id = f"{base_id}_{suffix}"
+            suffix += 1
+        if from_current:
+            cat, _fav, _q = self._macro_tab.get_library_filters()
+            preset_name = str(self._clicker_tab._preset_combo.currentData() or "")
+            prof = AppProfile(
+                id=new_id,
+                name=cleaned,
+                target_window=TargetWindowConfig.from_dict(
+                    self._config.target_window.to_dict(include_hwnd=False)
+                ),
+                macro_category=cat or "",
+                default_macro_path=(
+                    str(self._current_macro_path) if self._current_macro_path else ""
+                ),
+                autoclicker_preset=preset_name,
+                theme=self._theme if self._theme != self._config.theme else None,
+            )
+        else:
+            prof = AppProfile(id=new_id, name=cleaned)
+        self._config.profiles.append(prof)
+        self._config.active_profile_id = prof.id
+        self._sync_profile_combos()
+        self._settings_tab.profiles_changed.emit()
+        self._schedule_config_save()
+
+    def _on_edit_profile(self, profile_id: str) -> None:
+        if self._is_any_operation_active():
+            return
+        prof = self._config.get_profile(profile_id)
+        if prof is None:
+            return
+        cats = list_library_categories(self._macros_dir)
+        presets = [p.name for p in self._config.autoclicker_presets]
+        macros = [(e.name, str(e.path)) for e in self._library_entries]
+        dlg = ProfileEditDialog(
+            prof,
+            categories=cats,
+            preset_names=presets,
+            macro_paths=macros,
+            parent=self._dialog_parent(),
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        updated = dlg.build_profile()
+        for idx, item in enumerate(self._config.profiles):
+            if item.id.lower() == prof.id.lower():
+                self._config.profiles[idx] = updated
+                break
+        if self._config.active_profile_id.lower() == updated.id.lower():
+            self.apply_profile(updated.id, interactive=False)
+        else:
+            self._sync_profile_combos()
+            self._schedule_config_save()
+        self._settings_tab.profiles_changed.emit()
+
+    def _on_duplicate_profile(self, profile_id: str) -> None:
+        if self._is_any_operation_active():
+            return
+        src = self._config.get_profile(profile_id)
+        if src is None:
+            return
+        new_id = f"{src.id}_copy"
+        suffix = 2
+        while self._config.get_profile(new_id) is not None:
+            new_id = f"{src.id}_copy_{suffix}"
+            suffix += 1
+        data = src.to_dict()
+        data["id"] = new_id
+        data["name"] = f"{src.name} (Cópia)"
+        clone = AppProfile.from_dict(data)
+        self._config.profiles.append(clone)
+        self._sync_profile_combos()
+        self._settings_tab.profiles_changed.emit()
+        self._schedule_config_save()
+
+    def _on_rename_profile(self, profile_id: str) -> None:
+        if self._is_any_operation_active():
+            return
+        if profile_id.strip().lower() == DEFAULT_PROFILE_ID:
+            return
+        prof = self._config.get_profile(profile_id)
+        if prof is None:
+            return
+        name, ok = QInputDialog.getText(
+            self._dialog_parent(),
+            tr("profiles.rename_btn"),
+            tr("profiles.field_name"),
+            text=prof.name,
+        )
+        if not ok or not name.strip():
+            return
+        prof.name = name.strip()
+        self._sync_profile_combos()
+        self._settings_tab.profiles_changed.emit()
+        self._schedule_config_save()
+
+    def _on_delete_profile(self, profile_id: str) -> None:
+        if self._is_any_operation_active():
+            return
+        if profile_id.strip().lower() == DEFAULT_PROFILE_ID:
+            self.statusBar().showMessage(tr("profiles.cannot_delete_default"), 4000)
+            return
+        prof = self._config.get_profile(profile_id)
+        if prof is None:
+            return
+        ans = QMessageBox.question(
+            self._dialog_parent(),
+            tr("profiles.delete_btn"),
+            tr("profiles.delete_confirm", name=prof.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._config.profiles = [
+            p for p in self._config.profiles if p.id.lower() != prof.id.lower()
+        ]
+        if self._config.active_profile_id.lower() == prof.id.lower():
+            self.apply_profile(DEFAULT_PROFILE_ID, interactive=False)
+        else:
+            self._sync_profile_combos()
+            self._schedule_config_save()
+        self._settings_tab.profiles_changed.emit()
+
     def _on_theme_changed(self, theme_str: str) -> None:
         theme = normalize_theme(theme_str)
         self._config.theme = theme
         self._apply_theme(theme)
         self._schedule_config_save()
+
+    def _on_language_changed(self, lang_str: str) -> None:
+        lang = set_language(normalize_language(lang_str))
+        self._config.language = lang
+        self.retranslate_ui()
+        self._schedule_config_save()
+        self.statusBar().showMessage(
+            tr("status.language_changed", label=LANGUAGE_LABELS[lang]), 3000
+        )
+
+    def retranslate_ui(self) -> None:
+        titles = (
+            tr("nav.macro"),
+            tr("nav.autoclicker"),
+            tr("nav.settings"),
+        )
+        self.PAGE_TITLES = titles
+        cur_idx = self._stack.currentIndex()
+        if 0 <= cur_idx < len(titles):
+            self._page_heading.setText(titles[cur_idx])
+        for btn, title in zip(self._nav_buttons, titles):
+            btn.setProperty("fullLabel", title)
+            btn.setToolTip(title)
+            btn.setText("" if self._rail_compact else f"  {title}")
+        self._rail_toggle_btn.setToolTip(tr("nav.sidebar_toggle_tooltip"))
+        self._target_lbl.setText(tr("header.target_label"))
+        self._target_lbl.setToolTip(tr("header.target_tooltip"))
+        self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._target_combo.setToolTip(tr("header.target_combo_tooltip"))
+        self._target_combo.blockSignals(True)
+        if self._target_combo.count() > 0:
+            self._target_combo.setItemText(0, tr("header.target_any"))
+        self._target_combo.blockSignals(False)
+        self._refresh_win_btn.setToolTip(tr("header.refresh_windows_tooltip"))
+        self._pin_btn.setToolTip(tr("header.pin_tooltip"))
+        self._palette_btn.setToolTip(tr("palette.title"))
+        self._pip_btn.setText(tr("header.pip"))
+        self._pip_btn.setToolTip(tr("header.pip_tooltip"))
+        if hasattr(self, "_tray") and self._tray is not None:
+            if hasattr(self, "_tray_show_action"):
+                self._tray_show_action.setText(tr("tray.open"))
+                self._tray_pip_macro_action.setText(tr("tray.pip_macro"))
+                self._tray_pip_clicker_action.setText(tr("tray.pip_clicker"))
+                self._tray_stop_action.setText(tr("tray.stop_all"))
+                self._tray_quit_action.setText(tr("tray.quit"))
+        self._macro_tab.retranslate_ui()
+        self._clicker_tab.retranslate_ui()
+        self._settings_tab.retranslate_ui()
+        self._pip.retranslate_ui()
+        self._header_host.sync_height()
+        self._macro_tab._sync_flow_containers()
+        self._sync_pip_view()
+        if self._pip.isVisible():
+            self._pip.adjustSize()
 
     def _on_settings_options_changed(self) -> None:
         opts = self._settings_tab.get_options()
@@ -2256,16 +3301,21 @@ class MainWindow(QMainWindow):
         self._tray.setToolTip("Macker")
 
         menu = QMenu(self)
-        show_action = QAction("Abrir Macker", self)
+        show_action = QAction(tr("tray.open"), self)
         show_action.triggered.connect(self._restore_from_tray)
-        pip_macro_action = QAction("Modo PiP — Macro", self)
+        pip_macro_action = QAction(tr("tray.pip_macro"), self)
         pip_macro_action.triggered.connect(lambda: self.enter_pip_mode("macro"))
-        pip_clicker_action = QAction("Modo PiP — Auto Clicker", self)
+        pip_clicker_action = QAction(tr("tray.pip_clicker"), self)
         pip_clicker_action.triggered.connect(lambda: self.enter_pip_mode("autoclicker"))
-        stop_action = QAction("Parar Tudo", self)
+        stop_action = QAction(tr("tray.stop_all"), self)
         stop_action.triggered.connect(self._emergency_stop_all)
-        quit_action = QAction("Sair", self)
+        quit_action = QAction(tr("tray.quit"), self)
         quit_action.triggered.connect(self._quit_application)
+        self._tray_show_action = show_action
+        self._tray_pip_macro_action = pip_macro_action
+        self._tray_pip_clicker_action = pip_clicker_action
+        self._tray_stop_action = stop_action
+        self._tray_quit_action = quit_action
 
         menu.addAction(show_action)
         menu.addAction(pip_macro_action)

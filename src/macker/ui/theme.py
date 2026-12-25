@@ -1058,6 +1058,51 @@ QPushButton#pipSwitchBtn[active="true"] {{
     border-color: {t["border_strong"]};
     color: {t["text"]};
 }}
+
+/* Paleta de Comandos modal (Ctrl+K) */
+QFrame#commandPaletteFrame {{
+    background-color: {t["bg_surface"]};
+    border: 1px solid {t["border_strong"]};
+    border-radius: 10px;
+}}
+QLineEdit#paletteSearchInput {{
+    background-color: {t["bg_input"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 13px;
+}}
+QLineEdit#paletteSearchInput:focus {{
+    border-color: {t["accent"]};
+}}
+QListWidget#paletteList {{
+    background-color: transparent;
+    border: none;
+    outline: none;
+}}
+QListWidget#paletteList::item {{
+    padding: 7px 10px;
+    border-radius: 6px;
+    color: {t["text"]};
+}}
+QListWidget#paletteList::item:selected {{
+    background-color: {t["table_sel"]};
+    color: {t["text"]};
+}}
+QListWidget#paletteList::item:disabled {{
+    color: {t["text_disabled"]};
+}}
+QLabel#paletteEmptyLabel {{
+    color: {t["text_muted"]};
+    padding: 28px 12px;
+    font-size: 13px;
+}}
+QLabel#paletteFooterHint {{
+    color: {t["text_muted"]};
+    font-size: 11px;
+    padding-top: 2px;
+}}
 QPushButton#pipIconBtn {{
     background-color: transparent;
     border: 1px solid transparent;
@@ -1295,6 +1340,51 @@ def make_icon(name: str, color: str, size: int = 16) -> QIcon:
         p.drawLine(QPointF(s * 0.20, s * 0.82), QPointF(s * 0.66, s * 0.82))
         p.drawLine(QPointF(s * 0.20, s * 0.32), QPointF(s * 0.34, s * 0.32))
         p.drawLine(QPointF(s * 0.66, s * 0.70), QPointF(s * 0.66, s * 0.82))
+    elif name == "star" or name == "star_filled":
+        import math as _math
+
+        from PySide6.QtGui import QPolygonF
+
+        cx, cy = s * 0.50, s * 0.50
+        r_out, r_in = s * 0.38, s * 0.16
+        pts = [
+            QPointF(
+                cx + (r_out if i % 2 == 0 else r_in) * _math.cos(_math.radians(-90 + i * 36)),
+                cy + (r_out if i % 2 == 0 else r_in) * _math.sin(_math.radians(-90 + i * 36)),
+            )
+            for i in range(10)
+        ]
+        if name == "star_filled":
+            p.setBrush(c)
+        p.drawPolygon(QPolygonF(pts))
+    elif name == "folder_plus":
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.30, s * 0.72, s * 0.50), 2.0, 2.0)
+        p.drawLine(QPointF(s * 0.16, s * 0.24), QPointF(s * 0.42, s * 0.24))
+        p.drawLine(QPointF(s * 0.50, s * 0.44), QPointF(s * 0.50, s * 0.68))
+        p.drawLine(QPointF(s * 0.38, s * 0.56), QPointF(s * 0.62, s * 0.56))
+    elif name == "tag":
+        from PySide6.QtGui import QPolygonF
+
+        p.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(s * 0.16, s * 0.18),
+                    QPointF(s * 0.52, s * 0.18),
+                    QPointF(s * 0.84, s * 0.50),
+                    QPointF(s * 0.50, s * 0.84),
+                    QPointF(s * 0.16, s * 0.50),
+                ]
+            )
+        )
+        p.drawEllipse(QRectF(s * 0.26, s * 0.28, s * 0.12, s * 0.12))
+    elif name == "profile":
+        p.drawEllipse(QRectF(s * 0.32, s * 0.16, s * 0.36, s * 0.36))
+        p.drawArc(QRectF(s * 0.18, s * 0.56, s * 0.64, s * 0.44), 0, 180 * 16)
+    elif name == "command":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.34, s * 0.36), QPointF(s * 0.50, s * 0.50))
+        p.drawLine(QPointF(s * 0.34, s * 0.64), QPointF(s * 0.50, s * 0.50))
+        p.drawLine(QPointF(s * 0.54, s * 0.64), QPointF(s * 0.70, s * 0.64))
 
     p.end()
     return QIcon(pm)
