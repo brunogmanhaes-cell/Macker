@@ -104,3 +104,20 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
     assert 'getElementById("sha256-cmd")' in js
     # Não sobrescreve metadata com string vazia
     assert "if (setupText)" in js or "if (setupMetaText)" in js
+
+    # Prévia visual interativa de Macro (WASD + mouse) e Auto Clicker
+    for token in (
+        'id="interactive-demo"',
+        'id="demo-macro-toggle"',
+        'id="demo-clicker-toggle"',
+        'id="demo-key-w"',
+        'id="demo-key-a"',
+        'id="demo-key-s"',
+        'id="demo-key-d"',
+        'id="demo-macro-cursor"',
+        'id="demo-clicker-cursor"',
+    ):
+        assert token in html, f"Token de demo ausente em index.html: {token}"
+    css = (ROOT / "docs" / "styles.css").read_text(encoding="utf-8")
+    assert ".keycap.is-pressed" in css
+    assert "@keyframes clickRipple" in css

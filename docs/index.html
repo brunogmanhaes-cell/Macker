@@ -21,6 +21,7 @@
       </a>
 
       <nav class="site-nav" aria-label="Navegação principal" data-i18n-aria-label="nav.main.aria">
+        <a href="#interactive-demo" data-i18n="nav.demo">Demo</a>
         <a href="#simultaneous-keys" data-i18n="nav.features">Recursos</a>
         <a href="#timeline-themes" data-i18n="nav.timeline">Timeline</a>
         <a href="#comparison" data-i18n="nav.comparison">Comparativo</a>
@@ -67,6 +68,113 @@
             <img src="./assets/preview-timeline.png" alt="Macker exibindo a timeline visual com múltiplas teclas simultâneas" data-i18n-alt="hero.shot.alt" width="1100" height="740">
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- Interactive Visual Preview -->
+    <section id="interactive-demo" class="section section-alt">
+      <div class="container">
+        <div class="section-header centered">
+          <span class="eyebrow" data-i18n="demo.eyebrow">Prévia visual</span>
+          <h2 data-i18n="demo.title">Veja funcionando antes de baixar</h2>
+          <p data-i18n="demo.desc">Clique em reproduzir para assistir à simulação visual — não mexe no seu mouse nem no teclado.</p>
+        </div>
+
+        <div class="demo-grid">
+          <!-- Macro Visualizer -->
+          <article class="demo-card">
+            <div class="demo-card-head">
+              <div>
+                <h3 data-i18n="demo.macro.title">Macro (WASD + Mouse)</h3>
+                <span id="demo-macro-status" class="demo-status" data-i18n="demo.state.idle">Parado</span>
+              </div>
+              <button type="button" id="demo-macro-toggle" class="btn btn-primary btn-sm" aria-pressed="false" data-i18n="demo.macro.play">Reproduzir</button>
+            </div>
+
+            <div class="demo-stage demo-stage-macro" id="demo-macro-stage" aria-hidden="true">
+              <div class="macro-orbit-ring"></div>
+
+              <div class="wasd-cluster">
+                <div class="wasd-row wasd-row-top">
+                  <div class="keycap" id="demo-key-w">W</div>
+                </div>
+                <div class="wasd-row">
+                  <div class="keycap" id="demo-key-a">A</div>
+                  <div class="keycap" id="demo-key-s">S</div>
+                  <div class="keycap" id="demo-key-d">D</div>
+                </div>
+              </div>
+
+              <div class="macro-trail-dot" id="demo-trail-0"></div>
+              <div class="macro-trail-dot" id="demo-trail-1"></div>
+              <div class="macro-trail-dot" id="demo-trail-2"></div>
+              <div class="macro-trail-dot" id="demo-trail-3"></div>
+
+              <div class="click-ripple macro-ripple" id="demo-macro-ripple"></div>
+
+              <div class="virtual-cursor" id="demo-macro-cursor">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none">
+                  <path d="M5 3L19 12.2L12.6 13.4L15.4 20L12.6 21.1L9.8 14.5L5.2 18.8V3Z" fill="#FFFFFF" stroke="#090A0D" stroke-width="1.6" stroke-linejoin="round"/>
+                </svg>
+              </div>
+            </div>
+
+            <div class="macro-live-bars" aria-hidden="true">
+              <div class="live-bar-item"><span class="live-bar-key">W</span><span class="live-bar-track"><span class="live-bar-fill" id="demo-bar-w"></span></span></div>
+              <div class="live-bar-item"><span class="live-bar-key">A</span><span class="live-bar-track"><span class="live-bar-fill" id="demo-bar-a"></span></span></div>
+              <div class="live-bar-item"><span class="live-bar-key">S</span><span class="live-bar-track"><span class="live-bar-fill" id="demo-bar-s"></span></span></div>
+              <div class="live-bar-item"><span class="live-bar-key">D</span><span class="live-bar-track"><span class="live-bar-fill" id="demo-bar-d"></span></span></div>
+            </div>
+          </article>
+
+          <!-- Auto Clicker Visualizer -->
+          <article class="demo-card">
+            <div class="demo-card-head">
+              <div>
+                <h3 data-i18n="demo.clicker.title">Auto Clicker</h3>
+                <span id="demo-clicker-count" class="demo-status demo-counter">Cliques: 0</span>
+              </div>
+              <button type="button" id="demo-clicker-toggle" class="btn btn-primary btn-sm" aria-pressed="false" data-i18n="demo.clicker.play">Iniciar</button>
+            </div>
+
+            <div class="demo-stage demo-stage-clicker" id="demo-clicker-stage" aria-hidden="true">
+              <div class="clicker-arena">
+                <div class="clicker-target-wrap">
+                  <div class="clicker-target" id="demo-clicker-target">
+                    <span class="target-ring"></span>
+                    <span class="target-dot"></span>
+                  </div>
+                  <div class="click-ripple" id="demo-click-ripple-0"></div>
+                  <div class="click-ripple" id="demo-click-ripple-1"></div>
+                  <div class="click-ripple" id="demo-click-ripple-2"></div>
+                  <div class="virtual-cursor clicker-cursor" id="demo-clicker-cursor">
+                    <svg viewBox="0 0 24 24" width="28" height="28" fill="none">
+                      <path d="M5 3L19 12.2L12.6 13.4L15.4 20L12.6 21.1L9.8 14.5L5.2 18.8V3Z" fill="#FFFFFF" stroke="#090A0D" stroke-width="1.6" stroke-linejoin="round"/>
+                    </svg>
+                  </div>
+                </div>
+
+                <svg class="clicker-mouse-svg" viewBox="0 0 84 128" width="68" height="104" fill="none">
+                  <rect x="6" y="6" width="72" height="116" rx="36" fill="#0D0F14" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+                  <path id="demo-mouse-lmb" class="mouse-lmb" d="M42 7V54H7V42C7 22.67 22.67 7 42 7Z" fill="#161922"/>
+                  <path d="M42 7V54" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+                  <path d="M7 54H77" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+                  <rect x="38" y="21" width="8" height="20" rx="4" fill="#3B82F6"/>
+                </svg>
+              </div>
+            </div>
+
+            <div class="demo-card-foot">
+              <span class="demo-speed-label" data-i18n="demo.clicker.speed">Ritmo visual:</span>
+              <div class="speed-toggle" role="group" aria-label="Velocidade da demonstração">
+                <button type="button" id="demo-clicker-speed-normal" class="speed-btn" aria-pressed="true" data-i18n="demo.clicker.speed_normal">Normal (4/s)</button>
+                <button type="button" id="demo-clicker-speed-fast" class="speed-btn" aria-pressed="false" data-i18n="demo.clicker.speed_fast">Rápido (10 ms)</button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <p class="demo-disclaimer" data-i18n="demo.disclaimer">Animação 100% visual — seu mouse e seu teclado reais não são alterados.</p>
       </div>
     </section>
 

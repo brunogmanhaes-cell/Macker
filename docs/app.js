@@ -17,6 +17,7 @@
       "skip.content": "Pular para o conteúdo",
       "brand.logo.alt": "Macker",
       "nav.main.aria": "Navegação principal",
+      "nav.demo": "Demo",
       "nav.features": "Recursos",
       "nav.timeline": "Timeline",
       "nav.comparison": "Comparativo",
@@ -33,6 +34,22 @@
       "hero.release.fallback": "Disponível no GitHub Releases com instalador nativo ou pacote portátil.",
       "hero.release.loaded": "Última versão:",
       "hero.shot.alt": "Macker exibindo a timeline visual com múltiplas teclas simultâneas",
+      "demo.eyebrow": "Prévia visual",
+      "demo.title": "Veja funcionando antes de baixar",
+      "demo.desc": "Clique em reproduzir para assistir à simulação visual — não mexe no seu mouse nem no teclado.",
+      "demo.macro.title": "Macro (WASD + Mouse)",
+      "demo.macro.play": "Reproduzir",
+      "demo.macro.stop": "Parar",
+      "demo.clicker.title": "Auto Clicker",
+      "demo.clicker.play": "Iniciar",
+      "demo.clicker.stop": "Parar",
+      "demo.clicker.count": "Cliques:",
+      "demo.clicker.speed": "Ritmo visual:",
+      "demo.clicker.speed_normal": "Normal (4/s)",
+      "demo.clicker.speed_fast": "Rápido (10 ms)",
+      "demo.state.idle": "Parado",
+      "demo.state.running": "Reproduzindo",
+      "demo.disclaimer": "Animação 100% visual — seu mouse e seu teclado reais não são alterados.",
       "s2.eyebrow": "Gravação",
       "s2.title": "Feito para combos reais, não só listas",
       "s2.desc": "Segure W enquanto aperta Space e Ctrl — cada tecla mantém seu próprio início e duração exatos.",
@@ -137,6 +154,7 @@
       "skip.content": "Skip to content",
       "brand.logo.alt": "Macker",
       "nav.main.aria": "Main navigation",
+      "nav.demo": "Demo",
       "nav.features": "Features",
       "nav.timeline": "Timeline",
       "nav.comparison": "Compare",
@@ -153,6 +171,22 @@
       "hero.release.fallback": "Available on GitHub Releases as an installer or portable archive.",
       "hero.release.loaded": "Latest release:",
       "hero.shot.alt": "Macker displaying the visual timeline with simultaneous key presses",
+      "demo.eyebrow": "Visual preview",
+      "demo.title": "See it in action before downloading",
+      "demo.desc": "Click play to watch the visual simulation — it never moves your real mouse or keyboard.",
+      "demo.macro.title": "Macro (WASD + Mouse)",
+      "demo.macro.play": "Play",
+      "demo.macro.stop": "Stop",
+      "demo.clicker.title": "Auto Clicker",
+      "demo.clicker.play": "Start",
+      "demo.clicker.stop": "Stop",
+      "demo.clicker.count": "Clicks:",
+      "demo.clicker.speed": "Visual speed:",
+      "demo.clicker.speed_normal": "Normal (4/s)",
+      "demo.clicker.speed_fast": "Fast (10 ms)",
+      "demo.state.idle": "Idle",
+      "demo.state.running": "Playing",
+      "demo.disclaimer": "100% visual animation — your real mouse and keyboard stay untouched.",
       "s2.eyebrow": "Recording",
       "s2.title": "Built for real combos, not flat lists",
       "s2.desc": "Hold W while tapping Space and Ctrl — every key keeps its own exact start time and duration.",
@@ -336,6 +370,10 @@
     var statusEl = document.getElementById("release-status");
     if (statusEl && statusEl.dataset.version) {
       statusEl.textContent = dict["hero.release.loaded"] + " " + statusEl.dataset.version;
+    }
+
+    if (typeof syncDemoLabels === "function") {
+      syncDemoLabels();
     }
 
     safeStorageSet(window.localStorage, LANG_STORAGE_KEY, resolved);
@@ -547,9 +585,362 @@
     }
   }
 
+  var syncDemoLabels = null;
+
+  function triggerRipple(el, x, y) {
+    if (!el) {
+      return;
+    }
+    if (typeof x === "number" && typeof y === "number") {
+      el.style.left = x + "px";
+      el.style.top = y + "px";
+    }
+    el.classList.remove("is-animating");
+    // Force reflow so the CSS keyframe animation restarts cleanly on every click pulse.
+    void el.offsetWidth;
+    el.classList.add("is-animating");
+  }
+
+  function initInteractiveDemos() {
+    var macroBtn = document.getElementById("demo-macro-toggle");
+    var macroStatus = document.getElementById("demo-macro-status");
+    var macroStage = document.getElementById("demo-macro-stage");
+    var macroCursor = document.getElementById("demo-macro-cursor");
+    var macroRipple = document.getElementById("demo-macro-ripple");
+    var keyEls = {
+      w: document.getElementById("demo-key-w"),
+      a: document.getElementById("demo-key-a"),
+      s: document.getElementById("demo-key-s"),
+      d: document.getElementById("demo-key-d")
+    };
+    var barEls = {
+      w: document.getElementById("demo-bar-w"),
+      a: document.getElementById("demo-bar-a"),
+      s: document.getElementById("demo-bar-s"),
+      d: document.getElementById("demo-bar-d")
+    };
+    var trailEls = [
+      document.getElementById("demo-trail-0"),
+      document.getElementById("demo-trail-1"),
+      document.getElementById("demo-trail-2"),
+      document.getElementById("demo-trail-3")
+    ];
+
+    var clickerBtn = document.getElementById("demo-clicker-toggle");
+    var clickerCountEl = document.getElementById("demo-clicker-count");
+    var clickerCursor = document.getElementById("demo-clicker-cursor");
+    var clickerTarget = document.getElementById("demo-clicker-target");
+    var mouseLmb = document.getElementById("demo-mouse-lmb");
+    var speedNormalBtn = document.getElementById("demo-clicker-speed-normal");
+    var speedFastBtn = document.getElementById("demo-clicker-speed-fast");
+    var ripples = [
+      document.getElementById("demo-click-ripple-0"),
+      document.getElementById("demo-click-ripple-1"),
+      document.getElementById("demo-click-ripple-2")
+    ];
+
+    var macroRunning = false;
+    var macroRaf = 0;
+    var macroStart = 0;
+    var macroCycleMs = 4800;
+    var macroLastBeat = -1;
+    var macroSchedule = {
+      w: [
+        [100, 2200],
+        [2700, 4400]
+      ],
+      d: [
+        [550, 1250],
+        [3500, 4200]
+      ],
+      a: [
+        [1500, 2150],
+        [2850, 3400]
+      ],
+      s: [[2250, 2750]]
+    };
+
+    var clickerRunning = false;
+    var clickerRaf = 0;
+    var clickerLastPulse = 0;
+    var clickerLastTick = 0;
+    var clickerCount = 0;
+    var clickerSpeed = "normal";
+    var rippleIdx = 0;
+    var releaseTimer = 0;
+
+    function isKeyDown(name, t) {
+      var ranges = macroSchedule[name] || [];
+      for (var i = 0; i < ranges.length; i += 1) {
+        if (t >= ranges[i][0] && t <= ranges[i][1]) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function positionMacroOrbit(angle, showTrail) {
+      if (!macroStage || !macroCursor) {
+        return { x: 0, y: 0 };
+      }
+      var rect = macroStage.getBoundingClientRect();
+      var cx = (rect.width || 440) / 2;
+      var cy = (rect.height || 300) / 2;
+      var rx = Math.min(143, Math.max(106, cx - 34));
+      var ry = Math.min(98, Math.max(76, cy - 32));
+      var x = cx + Math.cos(angle) * rx;
+      var y = cy + Math.sin(angle) * ry;
+      macroCursor.style.transform = "translate(" + (x - 5) + "px, " + (y - 3) + "px)";
+
+      for (var i = 0; i < trailEls.length; i += 1) {
+        var dot = trailEls[i];
+        if (!dot) {
+          continue;
+        }
+        if (!showTrail) {
+          dot.style.opacity = "0";
+          continue;
+        }
+        var lag = angle - (i + 1) * 0.19;
+        var dx = cx + Math.cos(lag) * rx;
+        var dy = cy + Math.sin(lag) * ry;
+        dot.style.transform = "translate(" + dx + "px, " + dy + "px)";
+        dot.style.opacity = String(0.55 - i * 0.12);
+      }
+      return { x: x, y: y };
+    }
+
+    function resetMacroVisuals() {
+      var names = ["w", "a", "s", "d"];
+      for (var i = 0; i < names.length; i += 1) {
+        var k = names[i];
+        if (keyEls[k]) {
+          keyEls[k].classList.remove("is-pressed");
+        }
+        if (barEls[k]) {
+          barEls[k].classList.remove("is-pressed");
+        }
+      }
+      if (macroCursor) {
+        macroCursor.classList.remove("is-clicking");
+      }
+      if (macroRipple) {
+        macroRipple.classList.remove("is-animating");
+      }
+      positionMacroOrbit(-Math.PI / 4, false);
+    }
+
+    function updateLabels() {
+      var dict = TRANSLATIONS[currentLang] || TRANSLATIONS["pt-BR"];
+      if (macroBtn) {
+        macroBtn.textContent = macroRunning ? dict["demo.macro.stop"] : dict["demo.macro.play"];
+        macroBtn.setAttribute("aria-pressed", macroRunning ? "true" : "false");
+        macroBtn.classList.toggle("is-active", macroRunning);
+      }
+      if (macroStatus) {
+        macroStatus.textContent = macroRunning ? dict["demo.state.running"] : dict["demo.state.idle"];
+        macroStatus.classList.toggle("is-running", macroRunning);
+      }
+      if (clickerBtn) {
+        clickerBtn.textContent = clickerRunning ? dict["demo.clicker.stop"] : dict["demo.clicker.play"];
+        clickerBtn.setAttribute("aria-pressed", clickerRunning ? "true" : "false");
+        clickerBtn.classList.toggle("is-active", clickerRunning);
+      }
+      if (clickerCountEl) {
+        clickerCountEl.textContent = dict["demo.clicker.count"] + " " + Math.floor(clickerCount);
+        clickerCountEl.classList.toggle("is-running", clickerRunning);
+      }
+    }
+
+    syncDemoLabels = updateLabels;
+
+    function macroFrame(now) {
+      if (!macroRunning) {
+        return;
+      }
+      if (!macroStart) {
+        macroStart = now;
+      }
+      var elapsed = now - macroStart;
+      var t = elapsed % macroCycleMs;
+      var names = ["w", "a", "s", "d"];
+      for (var i = 0; i < names.length; i += 1) {
+        var k = names[i];
+        var pressed = isKeyDown(k, t);
+        if (keyEls[k]) {
+          keyEls[k].classList.toggle("is-pressed", pressed);
+        }
+        if (barEls[k]) {
+          barEls[k].classList.toggle("is-pressed", pressed);
+        }
+      }
+
+      var angle = -Math.PI / 4 + (t / macroCycleMs) * Math.PI * 2;
+      var pos = positionMacroOrbit(angle, true);
+      var beat = Math.floor(elapsed / 2400);
+      if (t >= 950 && t <= 1080 && beat * 2 !== macroLastBeat) {
+        macroLastBeat = beat * 2;
+        if (macroCursor) {
+          macroCursor.classList.add("is-clicking");
+        }
+        triggerRipple(macroRipple, pos.x, pos.y);
+      } else if (t >= 3250 && t <= 3380 && beat * 2 + 1 !== macroLastBeat) {
+        macroLastBeat = beat * 2 + 1;
+        if (macroCursor) {
+          macroCursor.classList.add("is-clicking");
+        }
+        triggerRipple(macroRipple, pos.x, pos.y);
+      } else if (macroCursor && !((t >= 950 && t <= 1120) || (t >= 3250 && t <= 3420))) {
+        macroCursor.classList.remove("is-clicking");
+      }
+
+      macroRaf = window.requestAnimationFrame(macroFrame);
+    }
+
+    function setMacroRunning(next) {
+      macroRunning = next;
+      if (macroRaf) {
+        window.cancelAnimationFrame(macroRaf);
+        macroRaf = 0;
+      }
+      if (macroRunning) {
+        macroStart = 0;
+        macroLastBeat = -1;
+        macroRaf = window.requestAnimationFrame(macroFrame);
+      } else {
+        resetMacroVisuals();
+      }
+      updateLabels();
+    }
+
+    function clearClickerHit() {
+      if (clickerCursor) {
+        clickerCursor.classList.remove("is-clicking");
+      }
+      if (clickerTarget) {
+        clickerTarget.classList.remove("is-hit");
+      }
+      if (mouseLmb) {
+        mouseLmb.classList.remove("is-pressed");
+      }
+    }
+
+    function fireClickerPulse() {
+      if (clickerCursor) {
+        clickerCursor.classList.add("is-clicking");
+      }
+      if (clickerTarget) {
+        clickerTarget.classList.add("is-hit");
+      }
+      if (mouseLmb) {
+        mouseLmb.classList.add("is-pressed");
+      }
+      triggerRipple(ripples[rippleIdx]);
+      rippleIdx = (rippleIdx + 1) % ripples.length;
+      if (releaseTimer) {
+        window.clearTimeout(releaseTimer);
+      }
+      releaseTimer = window.setTimeout(clearClickerHit, clickerSpeed === "fast" ? 50 : 95);
+    }
+
+    function clickerFrame(now) {
+      if (!clickerRunning) {
+        return;
+      }
+      if (!clickerLastTick) {
+        clickerLastTick = now;
+        clickerLastPulse = now;
+        clickerCount += 1;
+        fireClickerPulse();
+        updateLabels();
+      } else {
+        var dt = Math.min(200, now - clickerLastTick);
+        clickerLastTick = now;
+        var pulseEveryMs = clickerSpeed === "fast" ? 95 : 250;
+        if (clickerSpeed === "fast") {
+          clickerCount += dt / 10;
+        }
+        if (now - clickerLastPulse >= pulseEveryMs) {
+          clickerLastPulse = now;
+          if (clickerSpeed === "normal") {
+            clickerCount += 1;
+          }
+          fireClickerPulse();
+        }
+        updateLabels();
+      }
+      clickerRaf = window.requestAnimationFrame(clickerFrame);
+    }
+
+    function setClickerRunning(next) {
+      clickerRunning = next;
+      if (clickerRaf) {
+        window.cancelAnimationFrame(clickerRaf);
+        clickerRaf = 0;
+      }
+      if (releaseTimer) {
+        window.clearTimeout(releaseTimer);
+        releaseTimer = 0;
+      }
+      if (clickerRunning) {
+        clickerCount = 0;
+        clickerLastTick = 0;
+        clickerLastPulse = 0;
+        clickerRaf = window.requestAnimationFrame(clickerFrame);
+      } else {
+        clearClickerHit();
+      }
+      updateLabels();
+    }
+
+    function setClickerSpeed(mode) {
+      clickerSpeed = mode === "fast" ? "fast" : "normal";
+      if (speedNormalBtn) {
+        speedNormalBtn.setAttribute("aria-pressed", clickerSpeed === "normal" ? "true" : "false");
+      }
+      if (speedFastBtn) {
+        speedFastBtn.setAttribute("aria-pressed", clickerSpeed === "fast" ? "true" : "false");
+      }
+      if (clickerRunning) {
+        clickerLastPulse = 0;
+      }
+    }
+
+    if (macroBtn) {
+      macroBtn.addEventListener("click", function () {
+        setMacroRunning(!macroRunning);
+      });
+    }
+    if (clickerBtn) {
+      clickerBtn.addEventListener("click", function () {
+        setClickerRunning(!clickerRunning);
+      });
+    }
+    if (speedNormalBtn) {
+      speedNormalBtn.addEventListener("click", function () {
+        setClickerSpeed("normal");
+      });
+    }
+    if (speedFastBtn) {
+      speedFastBtn.addEventListener("click", function () {
+        setClickerSpeed("fast");
+      });
+    }
+
+    window.addEventListener("resize", function () {
+      if (!macroRunning) {
+        positionMacroOrbit(-Math.PI / 4, false);
+      }
+    });
+
+    resetMacroVisuals();
+    updateLabels();
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     initLanguageToggle();
     initCopyButton();
+    initInteractiveDemos();
     loadLatestRelease();
   });
 })();
