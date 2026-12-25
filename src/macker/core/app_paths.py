@@ -21,9 +21,19 @@ _MODE_LABELS: dict[RuntimeMode, str] = {
 }
 
 
+def is_frozen_app() -> bool:
+    """Detecta executável empacotado via PyInstaller (sys.frozen) ou Nuitka (__compiled__)."""
+    if getattr(sys, "frozen", False):
+        return True
+    if "__compiled__" in globals():
+        return True
+    main_mod = sys.modules.get("__main__")
+    return bool(main_mod is not None and "__compiled__" in vars(main_mod))
+
+
 def get_app_base_dir() -> Path:
     """Retorna o diretório base do executável empacotado ou a raiz do projeto em dev."""
-    if getattr(sys, "frozen", False):
+    if is_frozen_app():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[3]
 
@@ -51,7 +61,7 @@ def detect_runtime_mode(
     - ``installed``: empacotado com ``installed.manifest`` ao lado do ``.exe``.
     - ``portable``: empacotado sem manifesto (com ou sem ``portable.flag``).
     """
-    frozen = bool(getattr(sys, "frozen", False)) if is_frozen is None else bool(is_frozen)
+    frozen = is_frozen_app() if is_frozen is None else bool(is_frozen)
     if not frozen:
         return "dev"
     base = get_app_base_dir() if base_dir is None else Path(base_dir)

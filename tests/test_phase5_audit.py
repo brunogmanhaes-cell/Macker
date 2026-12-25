@@ -91,7 +91,7 @@ def test_version_synchronized_across_metadata_files() -> None:
     main_text = (ROOT / "src" / "macker" / "main.py").read_text(encoding="utf-8")
     arch_path = ROOT / "Architecture.md"
 
-    assert init_version == "3.3.0"
+    assert init_version == "3.4.0"
     assert pyproject_version == init_version
     parts = init_version.split(".")
     tuple_str = f"({parts[0]}, {parts[1]}, {parts[2]}, 0)"

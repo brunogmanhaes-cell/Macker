@@ -10,8 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
-
+from macker.core.app_paths import is_frozen_app
 from macker.core.logging_setup import setup_logging
 from macker.native.win32_ipc import SingleInstanceIpcServer, send_ipc_command
 from macker.native.win32_types import enable_dpi_awareness, kernel32, user32
@@ -52,15 +51,26 @@ class CliArgs:
 
     restarting: bool = False
     macro_file: Path | None = None
+    benchmark_startup: bool = False
+    benchmark_output: Path | None = None
 
 
 def parse_cli_args(argv: list[str]) -> CliArgs:
     """Interpreta flags conhecidas e captura o primeiro arquivo de macro posicional."""
     restarting = False
+    benchmark_startup = False
+    benchmark_output: Path | None = None
     macro_file: Path | None = None
+    expect_benchmark_output = False
     skip_next = False
 
     for raw in argv:
+        if expect_benchmark_output:
+            val = raw.strip()
+            if val:
+                benchmark_output = Path(val)
+            expect_benchmark_output = False
+            continue
         if skip_next:
             skip_next = False
             continue
@@ -69,6 +79,17 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
             continue
         if arg == "--restarting":
             restarting = True
+            continue
+        if arg == "--benchmark-startup":
+            benchmark_startup = True
+            continue
+        if arg == "--benchmark-output":
+            expect_benchmark_output = True
+            continue
+        if arg.startswith("--benchmark-output="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                benchmark_output = Path(val)
             continue
         if arg in _QT_FLAGS_WITH_VALUE:
             skip_next = True
@@ -81,7 +102,12 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
             if candidate.exists() or any(lname.endswith(ext) for ext in _MACRO_SUFFIXES):
                 macro_file = candidate
 
-    return CliArgs(restarting=restarting, macro_file=macro_file)
+    return CliArgs(
+        restarting=restarting,
+        macro_file=macro_file,
+        benchmark_startup=benchmark_startup,
+        benchmark_output=benchmark_output,
+    )
 
 
 class SingleInstanceGuard:
@@ -133,6 +159,7 @@ class SingleInstanceGuard:
 
 def configure_application(app: QApplication) -> None:
     """Configura propriedades globais obrigatórias do QApplication."""
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     from macker.ui.theme import load_app_icon
@@ -145,9 +172,60 @@ def configure_application(app: QApplication) -> None:
     app.setWindowIcon(load_app_icon())
 
 
+def _run_startup_benchmark(cli: CliArgs, t0: float) -> int:
+    """Inicia a MainWindow sem hooks/mutex/IPC, mede startup_ms e encerra sem deadlock."""
+    import json
+    import os
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from macker import __version__
+    from macker.ui.main_window import MainWindow
+
+    app = QApplication(sys.argv)
+    configure_application(app)
+    window = MainWindow(enable_hooks=False)
+    window.show()
+
+    def _finish() -> None:
+        startup_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        payload = {
+            "startup_ms": startup_ms,
+            "version": __version__,
+            "frozen": is_frozen_app(),
+            "platform": sys.platform,
+            "qpa_platform": app.platformName(),
+        }
+        encoded = json.dumps(payload, indent=2)
+        if cli.benchmark_output is not None:
+            out_path = cli.benchmark_output
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out_path.with_suffix(f"{out_path.suffix}.{os.getpid()}.tmp")
+            tmp.write_text(encoded, encoding="utf-8")
+            tmp.replace(out_path)
+        try:
+            print(encoded, flush=True)
+        except OSError:
+            pass
+        window._force_quit = True
+        window.shutdown()
+        window.close()
+        app.quit()
+
+    QTimer.singleShot(0, _finish)
+    return app.exec()
+
+
 def main(argv: list[str] | None = None) -> int:
+    t0 = time.perf_counter()
     raw_args = list(sys.argv[1:] if argv is None else argv)
     cli = parse_cli_args(raw_args)
+
+    if cli.benchmark_startup:
+        enable_dpi_awareness()
+        set_app_user_model_id("Macker.App")
+        return _run_startup_benchmark(cli, t0)
 
     guard = SingleInstanceGuard()
     if not guard.acquire(wait_timeout_s=3.0 if cli.restarting else 0.0):

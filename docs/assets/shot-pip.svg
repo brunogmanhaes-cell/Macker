@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" role="img" aria-label="Macker PiP floating panel, Ctrl+K command palette, and Profiles preview">
+  <rect width="1280" height="720" rx="16" fill="#141416"/>
+  <rect x="1" y="1" width="1278" height="718" rx="15" fill="none" stroke="#2E2E35" stroke-width="2"/>
+
+  <!-- Subtle background grid representing desktop/game viewport -->
+  <g stroke="#1C1C20" stroke-width="1">
+    <line x1="0" y1="120" x2="1280" y2="120"/>
+    <line x1="0" y1="240" x2="1280" y2="240"/>
+    <line x1="0" y1="360" x2="1280" y2="360"/>
+    <line x1="0" y1="480" x2="1280" y2="480"/>
+    <line x1="0" y1="600" x2="1280" y2="600"/>
+    <line x1="256" y1="0" x2="256" y2="720"/>
+    <line x1="512" y1="0" x2="512" y2="720"/>
+    <line x1="768" y1="0" x2="768" y2="720"/>
+    <line x1="1024" y1="0" x2="1024" y2="720"/>
+  </g>
+
+  <!-- Ctrl+K Command Palette (Center-Left) -->
+  <rect x="76" y="102" width="660" height="444" rx="16" fill="#1C1C20" stroke="#3B82F6" stroke-width="2"/>
+  <rect x="98" y="124" width="616" height="52" rx="10" fill="#141416" stroke="#2E2E35"/>
+  <text x="122" y="156" font-family="Segoe UI, system-ui, sans-serif" font-size="16" fill="#F4F4F5">tema...</text>
+  <rect x="646" y="137" width="52" height="26" rx="6" fill="#242429" stroke="#2E2E35"/>
+  <text x="672" y="155" text-anchor="middle" font-family="Consolas, monospace" font-size="11" fill="#A1A1AA">ESC</text>
+
+  <text x="104" y="206" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700" fill="#A1A1AA">PALETA DE COMANDOS (CTRL+K)</text>
+
+  <!-- Palette Results -->
+  <rect x="98" y="220" width="616" height="54" rx="10" fill="#2563EB" fill-opacity="0.24" stroke="#3B82F6"/>
+  <text x="122" y="252" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="600" fill="#F4F4F5">Tema: Grafite Escuro (nativo)</text>
+  <text x="692" y="252" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#93C5FD">Enter</text>
+
+  <rect x="98" y="284" width="616" height="54" rx="10" fill="#242429"/>
+  <text x="122" y="316" font-family="Segoe UI, system-ui, sans-serif" font-size="15" fill="#F4F4F5">Tema: Cyber Blue (personalizado)</text>
+  <text x="692" y="316" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#A1A1AA">custom</text>
+
+  <rect x="98" y="348" width="616" height="54" rx="10" fill="#242429"/>
+  <text x="122" y="380" font-family="Segoe UI, system-ui, sans-serif" font-size="15" fill="#F4F4F5">Alternar Timeline Visual (Tabela | Gantt)</text>
+  <text x="692" y="380" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#A1A1AA">Macro</text>
+
+  <rect x="98" y="412" width="616" height="54" rx="10" fill="#242429"/>
+  <text x="122" y="444" font-family="Segoe UI, system-ui, sans-serif" font-size="15" fill="#F4F4F5">Trocar Perfil: Roblox Farm</text>
+  <text x="692" y="444" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#A1A1AA">Perfil</text>
+
+  <rect x="98" y="476" width="616" height="48" rx="10" fill="#18181B"/>
+  <text x="122" y="505" font-family="Segoe UI, system-ui, sans-serif" font-size="13" fill="#A1A1AA">Ativar Modo Mínimo Picture-in-Picture (PiP)</text>
+  <text x="692" y="505" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#A1A1AA">Janela</text>
+
+  <!-- Floating PiP Panel (Top Right) -->
+  <rect x="814" y="102" width="388" height="236" rx="16" fill="#1C1C20" fill-opacity="0.96" stroke="#2E2E35" stroke-width="2"/>
+  <text x="840" y="138" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="700" fill="#F4F4F5">Macker PiP · Always-on-Top</text>
+  <rect x="1032" y="118" width="144" height="30" rx="8" fill="#141416" stroke="#2E2E35"/>
+  <rect x="1035" y="121" width="68" height="24" rx="6" fill="#2563EB"/>
+  <text x="1069" y="137" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#FFFFFF">Macro</text>
+  <text x="1140" y="137" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" fill="#A1A1AA">Clicker</text>
+
+  <!-- PiP Status & Controls -->
+  <rect x="840" y="168" width="336" height="44" rx="8" fill="#141416" stroke="#2E2E35"/>
+  <circle cx="860" cy="190" r="5" fill="#22C55E"/>
+  <text x="876" y="195" font-family="Segoe UI, system-ui, sans-serif" font-size="13" fill="#F4F4F5">Foco Seguro: RobloxPlayerBeta.exe</text>
+
+  <rect x="840" y="226" width="160" height="44" rx="8" fill="#EF4444"/>
+  <text x="920" y="253" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600" fill="#FFFFFF">● Gravar</text>
+  <rect x="1016" y="226" width="160" height="44" rx="8" fill="#2563EB"/>
+  <text x="1096" y="253" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600" fill="#FFFFFF">▶ Reproduzir</text>
+
+  <text x="840" y="308" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#A1A1AA">Opacidade auto-fade  ·  Safety Release ativo</text>
+
+  <!-- Profiles Card (Bottom Right) -->
+  <rect x="814" y="366" width="388" height="232" rx="16" fill="#1C1C20" stroke="#2E2E35" stroke-width="1.5"/>
+  <text x="840" y="404" font-family="Segoe UI, system-ui, sans-serif" font-size="16" font-weight="700" fill="#F4F4F5">Perfis por Jogo / App</text>
+  <text x="840" y="426" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#A1A1AA">Troca atômica de tema, janela-alvo e presets</text>
+
+  <rect x="840" y="446" width="336" height="40" rx="8" fill="#2563EB" fill-opacity="0.2" stroke="#3B82F6"/>
+  <text x="858" y="471" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#F4F4F5">★ Roblox Farm</text>
+  <text x="1158" y="471" text-anchor="end" font-family="Consolas, monospace" font-size="11" fill="#93C5FD">ativo</text>
+
+  <rect x="840" y="496" width="336" height="40" rx="8" fill="#242429"/>
+  <text x="858" y="521" font-family="Segoe UI, system-ui, sans-serif" font-size="13" fill="#F4F4F5">Clicker 10 ms (Batch)</text>
+  <text x="1158" y="521" text-anchor="end" font-family="Consolas, monospace" font-size="11" fill="#A1A1AA">Esmeralda</text>
+
+  <rect x="840" y="546" width="336" height="40" rx="8" fill="#242429"/>
+  <text x="858" y="571" font-family="Segoe UI, system-ui, sans-serif" font-size="13" fill="#F4F4F5">Produtividade Desktop</text>
+  <text x="1158" y="571" text-anchor="end" font-family="Consolas, monospace" font-size="11" fill="#A1A1AA">Nord</text>
+
+  <text x="1236" y="694" text-anchor="end" font-family="Consolas, monospace" font-size="11" fill="#60A5FA">PLACEHOLDER UI MOCKUP</text>
+</svg>

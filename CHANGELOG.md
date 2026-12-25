@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.4.0] — 2026-12-24
+
+### Adicionado
+- **Editor Visual em Timeline — *Piano Roll* / Gantt (`3.1`):** novo `TimelineCanvasWidget(QAbstractScrollArea)` 100% em `QPainter` (zero `QtCharts`/`QtQuick`/`QtWebEngine`/`QtOpenGL`/`QtSvg`), alternável via toggle compacto `Tabela | Timeline` na `MacroTab` (padrão `"Tabela"` preservando geometria `680×480`), raias por tecla física `(vk_code, extended)` com sub-faixas para sobreposição, faixa dedicada de `Mouse` somente leitura com decimação por pixel, `bisect` viewport culling `O(log N + K)` para 10.000 eventos, proteção contra overflow int32 acima de 1 h, zoom (`-`/`+`/`Ajustar`/`Ctrl+Wheel`), Snap `10 ms`, cancelamento via `Esc`/clique direito/`focusOutEvent`, Live Feed ao vivo e **exatamente 1 snapshot** de `Undo`/`Redo` por gesto.
+- **Editor de Paleta de Cores / Temas Personalizados (`3.14`):** `CustomThemeSpec` puro em `models/custom_theme.py` (validação `#RRGGBB` estrita, WCAG 2.1 com limiar `0.04045`, `accent_fg` automático e `infer_is_dark` para `dwmapi`), persistido em `AppConfig.custom_themes` sem mutar os 8 temas built-in (`VALID_THEMES`/`THEMES`), `ThemeEditorDialog` com preview ao vivo, rollback em Cancelar e Exportar/Importar `.json` atômico (`<= 64 KB`), integrado automaticamente à Paleta `Ctrl+K` e aos Perfis.
+- **Suíte Offline de Benchmarks (`4.6`):** `scripts/benchmark.py` com `NullInputBackend` (zero `SendInput` real), `ProcessCpuSampler` (`kernel32.GetProcessTimes` seguro contra div/0), jitter do `HighResolutionTimer`, CPS/CPU% do Auto Clicker a `10 ms` e escala de 10.000 eventos, com resultados publicados no `README.md` e na Landing Page.
+- **Otimização de Build/Boot & Comparativo Nuitka (`4.7`):** flag `--benchmark-startup` / `--benchmark-output`, lazy import de `Qt` em `main.py`, `is_frozen_app()` (PyInstaller + Nuitka), `resolve_asset_path()` com suporte a `parents[2]` (Nuitka `--onefile`), exclusões seguras de stdlib/dev e `Trim-QtOneDir` com allowlist inviolável (`qwindows.dll`, `qico.dll`, `Qt6Core/Gui/Widgets`) em `build_exe.ps1`, `scripts/measure_build.py` e `docs/BUILD_OPTIMIZATION.md`.
+- **Manifests oficiais `winget` (`4.3`):** `scripts/generate_winget_manifests.py` (100% stdlib) gerando e validando os 4 arquivos YAML WinGet `1.6.0` (`user`/`machine`, `ProductCode` sincronizado com `installer/macker.iss`, UTF-8 sem BOM/LF) + guia gratuito em `docs/WINGET_PUBLISHING.md`.
+- **Landing Page Estática no GitHub Pages (`4.4`):** site bilíngue `PT-BR | EN-US` em `docs/` (paleta Grafite Escuro, zero CDNs bloqueantes, `docs/.nojekyll`, paths relativos, download inteligente via GitHub Releases API com fallback seguro sem `.innerHTML`) e workflow gratuito `.github/workflows/pages.yml`.
+
 ## [3.3.0] — 2026-12-24
 
 ### Adicionado

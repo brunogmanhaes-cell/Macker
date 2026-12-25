@@ -378,7 +378,9 @@ def restart_as_admin(extra_args: tuple[str, ...] = ()) -> bool:
         if arg and arg not in cleaned_args:
             cleaned_args.append(arg)
 
-    if getattr(sys, "frozen", False):
+    from macker.core.app_paths import is_frozen_app
+
+    if is_frozen_app():
         executable = sys.executable
         params = subprocess.list2cmdline(cleaned_args)
         work_dir = os.path.dirname(os.path.abspath(sys.executable)) or os.getcwd()

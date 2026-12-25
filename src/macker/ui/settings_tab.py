@@ -309,6 +309,7 @@ class SettingsTab(QWidget):
 
     hotkeys_changed = Signal(HotkeyConfig)
     theme_changed = Signal(str)
+    theme_editor_requested = Signal()
     language_changed = Signal(str)
     profile_selected = Signal(str)
     profile_create_requested = Signal(bool)
@@ -377,8 +378,12 @@ class SettingsTab(QWidget):
         for spec in list_themes():
             self._theme_combo.addItem(spec.label, spec.id)
         self._theme_combo.currentIndexChanged.connect(self._on_theme_selected)
+        self._customize_theme_btn = QPushButton(tr("settings.customize_theme"))
+        self._customize_theme_btn.setObjectName("ghostBtn")
+        self._customize_theme_btn.clicked.connect(self.theme_editor_requested.emit)
         tb_lay.addWidget(self._theme_lbl)
         tb_lay.addWidget(self._theme_combo)
+        tb_lay.addWidget(self._customize_theme_btn)
         theme_host.addWidget(theme_box)
 
         lang_box = QWidget()
@@ -722,6 +727,15 @@ class SettingsTab(QWidget):
         for _fname, _btn, clear_btn in self._rows:
             clear_btn.setIcon(make_icon("clear", t["text_muted"], 13))
 
+    def reload_themes(self, selected_theme_id: str) -> None:
+        self._theme_combo.blockSignals(True)
+        self._theme_combo.clear()
+        for spec in list_themes(include_custom=True):
+            self._theme_combo.addItem(spec.label, spec.id)
+        t_idx = self._theme_combo.findData(normalize_theme(selected_theme_id))
+        self._theme_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+        self._theme_combo.blockSignals(False)
+
     def load_from_config(self, config: AppConfig) -> None:
         self._hotkeys = HotkeyConfig.from_dict(config.hotkeys.to_dict())
         for fname, btn, _ in self._rows:
@@ -747,6 +761,7 @@ class SettingsTab(QWidget):
         for w in widgets:
             w.blockSignals(True)
 
+        self.reload_themes(config.theme)
         t_idx = self._theme_combo.findData(config.theme)
         if t_idx >= 0:
             self._theme_combo.setCurrentIndex(t_idx)
@@ -858,6 +873,7 @@ class SettingsTab(QWidget):
     def retranslate_ui(self) -> None:
         self._look_title.setText(tr("settings.card_appearance"))
         self._theme_lbl.setText(tr("settings.theme_label"))
+        self._customize_theme_btn.setText(tr("settings.customize_theme"))
         self._language_lbl.setText(tr("settings.language_label"))
         self._cb_pip_fade.setText(tr("settings.pip_auto_fade"))
         self._cb_pip_fade.setToolTip(tr("settings.pip_auto_fade_tooltip"))

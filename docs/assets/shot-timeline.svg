@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" role="img" aria-label="Macker Visual Timeline Gantt preview">
+  <rect width="1280" height="720" rx="16" fill="#141416"/>
+  <rect x="1" y="1" width="1278" height="718" rx="15" fill="none" stroke="#2E2E35" stroke-width="2"/>
+
+  <!-- Window Titlebar -->
+  <rect x="1" y="1" width="1278" height="44" rx="15" fill="#1C1C20"/>
+  <rect x="1" y="28" width="1278" height="17" fill="#1C1C20"/>
+  <line x1="1" y1="45" x2="1279" y2="45" stroke="#2E2E35" stroke-width="1"/>
+  <rect x="20" y="13" width="20" height="20" rx="5" fill="#242429" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="50" y="28" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600" fill="#F4F4F5">Macker v3.4.0 — farm_route.macker</text>
+  <rect x="1030" y="12" width="120" height="22" rx="6" fill="#242429" stroke="#2E2E35"/>
+  <text x="1090" y="27" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" fill="#A1A1AA">Ctrl+K Palette</text>
+  <circle cx="1194" cy="23" r="5" fill="#3F3F46"/>
+  <circle cx="1220" cy="23" r="5" fill="#3F3F46"/>
+  <circle cx="1246" cy="23" r="5" fill="#EF4444"/>
+
+  <!-- Top Toolbar -->
+  <rect x="24" y="64" width="1232" height="54" rx="10" fill="#1C1C20" stroke="#2E2E35"/>
+  <rect x="42" y="76" width="110" height="30" rx="6" fill="#EF4444"/>
+  <circle cx="62" cy="91" r="5" fill="#FFFFFF"/>
+  <text x="98" y="96" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#FFFFFF">Gravar</text>
+
+  <rect x="164" y="76" width="122" height="30" rx="6" fill="#242429" stroke="#2E2E35"/>
+  <polygon points="184,84 184,98 196,91" fill="#F4F4F5"/>
+  <text x="234" y="96" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#F4F4F5">Reproduzir</text>
+
+  <rect x="302" y="76" width="142" height="30" rx="6" fill="#242429" stroke="#2E2E35"/>
+  <text x="373" y="96" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#A1A1AA">Undo  ·  Redo  ·  ±ms</text>
+
+  <!-- View Toggle Tabela | Timeline -->
+  <rect x="1032" y="74" width="206" height="34" rx="8" fill="#141416" stroke="#2E2E35"/>
+  <text x="1084" y="96" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="13" fill="#A1A1AA">Tabela</text>
+  <rect x="1136" y="77" width="99" height="28" rx="6" fill="#2563EB"/>
+  <text x="1185" y="96" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600" fill="#FFFFFF">Timeline</text>
+
+  <!-- Timeline Card -->
+  <rect x="24" y="136" width="1232" height="516" rx="12" fill="#1C1C20" stroke="#2E2E35"/>
+
+  <!-- Internal Gantt Mini-Bar -->
+  <rect x="25" y="137" width="1230" height="46" rx="11" fill="#242429"/>
+  <line x1="24" y1="183" x2="1256" y2="183" stroke="#2E2E35"/>
+  <text x="44" y="165" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600" fill="#F4F4F5">Timeline Visual (QPainter)</text>
+  <rect x="850" y="148" width="32" height="24" rx="5" fill="#1C1C20" stroke="#2E2E35"/>
+  <text x="866" y="165" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="14" fill="#F4F4F5">−</text>
+  <rect x="888" y="148" width="32" height="24" rx="5" fill="#1C1C20" stroke="#2E2E35"/>
+  <text x="904" y="165" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="14" fill="#F4F4F5">+</text>
+  <rect x="928" y="148" width="76" height="24" rx="5" fill="#1C1C20" stroke="#2E2E35"/>
+  <text x="966" y="164" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#F4F4F5">Ajustar</text>
+  <rect x="1016" y="148" width="114" height="24" rx="5" fill="#1D4ED8" fill-opacity="0.25" stroke="#3B82F6"/>
+  <text x="1073" y="164" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600" fill="#93C5FD">Snap: 10 ms</text>
+  <rect x="1140" y="148" width="96" height="24" rx="5" fill="#1C1C20" stroke="#2E2E35"/>
+  <text x="1188" y="164" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" fill="#A1A1AA">1 Undo / drag</text>
+
+  <!-- Ruler & Lane Header Split -->
+  <rect x="25" y="184" width="150" height="467" fill="#18181B"/>
+  <line x1="175" y1="184" x2="175" y2="651" stroke="#2E2E35" stroke-width="1.5"/>
+  <rect x="175" y="184" width="1080" height="36" fill="#18181B"/>
+  <line x1="25" y1="220" x2="1255" y2="220" stroke="#2E2E35"/>
+  <text x="100" y="207" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600" fill="#A1A1AA">TECLA / RAIA</text>
+
+  <!-- Vertical Gridlines & Time Labels -->
+  <g stroke="#26262C" stroke-width="1">
+    <line x1="200" y1="220" x2="200" y2="651"/>
+    <line x1="370" y1="220" x2="370" y2="651"/>
+    <line x1="540" y1="220" x2="540" y2="651"/>
+    <line x1="710" y1="220" x2="710" y2="651"/>
+    <line x1="880" y1="220" x2="880" y2="651"/>
+    <line x1="1050" y1="220" x2="1050" y2="651"/>
+    <line x1="1220" y1="220" x2="1220" y2="651"/>
+  </g>
+  <g font-family="Consolas, monospace" font-size="11" fill="#A1A1AA">
+    <text x="200" y="207" text-anchor="middle">0 ms</text>
+    <text x="370" y="207" text-anchor="middle">500 ms</text>
+    <text x="540" y="207" text-anchor="middle">1000 ms</text>
+    <text x="710" y="207" text-anchor="middle">1500 ms</text>
+    <text x="880" y="207" text-anchor="middle">2000 ms</text>
+    <text x="1050" y="207" text-anchor="middle">2500 ms</text>
+    <text x="1220" y="207" text-anchor="middle">3000 ms</text>
+  </g>
+
+  <!-- Lane Dividers -->
+  <g stroke="#26262C" stroke-width="1">
+    <line x1="25" y1="296" x2="1255" y2="296"/>
+    <line x1="25" y1="392" x2="1255" y2="392"/>
+    <line x1="25" y1="468" x2="1255" y2="468"/>
+    <line x1="25" y1="544" x2="1255" y2="544"/>
+  </g>
+
+  <!-- Lane Labels -->
+  <g font-family="Consolas, monospace" font-size="14" font-weight="600" fill="#F4F4F5">
+    <rect x="44" y="242" width="112" height="32" rx="6" fill="#242429" stroke="#2E2E35"/>
+    <text x="100" y="263" text-anchor="middle">W</text>
+
+    <rect x="44" y="328" width="112" height="32" rx="6" fill="#242429" stroke="#2E2E35"/>
+    <text x="100" y="349" text-anchor="middle">Space</text>
+
+    <rect x="44" y="414" width="112" height="32" rx="6" fill="#242429" stroke="#2E2E35"/>
+    <text x="100" y="435" text-anchor="middle">E</text>
+
+    <rect x="44" y="490" width="112" height="32" rx="6" fill="#242429" stroke="#2E2E35"/>
+    <text x="100" y="511" text-anchor="middle">NumEnter</text>
+
+    <rect x="44" y="576" width="112" height="32" rx="6" fill="#242429" stroke="#2E2E35"/>
+    <text x="100" y="597" text-anchor="middle" fill="#A1A1AA">Mouse (RO)</text>
+  </g>
+
+  <!-- Key Bars: W (held continuously across simultaneous jumps) -->
+  <rect x="210" y="238" width="890" height="38" rx="8" fill="#2563EB" fill-opacity="0.88" stroke="#60A5FA" stroke-width="1.5"/>
+  <text x="228" y="262" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600" fill="#FFFFFF">W  ·  2620 ms (simultâneo)</text>
+  <rect x="1091" y="246" width="5" height="22" rx="2" fill="#BFDBFE"/>
+
+  <!-- Key Bars: Space (overlapping sub-rows) -->
+  <rect x="312" y="308" width="118" height="32" rx="7" fill="#3B82F6"/>
+  <text x="371" y="329" text-anchor="middle" font-family="Consolas, monospace" font-size="11" fill="#FFFFFF">340 ms</text>
+  <rect x="404" y="346" width="102" height="32" rx="7" fill="#60A5FA" fill-opacity="0.9"/>
+  <text x="455" y="367" text-anchor="middle" font-family="Consolas, monospace" font-size="11" fill="#111113">300 ms</text>
+  <rect x="612" y="308" width="136" height="32" rx="7" fill="#3B82F6" stroke="#F4F4F5" stroke-width="2"/>
+  <text x="680" y="329" text-anchor="middle" font-family="Consolas, monospace" font-size="11" font-weight="600" fill="#FFFFFF">400 ms (drag)</text>
+  <rect x="740" y="315" width="5" height="18" rx="2" fill="#FFFFFF"/>
+  <rect x="860" y="308" width="110" height="32" rx="7" fill="#3B82F6"/>
+  <text x="915" y="329" text-anchor="middle" font-family="Consolas, monospace" font-size="11" fill="#FFFFFF">320 ms</text>
+
+  <!-- Key Bars: E -->
+  <rect x="506" y="411" width="90" height="36" rx="7" fill="#2563EB" fill-opacity="0.82"/>
+  <text x="551" y="434" text-anchor="middle" font-family="Consolas, monospace" font-size="11" fill="#FFFFFF">260 ms</text>
+  <rect x="978" y="411" width="116" height="36" rx="7" fill="#EF4444" fill-opacity="0.88" stroke="#FCA5A5" stroke-width="1"/>
+  <text x="1036" y="434" text-anchor="middle" font-family="Consolas, monospace" font-size="11" font-weight="600" fill="#FFFFFF">Live Feed</text>
+
+  <!-- Key Bars: NumEnter (separate lane from Enter) -->
+  <rect x="1116" y="487" width="84" height="36" rx="7" fill="#2563EB" fill-opacity="0.75"/>
+  <text x="1158" y="510" text-anchor="middle" font-family="Consolas, monospace" font-size="11" fill="#FFFFFF">240 ms</text>
+
+  <!-- Mouse Track (Read-only decimated ticks) -->
+  <g stroke="#71717A" stroke-width="2" stroke-linecap="round">
+    <line x1="252" y1="582" x2="252" y2="606"/>
+    <line x1="286" y1="586" x2="286" y2="602"/>
+    <line x1="340" y1="586" x2="340" y2="602"/>
+    <line x1="482" y1="580" x2="482" y2="608" stroke="#F59E0B"/>
+    <line x1="590" y1="586" x2="590" y2="602"/>
+    <line x1="654" y1="586" x2="654" y2="602"/>
+    <line x1="788" y1="580" x2="788" y2="608" stroke="#F59E0B"/>
+    <line x1="932" y1="586" x2="932" y2="602"/>
+    <line x1="1018" y1="586" x2="1018" y2="602"/>
+  </g>
+  <rect x="494" y="566" width="232" height="24" rx="5" fill="#242429" stroke="#2E2E35"/>
+  <text x="610" y="582" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11" fill="#A1A1AA">MouseEvent — somente leitura</text>
+
+  <!-- Playhead -->
+  <line x1="680" y1="184" x2="680" y2="651" stroke="#3B82F6" stroke-width="2" stroke-dasharray="6 4"/>
+  <polygon points="672,184 688,184 680,196" fill="#3B82F6"/>
+
+  <!-- Status Footer -->
+  <rect x="24" y="666" width="1232" height="36" rx="8" fill="#1C1C20" stroke="#2E2E35"/>
+  <text x="44" y="689" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#A1A1AA">Pronto  ·  6 eventos de teclado  ·  9 marcadores de mouse (RO)  ·  Viewport culling O(log N + K)</text>
+  <text x="1236" y="689" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#60A5FA">PLACEHOLDER UI MOCKUP</text>
+</svg>

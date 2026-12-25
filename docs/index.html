@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Macker — Macro Recorder com teclas simultâneas, Timeline Visual (Gantt), Auto Clicker de 10 ms e Modo Foco Seguro para Windows 10/11. Open source GPL-3.0, zero telemetria.">
+  <meta name="theme-color" content="#141416">
+  <title>Macker — Macro Recorder &amp; Auto Clicker Nativo para Windows</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/macker-logo.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content" data-i18n="skip.content">Pular para o conteúdo principal</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#hero">
+        <img src="./assets/macker-logo.svg" alt="Logotipo do Macker" width="32" height="32">
+        <span>Macker</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Navegação principal">
+        <a href="#simultaneous-keys" data-i18n="nav.features">Recursos</a>
+        <a href="#timeline-themes" data-i18n="nav.timeline">Timeline</a>
+        <a href="#comparison" data-i18n="nav.comparison">Comparativo</a>
+        <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
+        <a href="#gallery" data-i18n="nav.gallery">Galeria</a>
+        <a href="#transparency" data-i18n="nav.transparency">Transparência</a>
+        <div class="lang-toggle" role="group" aria-label="Idioma / Language">
+          <button type="button" class="lang-btn" data-lang-switch="pt-BR" aria-pressed="true">PT-BR</button>
+          <button type="button" class="lang-btn" data-lang-switch="en-US" aria-pressed="false">EN-US</button>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- 1. Hero -->
+    <section id="hero" class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="badge badge-accent" data-i18n="hero.badge.os">Windows 10/11 x64</span>
+            <span class="badge" data-i18n="hero.badge.license">GPL-3.0</span>
+            <span class="badge badge-danger" data-i18n="hero.badge.telemetry">Zero Telemetria</span>
+          </div>
+
+          <h1 data-i18n="hero.title">Automação desktop nativa, precisa e transparente.</h1>
+          <p class="lead" data-i18n="hero.subtitle">Macro Recorder com teclas simultâneas, Timeline Visual (Gantt), Auto Clicker de 10 ms e Modo Foco Seguro. Escrito em Python + PySide6 + Win32 SendInput em user-mode, sem drivers de kernel.</p>
+
+          <div class="cta-row">
+            <a id="download-setup" class="btn btn-primary" href="https://github.com/brunogmanhaes-cell/Macker/releases/latest">
+              <span data-i18n="hero.cta.setup">Baixar Instalador</span>
+              <span id="download-setup-meta" class="btn-meta">Setup .exe</span>
+            </a>
+            <a id="download-portable" class="btn btn-secondary" href="https://github.com/brunogmanhaes-cell/Macker/releases/latest">
+              <span data-i18n="hero.cta.portable">Baixar Portátil (.zip)</span>
+              <span id="download-portable-meta" class="btn-meta">Portable .zip</span>
+            </a>
+          </div>
+
+          <p id="release-status" class="release-note" data-i18n="hero.release.fallback">Versão mais recente disponível no GitHub Releases (com verificação SHA-256).</p>
+
+          <div class="winget-box">
+            <code id="winget-cmd">winget install Macker.Macker</code>
+            <button type="button" id="copy-winget" class="copy-btn" data-i18n="hero.copy">Copiar</button>
+          </div>
+          <div id="copy-status" class="copy-status" role="status" aria-live="polite"></div>
+        </div>
+
+        <div class="hero-media">
+          <img src="./assets/shot-timeline.svg" alt="Prévia da interface Grafite Escuro do Macker exibindo a Timeline Visual em Gantt" data-i18n-alt="hero.shot.alt" width="1280" height="720">
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Teclas Simultâneas -->
+    <section id="simultaneous-keys" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow" data-i18n="s2.eyebrow">Teclas Simultâneas</span>
+          <h2 data-i18n="s2.title">Capture W segurado + múltiplos Space sem perda</h2>
+          <p data-i18n="s2.desc">Diferente de gravadores que serializam eventos linha por linha, o Macker registra transições reais de KeyDown e KeyUp usando Hardware Scan Codes via SendInput em user-mode.</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3 data-i18n="s2.card1.title">Fusão real de intervalos</h3>
+            <p data-i18n="s2.card1.body">Cada tecla física é indexada por (scan_code, extended), diferenciando Enter de NumEnter e deduplicando auto-repeat do Windows.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="s2.card2.title">Filtros na origem</h3>
+            <p data-i18n="s2.card2.body">Ative ou desative Teclado, Cliques/Scroll e Movimentos do Mouse antes de gravar — reduzindo ruído e tamanho do arquivo .macker.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="s2.card3.title">Humanização opcional</h3>
+            <p data-i18n="s2.card3.body">Desligada por padrão para determinismo absoluto; quando ativada, aplica variação sutil de duração, pausas e curvas de Bézier.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Modo Foco Seguro -->
+    <section id="safe-focus" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow" data-i18n="s3.eyebrow">Modo Foco Seguro</span>
+          <h2 data-i18n="s3.title">Pausa automática ao trocar de janela (Safety Release)</h2>
+          <p data-i18n="s3.desc">Defina uma janela-alvo e trabalhe sem medo de teclas presas ou cliques acidentais em outros programas ao pressionar Alt+Tab.</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3 data-i18n="s3.card1.title">Safety Release imediato</h3>
+            <p data-i18n="s3.card1.body">Ao perder foco, o Macker libera instantaneamente todas as teclas e botões segurados e retoma quando a janela-alvo volta ao topo.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="s3.card2.title">Stop on User Movement</h3>
+            <p data-i18n="s3.card2.body">Modo configurável para pausar ou encerrar automaticamente a automação assim que você move o mouse ou pressiona uma tecla física.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="s3.card3.title">Transparência UAC</h3>
+            <p data-i18n="s3.card3.body">Sem elevação silenciosa: avisos claros quando a janela-alvo exige privilégios administrativos e atalhos globais com bloqueio de combinações perigosas.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Auto Clicker 10ms + Key Presser -->
+    <section id="autoclicker" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow" data-i18n="s4.eyebrow">Auto Clicker &amp; Key Presser</span>
+          <h2 data-i18n="s4.title">10 ms reais com espera via kernel</h2>
+          <p data-i18n="s4.desc">Suporte completo aos botões Left, Middle, Right, X1 e X2, além do modo Auto Key Presser para teclado, com limitador seguro de 10 ms (~100 CPS).</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3 data-i18n="s4.card1.title">Baixo uso de CPU</h3>
+            <p data-i18n="s4.card1.body">No modo econômico (spin_window_s = 0.0), o timer usa espera do kernel Windows sem spin-wait. Com Duração = 0 ms, envia eventos em lote via SendInput.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="s4.card2.title">Presets, Jitter e Hold-to-Run</h3>
+            <p data-i18n="s4.card2.body">Configure jitter de tempo (± ms) e posição (± px), salve presets automáticos e ative via Hold-to-Run segurando uma tecla ou botão lateral.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="s4.card3.title">Mira fullscreen</h3>
+            <p data-i18n="s4.card3.body">Capture coordenadas exatas (X, Y) com overlay de mira sem disparar cliques indesejados na janela abaixo.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Timeline Visual (Gantt) & Temas Personalizados -->
+    <section id="timeline-themes" class="section">
+      <div class="container">
+        <div class="feature-split">
+          <div>
+            <span class="eyebrow" data-i18n="s5.eyebrow">Timeline Visual &amp; Temas (v3.4.0)</span>
+            <h2 data-i18n="s5.title">Editor Gantt em QPainter e paleta WCAG 2.1</h2>
+            <p data-i18n="s5.desc">Alterne instantaneamente entre Tabela e Timeline Visual (Piano Roll / Gantt) com zoom fluido, régua adaptativa, Snap 10 ms e 1 único passo de Undo/Redo por gesto.</p>
+            <ul class="feature-list">
+              <li data-i18n="s5.li1">Raias por tecla física com sub-faixas para eventos sobrepostos e MouseEvent estritamente somente leitura.</li>
+              <li data-i18n="s5.li2">Viewport culling O(log N + K) preparado para macros com 10.000 eventos ou mais de 1 hora de duração.</li>
+              <li data-i18n="s5.li3">8 temas nativos imutáveis + Editor de Temas Personalizados com contraste WCAG 2.1 automático e Exportar/Importar JSON.</li>
+              <li data-i18n="s5.li4">Barra de título nativa do Windows sincronizada via dwmapi.</li>
+            </ul>
+          </div>
+          <div class="split-media media-frame">
+            <img src="./assets/shot-themes.svg" alt="Mockup do Editor de Temas Personalizados do Macker com validação WCAG 2.1" data-i18n-alt="s5.shot.themes.alt" width="1280" height="720" loading="lazy">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. PiP Contextual, Paleta Ctrl+K & Perfis -->
+    <section id="pip-profiles" class="section section-alt">
+      <div class="container">
+        <div class="feature-split reverse">
+          <div>
+            <span class="eyebrow" data-i18n="s6.eyebrow">Produtividade</span>
+            <h2 data-i18n="s6.title">PiP Contextual, Paleta Ctrl+K &amp; Perfis</h2>
+            <p data-i18n="s6.desc">Mantenha o controle sempre à mão sem cobrir sua tela inteira.</p>
+            <ul class="feature-list">
+              <li data-i18n="s6.li1">Picture-in-Picture (PiP) Always-on-Top arrastável com switch rápido Macro | Clicker e opacidade com auto-fade.</li>
+              <li data-i18n="s6.li2">Paleta de Comandos (Ctrl+K) para acionar macros, temas nativos/personalizados e perfis em segundos.</li>
+              <li data-i18n="s6.li3">Perfis por jogo ou aplicativo com troca atômica de tema, janela-alvo e configurações.</li>
+              <li data-i18n="s6.li4">Biblioteca organizada com subpastas, favoritos e tags sem poluir a pasta macros/.</li>
+            </ul>
+          </div>
+          <div class="split-media media-frame">
+            <img src="./assets/shot-pip.svg" alt="Mockup do painel flutuante PiP, Paleta Ctrl+K e Perfis do Macker" data-i18n-alt="s6.shot.pip.alt" width="1280" height="720" loading="lazy">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Comparativo Técnico -->
+    <section id="comparison" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow" data-i18n="s7.eyebrow">Comparativo Técnico</span>
+          <h2 data-i18n="s7.title">Macker vs. gravadores tradicionais</h2>
+          <p data-i18n="s7.desc">Comparação arquitetural objetiva baseada em código aberto, segurança e transparência.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="s7.th.criterion">Critério</th>
+                <th scope="col" data-i18n="s7.th.macker">Macker</th>
+                <th scope="col" data-i18n="s7.th.traditional">Gravadores tradicionais</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row" data-i18n="s7.r1.k">Código aberto / Licença</th>
+                <td class="cell-good" data-i18n="s7.r1.a">Sim — GPL-3.0 auditável</td>
+                <td class="cell-muted" data-i18n="s7.r1.b">Frequentemente fechado / pago</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="s7.r2.k">Driver em modo kernel</th>
+                <td class="cell-good" data-i18n="s7.r2.a">Não — 100% user-mode (SendInput)</td>
+                <td class="cell-muted" data-i18n="s7.r2.b">Alguns instalam drivers proprietários</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="s7.r3.k">Telemetria / anúncios</th>
+                <td class="cell-good" data-i18n="s7.r3.a">Zero telemetria, 100% offline</td>
+                <td class="cell-muted" data-i18n="s7.r3.b">Comum em versões gratuitas</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="s7.r4.k">Teclas simultâneas + Gantt</th>
+                <td class="cell-good" data-i18n="s7.r4.a">Sim — Scan Codes + Timeline QPainter</td>
+                <td class="cell-muted" data-i18n="s7.r4.b">Geralmente lista sequencial linear</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="s7.r5.k">Instalador + Portátil</th>
+                <td class="cell-good" data-i18n="s7.r5.a">Ambos + SHA-256 + WinGet</td>
+                <td class="cell-muted" data-i18n="s7.r5.b">Apenas instalador bundled</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="s7.r6.k">Safety Release / Foco Seguro</th>
+                <td class="cell-good" data-i18n="s7.r6.a">Integrado com pausa automática</td>
+                <td class="cell-muted" data-i18n="s7.r6.b">Raro ou sem soltar teclas presas</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="s7.r7.k">Idioma PT-BR / EN-US</th>
+                <td class="cell-good" data-i18n="s7.r7.a">Sim — troca em runtime</td>
+                <td class="cell-muted" data-i18n="s7.r7.b">Geralmente apenas inglês</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. Benchmarks Reais -->
+    <section id="benchmarks" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow" data-i18n="s8.eyebrow">Benchmarks Reais</span>
+          <h2 data-i18n="s8.title">Medições offline e reproduzíveis</h2>
+          <p data-i18n="s8.desc">Os números abaixo são preenchidos a partir da suíte scripts/benchmark.py (sem SendInput real, usando NullInputBackend e kernel32.GetProcessTimes). Execute localmente para conferir no seu hardware.</p>
+        </div>
+
+        <div class="bench-grid">
+          <article class="bench-card">
+            <div class="bench-label" data-i18n="s8.b1.label">HighResolutionTimer (kernel 0.0) p99</div>
+            <div id="bench-timer-kernel-p99" class="bench-value">0.62 ms</div>
+            <div class="bench-sub" data-i18n="s8.b1.sub">Overshoot em intervalo de 10 ms</div>
+          </article>
+          <article class="bench-card">
+            <div class="bench-label" data-i18n="s8.b2.label">HighResolutionTimer (híbrido 3 ms) p99</div>
+            <div id="bench-timer-hybrid-p99" class="bench-value">0.00 ms</div>
+            <div class="bench-sub" data-i18n="s8.b2.sub">Overshoot em intervalo de 10 ms</div>
+          </article>
+          <article class="bench-card">
+            <div class="bench-label" data-i18n="s8.b3.label">Auto Clicker 10 ms — CPS efetivo</div>
+            <div id="bench-autoclicker-cps" class="bench-value">98.3 CPS</div>
+            <div class="bench-sub" data-i18n="s8.b3.sub">Mock backend offline (batch)</div>
+          </article>
+          <article class="bench-card">
+            <div class="bench-label" data-i18n="s8.b4.label">Auto Clicker 10 ms — CPU%</div>
+            <div id="bench-autoclicker-cpu" class="bench-value">0.00 %</div>
+            <div class="bench-sub" data-i18n="s8.b4.sub">Processo (1 core / GetProcessTimes)</div>
+          </article>
+          <article class="bench-card">
+            <div class="bench-label" data-i18n="s8.b5.label">Escala 10.000 eventos — build_schedule</div>
+            <div id="bench-scale-10k-schedule" class="bench-value">17.63 ms</div>
+            <div class="bench-sub" data-i18n="s8.b5.sub">Latência de agendamento determinístico</div>
+          </article>
+          <article class="bench-card">
+            <div class="bench-label" data-i18n="s8.b6.label">Escala 10.000 eventos — Timeline UI</div>
+            <div id="bench-scale-10k-ui" class="bench-value">10.37 ms</div>
+            <div class="bench-sub" data-i18n="s8.b6.sub">set_items + repaint (offscreen)</div>
+          </article>
+        </div>
+
+        <pre class="code-block"><code>.\.venv\Scripts\python.exe scripts\benchmark.py</code></pre>
+        <p class="release-note" data-i18n="s8.note">Valores marcados como — aguardam a publicação da execução completa (sem --quick) da release v3.4.0.</p>
+        <p><a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/scripts/benchmark.py" data-i18n="s8.link">Ver scripts/benchmark.py no GitHub</a></p>
+      </div>
+    </section>
+
+    <!-- 9. Galeria de Screenshots / GIFs -->
+    <section id="gallery" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow" data-i18n="s9.eyebrow">Galeria</span>
+          <h2 data-i18n="s9.title">Prévia da interface</h2>
+          <p data-i18n="s9.desc">Mockups vetoriais leves na paleta Grafite Escuro prontos para substituição por capturas reais em 1280×720.</p>
+        </div>
+
+        <div class="gallery-grid">
+          <figure class="gallery-card">
+            <img src="./assets/shot-timeline.svg" alt="Mockup da Timeline Visual em Gantt do Macker com barras simultâneas e snap de 10 ms" data-i18n-alt="s5.shot.timeline.alt" width="1280" height="720" loading="lazy">
+            <figcaption data-i18n="s9.c1">Timeline Visual em Gantt (3.1): raias por tecla, sub-faixas sobrepostas e MouseEvent somente leitura.</figcaption>
+          </figure>
+          <figure class="gallery-card">
+            <img src="./assets/shot-themes.svg" alt="Mockup do Editor de Temas Personalizados do Macker com validação WCAG 2.1" data-i18n-alt="s5.shot.themes.alt" width="1280" height="720" loading="lazy">
+            <figcaption data-i18n="s9.c2">Editor de Temas (3.14): 8 temas nativos, cálculo WCAG 2.1 e exportação JSON validada.</figcaption>
+          </figure>
+          <figure class="gallery-card">
+            <img src="./assets/shot-pip.svg" alt="Mockup do painel flutuante PiP, Paleta Ctrl+K e Perfis do Macker" data-i18n-alt="s6.shot.pip.alt" width="1280" height="720" loading="lazy">
+            <figcaption data-i18n="s9.c3">PiP Always-on-Top, Paleta Ctrl+K e Perfis por aplicativo.</figcaption>
+          </figure>
+        </div>
+
+        <p class="release-note"><a href="./MEDIA_CAPTURE_GUIDE.md" data-i18n="s9.guide">Ver guia de captura de screenshots e GIFs (1280×720)</a></p>
+      </div>
+    </section>
+
+    <!-- 10. Transparência 100% IA & GPL-3.0 -->
+    <section id="transparency" class="section section-alt">
+      <div class="container">
+        <div class="notice-card">
+          <span class="eyebrow" data-i18n="s10.eyebrow">Transparência &amp; Licença</span>
+          <h2 data-i18n="s10.title">100% desenvolvido com IA, auditado e aberto</h2>
+          <p data-i18n="s10.body">Este projeto foi escrito 100% com IA sob direção arquitetural humana, acompanhado de auditoria técnica independente, suíte automatizada de testes (pytest), checagem estática (ruff + mypy), integração contínua no GitHub Actions e código-fonte totalmente aberto sob a licença GPL-3.0.</p>
+          <p data-i18n="s10.sha">Verifique sempre o hash SHA-256 do instalador ou pacote portátil baixado:</p>
+          <pre class="code-block"><code>Get-FileHash -Algorithm SHA256 .\Macker-Setup-v3.4.0-win64.exe</code></pre>
+          <div class="links-inline">
+            <a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/LICENSE" data-i18n="s10.link.license">Licença GPL-3.0</a>
+            <a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/THIRD_PARTY_NOTICES.txt" data-i18n="s10.link.notices">Avisos de Terceiros</a>
+            <a href="https://github.com/brunogmanhaes-cell/Macker/releases/latest" data-i18n="s10.link.releases">Releases &amp; SHA-256</a>
+            <a href="https://github.com/brunogmanhaes-cell/Macker" data-i18n="s10.link.repo">Código-fonte no GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span data-i18n="footer.copy">Macker — Projeto open source sob licença GPL-3.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/brunogmanhaes-cell/Macker">GitHub</a>
+        <a href="https://github.com/brunogmanhaes-cell/Macker/releases/latest">Releases</a>
+        <a href="https://github.com/brunogmanhaes-cell/Macker/blob/main/LICENSE">GPL-3.0</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

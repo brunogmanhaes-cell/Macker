@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -72,6 +73,7 @@ from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
 from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, make_icon
+from macker.ui.timeline_canvas import TimelineCanvasWidget
 from macker.ui.timeline_model import TimelineBarDelegate, TimelineTableModel
 
 
@@ -294,6 +296,8 @@ class MacroTab(QWidget):
     move_macro_category_requested = Signal(str)
     create_category_requested = Signal()
     cards_collapsed_changed = Signal(bool)
+    timeline_view_mode_changed = Signal(str)
+    timeline_snap_changed = Signal(int)
     filters_changed = Signal()
     document_changed = Signal()
     status_hint = Signal(str)
@@ -775,6 +779,34 @@ class MacroTab(QWidget):
         self._cb_keyboard_only.setMinimumHeight(22)
         self._cb_keyboard_only.stateChanged.connect(self._on_keyboard_only_toggled)
 
+        # Toggle compacto Tabela | Timeline (v3.4.0 - 3.1)
+        view_box = QWidget()
+        vb_lay = QHBoxLayout(view_box)
+        vb_lay.setContentsMargins(0, 0, 0, 0)
+        vb_lay.setSpacing(2)
+        self._view_table_btn = QPushButton(tr("timeline_canvas.view_table"))
+        self._view_table_btn.setObjectName("pipSwitchBtn")
+        self._view_table_btn.setCheckable(True)
+        self._view_table_btn.setChecked(True)
+        self._view_table_btn.setProperty("active", "true")
+        self._view_table_btn.setMinimumHeight(26)
+        self._view_table_btn.setToolTip(tr("timeline_canvas.view_toggle_tooltip"))
+        self._view_table_btn.clicked.connect(
+            lambda: self.set_timeline_view_mode("table", emit=True)
+        )
+        self._view_timeline_btn = QPushButton(tr("timeline_canvas.view_timeline"))
+        self._view_timeline_btn.setObjectName("pipSwitchBtn")
+        self._view_timeline_btn.setCheckable(True)
+        self._view_timeline_btn.setChecked(False)
+        self._view_timeline_btn.setProperty("active", "false")
+        self._view_timeline_btn.setMinimumHeight(26)
+        self._view_timeline_btn.setToolTip(tr("timeline_canvas.view_toggle_tooltip"))
+        self._view_timeline_btn.clicked.connect(
+            lambda: self.set_timeline_view_mode("timeline", emit=True)
+        )
+        vb_lay.addWidget(self._view_table_btn)
+        vb_lay.addWidget(self._view_timeline_btn)
+
         for btn in (
             self._add_key_btn,
             self._edit_key_btn,
@@ -794,6 +826,7 @@ class MacroTab(QWidget):
 
         self._toolbar_host.addWidget(self._search_edit)
         self._toolbar_host.addWidget(self._cb_keyboard_only)
+        self._toolbar_host.addWidget(view_box)
         tl_layout.addWidget(self._toolbar_host)
 
         self._model = TimelineTableModel(theme=theme, parent=self)
@@ -820,9 +853,64 @@ class MacroTab(QWidget):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
 
-        self._table.selectionModel().selectionChanged.connect(self._update_edit_buttons)
+        self._table.selectionModel().selectionChanged.connect(
+            self._on_table_selection_changed
+        )
         self._table.doubleClicked.connect(self._on_row_double_clicked)
-        tl_layout.addWidget(self._table, 1)
+
+        # Página 1: Timeline Visual (Piano Roll / Gantt em QPainter puro)
+        self._timeline_page = QWidget()
+        tp_lay = QVBoxLayout(self._timeline_page)
+        tp_lay.setContentsMargins(0, 0, 0, 0)
+        tp_lay.setSpacing(6)
+
+        tp_bar = QHBoxLayout()
+        tp_bar.setContentsMargins(0, 0, 0, 0)
+        tp_bar.setSpacing(6)
+        self._tl_zoom_out_btn = QPushButton("-")
+        self._tl_zoom_out_btn.setObjectName("iconToolBtn")
+        self._tl_zoom_out_btn.setFixedWidth(28)
+        self._tl_zoom_out_btn.setToolTip(tr("timeline_canvas.zoom_out_tooltip"))
+        self._tl_zoom_in_btn = QPushButton("+")
+        self._tl_zoom_in_btn.setObjectName("iconToolBtn")
+        self._tl_zoom_in_btn.setFixedWidth(28)
+        self._tl_zoom_in_btn.setToolTip(tr("timeline_canvas.zoom_in_tooltip"))
+        self._tl_zoom_fit_btn = QPushButton(tr("timeline_canvas.zoom_fit"))
+        self._tl_zoom_fit_btn.setObjectName("ghostBtn")
+        self._tl_snap_cb = QCheckBox(tr("timeline_canvas.snap_label"))
+        self._tl_snap_cb.setChecked(True)
+        self._tl_snap_cb.setToolTip(tr("timeline_canvas.snap_tooltip"))
+        tp_bar.addWidget(self._tl_zoom_out_btn)
+        tp_bar.addWidget(self._tl_zoom_in_btn)
+        tp_bar.addWidget(self._tl_zoom_fit_btn)
+        tp_bar.addWidget(self._tl_snap_cb)
+        tp_bar.addStretch(1)
+        tp_lay.addLayout(tp_bar)
+
+        self._timeline_canvas = TimelineCanvasWidget(theme=theme, parent=self._timeline_page)
+        self._timeline_canvas.setMinimumHeight(180)
+        self._tl_zoom_out_btn.clicked.connect(self._timeline_canvas.zoom_out)
+        self._tl_zoom_in_btn.clicked.connect(self._timeline_canvas.zoom_in)
+        self._tl_zoom_fit_btn.clicked.connect(self._timeline_canvas.zoom_to_fit)
+        self._tl_snap_cb.toggled.connect(self._on_timeline_snap_toggled)
+        self._timeline_canvas.selection_changed.connect(
+            self._on_canvas_selection_changed
+        )
+        self._timeline_canvas.timing_committed.connect(
+            self._on_canvas_timing_committed
+        )
+        self._timeline_canvas.action_activated.connect(
+            self._on_canvas_action_activated
+        )
+        self._timeline_canvas.read_only_hint.connect(self.status_hint.emit)
+        self._timeline_canvas.delete_requested.connect(self._on_delete_selected)
+        tp_lay.addWidget(self._timeline_canvas, 1)
+
+        self._timeline_stack = QStackedWidget()
+        self._timeline_stack.addWidget(self._table)
+        self._timeline_stack.addWidget(self._timeline_page)
+        self._syncing_selection = False
+        tl_layout.addWidget(self._timeline_stack, 1)
 
         self._summary_label = QLabel("Teclado: 0  •  Mouse: 0  •  Duração: 0 ms")
         self._summary_label.setObjectName("mutedLabel")
@@ -927,6 +1015,7 @@ class MacroTab(QWidget):
         fg = t["text"]
         self._model.set_theme(theme)
         self._bar_delegate.set_theme(theme)
+        self._timeline_canvas.set_theme(theme)
 
         self._duplicate_macro_btn.setIcon(make_icon("copy", fg, 14))
         self._rename_macro_btn.setIcon(make_icon("edit", fg, 14))
@@ -1272,6 +1361,15 @@ class MacroTab(QWidget):
         self._act_new_cat.setText(tr("library.action_new_category"))
         self._refresh_humanization_label()
         self._model.retranslate_ui()
+        self._view_table_btn.setText(tr("timeline_canvas.view_table"))
+        self._view_timeline_btn.setText(tr("timeline_canvas.view_timeline"))
+        self._view_table_btn.setToolTip(tr("timeline_canvas.view_toggle_tooltip"))
+        self._view_timeline_btn.setToolTip(tr("timeline_canvas.view_toggle_tooltip"))
+        self._tl_zoom_out_btn.setToolTip(tr("timeline_canvas.zoom_out_tooltip"))
+        self._tl_zoom_in_btn.setToolTip(tr("timeline_canvas.zoom_in_tooltip"))
+        self._tl_zoom_fit_btn.setText(tr("timeline_canvas.zoom_fit"))
+        self._tl_snap_cb.setText(tr("timeline_canvas.snap_label"))
+        self._tl_snap_cb.setToolTip(tr("timeline_canvas.snap_tooltip"))
         self._refresh_action_buttons()
         if not self._recording:
             self.refresh_timeline()
@@ -1441,7 +1539,87 @@ class MacroTab(QWidget):
         self._repeat_spin.setEnabled(not busy and not self._infinity_btn.isChecked())
         self._refresh_action_buttons()
         self._update_edit_buttons()
+        self._timeline_canvas.set_busy(busy)
         self._sync_flow_containers()
+
+    def set_timeline_view_mode(self, mode: str, *, emit: bool = False) -> None:
+        is_tl = mode == "timeline"
+        self._timeline_stack.setCurrentIndex(1 if is_tl else 0)
+        self._view_table_btn.setChecked(not is_tl)
+        self._view_timeline_btn.setChecked(is_tl)
+        self._view_table_btn.setProperty("active", "false" if is_tl else "true")
+        self._view_timeline_btn.setProperty("active", "true" if is_tl else "false")
+        _repolish(self._view_table_btn)
+        _repolish(self._view_timeline_btn)
+        if emit:
+            self.timeline_view_mode_changed.emit("timeline" if is_tl else "table")
+
+    def get_timeline_view_mode(self) -> str:
+        return "timeline" if self._timeline_stack.currentIndex() == 1 else "table"
+
+    def set_timeline_snap_ms(self, snap_ms: int) -> None:
+        val = max(0, int(snap_ms))
+        self._tl_snap_cb.blockSignals(True)
+        self._tl_snap_cb.setChecked(val > 0)
+        self._tl_snap_cb.blockSignals(False)
+        self._timeline_canvas.set_snap_ms(val)
+
+    def _on_timeline_snap_toggled(self, checked: bool) -> None:
+        snap = 10 if checked else 0
+        self._timeline_canvas.set_snap_ms(snap)
+        self.timeline_snap_changed.emit(snap)
+
+    def _on_table_selection_changed(self) -> None:
+        if not self._syncing_selection:
+            self._syncing_selection = True
+            try:
+                ids = [item.item_id for item in self._selected_items()]
+                self._timeline_canvas.set_selected_ids(ids, emit=False)
+            finally:
+                self._syncing_selection = False
+        self._update_edit_buttons()
+
+    def _on_canvas_selection_changed(self, item_ids: list) -> None:
+        if not self._syncing_selection:
+            self._syncing_selection = True
+            try:
+                sel = self._table.selectionModel()
+                if sel is not None:
+                    sel.clearSelection()
+                    for raw_id in item_ids:
+                        row = self._model.find_row_by_id(str(raw_id))
+                        if row is not None:
+                            idx = self._model.index(row, 0)
+                            sel.select(
+                                idx,
+                                QItemSelectionModel.SelectionFlag.Select
+                                | QItemSelectionModel.SelectionFlag.Rows,
+                            )
+            finally:
+                self._syncing_selection = False
+        self._update_edit_buttons()
+
+    def _on_canvas_timing_committed(
+        self, action_id: str, start_ms: int, duration_ms: int
+    ) -> None:
+        if self._is_busy:
+            return
+        try:
+            self._editor.update_timing(
+                action_id, start_ms=start_ms, duration_ms=duration_ms
+            )
+        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline(select_item_id=action_id)
+        self.document_changed.emit()
+
+    def _on_canvas_action_activated(self, action_id: str) -> None:
+        if self._is_busy:
+            return
+        row = self._model.find_row_by_id(action_id)
+        if row is not None:
+            self._on_row_double_clicked(self._model.index(row, 0))
 
     def update_live_snapshot(
         self, snapshot: LiveRecordingSnapshot, *, appending: bool = False
@@ -1450,6 +1628,10 @@ class MacroTab(QWidget):
         self._model.set_live_snapshot(
             snapshot, keyboard_only=self._cb_keyboard_only.isChecked()
         )
+        if self._timeline_stack.currentIndex() == 1:
+            self._timeline_canvas.set_live_snapshot(
+                snapshot, keyboard_only=self._cb_keyboard_only.isChecked()
+            )
         if self._model.rowCount() > 0:
             self._table.scrollToBottom()
 
@@ -1466,7 +1648,9 @@ class MacroTab(QWidget):
             search_query=self._search_edit.text(),
         )
         doc = self._editor.document
-        self._model.set_items(items, total_duration_ms=max(1, doc.total_duration_ms))
+        total_ms = max(1, doc.total_duration_ms)
+        self._model.set_items(items, total_duration_ms=total_ms)
+        self._timeline_canvas.set_items(items, total_duration_ms=total_ms)
 
         filter_suffix = (
             f"  •  Exibindo: {len(items)}" if self._search_edit.text().strip() else ""
@@ -1497,6 +1681,7 @@ class MacroTab(QWidget):
                 )
                 self._table.setCurrentIndex(idx)
                 self._table.scrollTo(idx)
+            self._timeline_canvas.set_selected_ids([select_item_id], emit=False)
 
         self._update_edit_buttons()
 

@@ -38,20 +38,26 @@
   - ***Stop on User Movement*:** opção configurável para **parar** ou **pausar** automaticamente (com Safety Release imediato) ao detectar movimento físico do mouse ou tecla do usuário durante reprodução/Auto Clicker.
   - **Guia rápido de 3 passos** no primeiro uso (reabrível em **Configurações → Guia rápido**) e **verificador de atualizações integrado** com validação obrigatória de SHA-256 (stdlib Python pura, sem `Qt6Network.dll`).
   - **Multi-idioma (`PT-BR` / `EN-US`)**, **Biblioteca Profissional** (subpastas/categorias, favoritos `★`, tags fora de `macros/` e busca instantânea), **Perfis por Jogo/Aplicativo** (troca atômica pelo cabeçalho ou PiP) e **Paleta de Comandos (`Ctrl+K`)**.
-  - **8 temas visuais de alto contraste** (**Grafite Escuro**, **Claro**, **Meia-Noite**, **Ametista**, **Esmeralda**, **Rosé Pine**, **Obsidiana Âmbar** e **Nord Ártico**) com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
+  - **Editor Visual em Timeline (*Piano Roll* / Gantt em `QPainter`)** com zoom, Snap `10 ms`, 1 `Undo` por arrasto e `MouseEvent` somente leitura, mais **Editor de Temas Personalizados** com validação de contraste WCAG 2.1 e Exportar/Importar `.json`.
+  - **8 temas visuais nativos de alto contraste** (**Grafite Escuro**, **Claro**, **Meia-Noite**, **Ametista**, **Esmeralda**, **Rosé Pine**, **Obsidiana Âmbar** e **Nord Ártico**) + temas personalizados ilimitados, com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
 
 ---
 
 ## Instalação no Windows (Recomendado)
 
-Baixe a versão mais recente na [página de Releases](https://github.com/brunogmanhaes-cell/Macker/releases/latest):
+Baixe a versão mais recente na [página de Releases](https://github.com/brunogmanhaes-cell/Macker/releases/latest) ou acesse a **[Landing Page Oficial](https://brunogmanhaes-cell.github.io/Macker/)**:
 
-1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.3.0-win64.exe` (+ `.sha256`)
+0. **Via `winget` (após aprovação em `microsoft/winget-pkgs`):**
+   ```powershell
+   winget install Macker.Macker
+   ```
+
+1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.4.0-win64.exe` (+ `.sha256`)
    - Instala por usuário sem exigir senha de Administrador (`%LOCALAPPDATA%\Programs\Macker`), com opção no assistente para instalar para todos os usuários (`C:\Program Files\Macker`).
    - Abertura rápida (`--onedir` interno), atalhos no Menu Iniciar/Área de Trabalho, associação de duplo clique para `.macker` e menu de contexto *"Abrir com Macker"* em `.json` (sem alterar seu editor padrão).
    - **Onde ficam suas macros (Modo Instalado):** `%APPDATA%\Macker\macros\` (acessível pelo botão *"Abrir pasta"* nas abas **Macro** e **Configurações**), preservadas em atualizações, elevações UAC e desinstalações.
 
-2. **Versão Portátil:** `Macker-Portable-v3.3.0-win64.zip` (+ `.sha256`)
+2. **Versão Portátil:** `Macker-Portable-v3.4.0-win64.zip` (+ `.sha256`)
    - Não requer instalação. Descompacte em qualquer pasta ou pendrive e execute `Macker.exe`.
    - Com `portable.flag` presente, suas macros (`macros\`), configurações e logs (`data\`) ficam 100% autocontidos na própria pasta portátil.
 
@@ -78,6 +84,24 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m macker.main
 ```
 
+## Benchmarks Reais (Offline & Reproduzíveis)
+
+Reproduza localmente com `.\.venv\Scripts\python.exe scripts\benchmark.py` (`NullInputBackend`, zero `SendInput` real):
+
+- **OS:** Windows 11 (`10.0.26300`) — AMD64 (12 cores) — Python 3.15.0
+
+| Cenário | Modo | Métrica | Valor |
+| :--- | :--- | :--- | ---: |
+| Timer 10 ms | `spin_window_s=0.0` (kernel econômico) | jitter p50 / p95 / p99 | **0.32 / 0.56 / 0.62 ms** |
+| Timer 10 ms | `spin_window_s=0.003` (híbrido sub-ms) | jitter p50 / p95 / p99 | **0.00 / 0.00 / 0.00 ms** |
+| Auto Clicker 10 ms | `click_hold_ms=0` (batch) | CPS efetivo (100 cliques) | **98.3 CPS** (0.00% CPU) |
+| Auto Clicker 10 ms | `click_hold_ms=10` | CPS efetivo (100 cliques) | **87.8 CPS** (0.00% CPU) |
+| Escala (10.000 eventos) | `build_schedule()` | latência | **17.63 ms** |
+| Escala (10.000 eventos) | `TimelineTableModel.set_items` | latência | **0.05 ms** |
+| Escala (10.000 eventos) | `TimelineCanvasWidget.set_items + repaint` | latência | **10.37 ms** |
+
+---
+
 ## Rodar Testes
 
 ```powershell
@@ -90,10 +114,10 @@ python -m venv .venv
 # Release completa: Instalador Inno Setup + ZIP Portátil (+ .sha256)
 .\build_exe.ps1 -ReleaseAll
 
-# Apenas Instalador (dist\Macker-Setup-v3.2.0-win64.exe)
+# Apenas Instalador (dist\Macker-Setup-v3.4.0-win64.exe)
 .\build_exe.ps1 -Installer
 
-# Apenas Portátil autocontido (dist\Macker-Portable-v3.2.0-win64.zip)
+# Apenas Portátil autocontido (dist\Macker-Portable-v3.4.0-win64.zip)
 .\build_exe.ps1 -Portable
 
 # Build local rápido em app\Macker.exe preservando app\macros\

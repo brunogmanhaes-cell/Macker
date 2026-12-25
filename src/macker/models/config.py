@@ -10,6 +10,10 @@ from typing import Any, Literal
 
 from macker.core.i18n import LanguageCode, normalize_language, tr
 
+from .custom_theme import (
+    CustomThemeSpec,
+    is_valid_custom_theme_id,
+)
 from .events import CaptureFilters
 from .key_names import (
     ALT_VKS,
@@ -54,6 +58,8 @@ VALID_THEMES: tuple[ThemeMode, ...] = (
     "nord",
 )
 PipMode = Literal["macro", "autoclicker"]
+TimelineViewMode = Literal["table", "timeline"]
+VALID_TIMELINE_VIEW_MODES: tuple[TimelineViewMode, ...] = ("table", "timeline")
 
 DEFAULT_PROFILE_ID = "default"
 MIN_AUTOCLICKER_INTERVAL_MS = 10
@@ -539,7 +545,11 @@ class AppProfile:
         self.macro_category = str(self.macro_category or "").strip().replace("\\", "/").strip("/")
         self.default_macro_path = str(self.default_macro_path or "").strip()
         self.autoclicker_preset = str(self.autoclicker_preset or "").strip()
-        if self.theme is not None and self.theme not in VALID_THEMES:
+        if (
+            self.theme is not None
+            and self.theme not in VALID_THEMES
+            and not is_valid_custom_theme_id(self.theme)
+        ):
             self.theme = None
 
     @classmethod
@@ -573,7 +583,11 @@ class AppProfile:
         tw = TargetWindowConfig.from_dict(data.get("target_window"))
         tw.hwnd = 0
         raw_theme = data.get("theme")
-        theme: ThemeMode | None = raw_theme if raw_theme in VALID_THEMES else None
+        theme: ThemeMode | None = (
+            raw_theme
+            if (raw_theme in VALID_THEMES or is_valid_custom_theme_id(raw_theme))
+            else None
+        )
         raw_hk = data.get("hotkeys_override")
         hk_override = (
             HotkeyConfig.from_dict(raw_hk) if isinstance(raw_hk, dict) else None
@@ -625,10 +639,26 @@ class AppConfig:
     user_move_threshold_px: int = 40
     profiles: list[AppProfile] = field(default_factory=lambda: [AppProfile.create_default()])
     active_profile_id: str = DEFAULT_PROFILE_ID
+    custom_themes: list[CustomThemeSpec] = field(default_factory=list)
+    timeline_view_mode: TimelineViewMode = "table"
+    timeline_snap_ms: int = 10
 
     def __post_init__(self) -> None:
-        if self.theme not in VALID_THEMES:
+        dedup_themes: list[CustomThemeSpec] = []
+        seen_theme_ids: set[str] = set()
+        for ct in self.custom_themes:
+            if not isinstance(ct, CustomThemeSpec):
+                continue
+            if ct.id in seen_theme_ids or not is_valid_custom_theme_id(ct.id):
+                continue
+            seen_theme_ids.add(ct.id)
+            dedup_themes.append(ct)
+        self.custom_themes = dedup_themes
+        if self.theme not in VALID_THEMES and self.theme not in seen_theme_ids:
             self.theme = "dark"
+        if self.timeline_view_mode not in VALID_TIMELINE_VIEW_MODES:
+            self.timeline_view_mode = "table"
+        self.timeline_snap_ms = _safe_int(self.timeline_snap_ms, 10, 0, 1000)
         self.language = normalize_language(self.language)
         if self.pip_last_mode not in ("macro", "autoclicker"):
             self.pip_last_mode = "macro"
@@ -731,6 +761,9 @@ class AppConfig:
             "user_move_threshold_px": int(self.user_move_threshold_px),
             "profiles": [p.to_dict() for p in self.profiles],
             "active_profile_id": self.active_profile_id,
+            "custom_themes": [ct.to_dict() for ct in self.custom_themes],
+            "timeline_view_mode": self.timeline_view_mode,
+            "timeline_snap_ms": int(self.timeline_snap_ms),
         }
 
     @classmethod
@@ -800,9 +833,37 @@ class AppConfig:
             profiles = [AppProfile.create_default()]
         raw_active_profile = str(data.get("active_profile_id") or DEFAULT_PROFILE_ID).strip()
 
+        raw_custom_themes = data.get("custom_themes")
+        custom_themes: list[CustomThemeSpec] = []
+        seen_ct_ids: set[str] = set()
+        if isinstance(raw_custom_themes, list):
+            for item in raw_custom_themes:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    ct = CustomThemeSpec.from_dict(item)
+                except (ValueError, TypeError, KeyError) as exc:
+                    _logger.warning("Descartando tema customizado inválido: %s", exc)
+                    continue
+                if ct.id in seen_ct_ids:
+                    continue
+                seen_ct_ids.add(ct.id)
+                custom_themes.append(ct)
+
+        raw_theme = data.get("theme", "dark")
+        theme_val: Any = (
+            raw_theme
+            if (raw_theme in VALID_THEMES or raw_theme in seen_ct_ids)
+            else "dark"
+        )
+        raw_view_mode = str(data.get("timeline_view_mode") or "table")
+        view_mode: TimelineViewMode = (
+            raw_view_mode if raw_view_mode in VALID_TIMELINE_VIEW_MODES else "table"  # type: ignore[assignment]
+        )
+
         return cls(
             config_version=_safe_int(data.get("config_version", 2), 2, 1, 100),
-            theme=data.get("theme", "dark"),
+            theme=theme_val,
             language=normalize_language(data.get("language", "pt_BR")),
             hotkeys=HotkeyConfig.from_dict(data.get("hotkeys")),
             capture_filters=CaptureFilters.from_dict(data.get("capture_filters")),
@@ -852,4 +913,7 @@ class AppConfig:
             ),
             profiles=profiles,
             active_profile_id=raw_active_profile,
+            custom_themes=custom_themes,
+            timeline_view_mode=view_mode,
+            timeline_snap_ms=_safe_int(data.get("timeline_snap_ms", 10), 10, 0, 1000),
         )

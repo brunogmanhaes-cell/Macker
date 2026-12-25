@@ -329,17 +329,52 @@ THEMES: dict[ThemeName, ThemeSpec] = {
 DARK_TOKENS: dict[str, str] = THEMES["dark"].tokens
 LIGHT_TOKENS: dict[str, str] = THEMES["light"].tokens
 
+_CUSTOM_THEMES: dict[str, ThemeSpec] = {}
 _QSS_ICON_CACHE: dict[tuple[str, str, str], str] = {}
+
+
+def register_custom_themes(specs: object) -> None:
+    """Registra temas personalizados sem mutar VALID_THEMES nem THEMES."""
+    from collections.abc import Iterable
+
+    from macker.models.custom_theme import CustomThemeSpec
+
+    _CUSTOM_THEMES.clear()
+    if not isinstance(specs, Iterable):
+        return
+    for spec in specs:
+        if isinstance(spec, CustomThemeSpec):
+            _CUSTOM_THEMES[spec.id] = ThemeSpec(
+                id=spec.id,  # type: ignore[arg-type]
+                label=spec.name,
+                is_dark=spec.is_dark,
+                tokens=dict(spec.tokens),
+            )
+
+
+def clear_custom_themes() -> None:
+    _CUSTOM_THEMES.clear()
+
+
+def get_custom_themes() -> list[ThemeSpec]:
+    return list(_CUSTOM_THEMES.values())
 
 
 def normalize_theme(theme: str | None) -> ThemeName:
     if theme in VALID_THEMES:
         return theme  # type: ignore[return-value]
+    if isinstance(theme, str) and theme in _CUSTOM_THEMES:
+        return theme  # type: ignore[return-value]
     return "dark"
 
 
 def get_theme_spec(theme: str | None) -> ThemeSpec:
-    return THEMES[normalize_theme(theme)]
+    norm = normalize_theme(theme)
+    if norm in THEMES:
+        return THEMES[norm]
+    if norm in _CUSTOM_THEMES:
+        return _CUSTOM_THEMES[norm]
+    return THEMES["dark"]
 
 
 def get_tokens(theme: str | None) -> dict[str, str]:
@@ -350,8 +385,11 @@ def is_dark_theme(theme: str | None) -> bool:
     return get_theme_spec(theme).is_dark
 
 
-def list_themes() -> list[ThemeSpec]:
-    return [THEMES[t] for t in VALID_THEMES]
+def list_themes(*, include_custom: bool = True) -> list[ThemeSpec]:
+    base = [THEMES[t] for t in VALID_THEMES]
+    if include_custom and _CUSTOM_THEMES:
+        return [*base, *_CUSTOM_THEMES.values()]
+    return base
 
 
 def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
@@ -381,7 +419,11 @@ def _ensure_qss_indicator_icons(theme: str | None) -> dict[str, str]:
         ("chevron_up_disabled", t["text_disabled"]),
     )
     paths: dict[str, str] = {}
+    import re as _re
+
     for kind, color in specs:
+        if not isinstance(color, str) or not _re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+            continue
         key = (cache_root_key, kind, color)
         cached = _QSS_ICON_CACHE.get(key)
         if cached and Path(cached).exists():
@@ -1117,14 +1159,16 @@ QPushButton#pipIconBtn:hover {{
 
 
 def resolve_asset_path(relative: str) -> Path | None:
-    """Resolve caminho de assets tanto em desenvolvimento quanto empacotado via PyInstaller."""
+    """Resolve caminho de assets em dev, PyInstaller (_MEIPASS/onedir) e Nuitka (onefile)."""
     candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidates.append(Path(meipass) / relative)
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) or ("__compiled__" in globals()):
         candidates.append(Path(sys.executable).resolve().parent / relative)
-    candidates.append(Path(__file__).resolve().parents[3] / relative)
+    here = Path(__file__).resolve()
+    candidates.append(here.parents[2] / relative)  # Nuitka --onefile / --standalone
+    candidates.append(here.parents[3] / relative)  # Repo dev (src/macker/ui/theme.py)
     candidates.append(Path.cwd() / relative)
 
     for path in candidates:

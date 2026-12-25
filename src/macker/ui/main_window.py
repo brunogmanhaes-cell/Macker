@@ -99,6 +99,7 @@ from macker.models import (
     AppConfig,
     AppProfile,
     AutoClickerConfig,
+    CustomThemeSpec,
     HotkeyConfig,
     MacroDocument,
     PipMode,
@@ -138,7 +139,9 @@ from macker.ui.theme import (
     load_app_icon,
     make_icon,
     normalize_theme,
+    register_custom_themes,
 )
+from macker.ui.theme_editor_dialog import ThemeEditorDialog
 
 _logger = logging.getLogger(__name__)
 
@@ -195,6 +198,7 @@ class MainWindow(QMainWindow):
         self._on_reacquire_single_instance = on_reacquire_single_instance
         self._config: AppConfig = load_config()
         set_language(self._config.language)
+        register_custom_themes(self._config.custom_themes)
         self._theme: ThemeName = normalize_theme(self._config.theme)
         self._current_macro_path: Path | None = None
         self._macros_dir: Path | None = None
@@ -655,6 +659,10 @@ class MainWindow(QMainWindow):
             self._on_create_library_category
         )
         self._macro_tab.cards_collapsed_changed.connect(self._on_cards_collapsed_changed)
+        self._macro_tab.timeline_view_mode_changed.connect(
+            self._on_timeline_view_mode_changed
+        )
+        self._macro_tab.timeline_snap_changed.connect(self._on_timeline_snap_changed)
         self._macro_tab.filters_changed.connect(self._schedule_config_save)
         self._macro_tab.document_changed.connect(self._on_document_changed)
         self._macro_tab.status_hint.connect(
@@ -670,6 +678,7 @@ class MainWindow(QMainWindow):
         # SettingsTab
         self._settings_tab.hotkeys_changed.connect(self._on_hotkeys_changed)
         self._settings_tab.theme_changed.connect(self._on_theme_changed)
+        self._settings_tab.theme_editor_requested.connect(self.open_theme_editor)
         self._settings_tab.language_changed.connect(self._on_language_changed)
         self._settings_tab.profile_selected.connect(self._on_profile_selected)
         self._settings_tab.profile_create_requested.connect(self._on_create_profile)
@@ -908,6 +917,10 @@ class MainWindow(QMainWindow):
         self._macro_tab.set_cards_collapsed(
             self._config.macro_cards_collapsed, emit=False
         )
+        self._macro_tab.set_timeline_view_mode(
+            self._config.timeline_view_mode, emit=False
+        )
+        self._macro_tab.set_timeline_snap_ms(self._config.timeline_snap_ms)
         self._macro_tab.set_hotkey_labels(self._config.hotkeys)
 
         self._clicker_tab.set_config(self._config.autoclicker)
@@ -931,6 +944,57 @@ class MainWindow(QMainWindow):
     def _on_cards_collapsed_changed(self, collapsed: bool) -> None:
         self._config.macro_cards_collapsed = bool(collapsed)
         self._schedule_config_save()
+
+    def _on_timeline_view_mode_changed(self, mode: str) -> None:
+        self._config.timeline_view_mode = "timeline" if mode == "timeline" else "table"
+        self._schedule_config_save()
+
+    def _on_timeline_snap_changed(self, snap_ms: int) -> None:
+        self._config.timeline_snap_ms = max(0, int(snap_ms))
+        self._schedule_config_save()
+
+    def open_theme_editor(self) -> bool:
+        """Abre o Editor de Temas Personalizados (3.14) com preview ao vivo e rollback."""
+        prev_theme = self._theme
+        prev_custom = [CustomThemeSpec.from_dict(ct.to_dict()) for ct in self._config.custom_themes]
+
+        def _preview(draft: CustomThemeSpec | None) -> None:
+            if draft is None:
+                register_custom_themes(prev_custom)
+                self._apply_theme(prev_theme)
+                return
+            merged = [ct for ct in prev_custom if ct.id != draft.id]
+            merged.append(draft)
+            register_custom_themes(merged)
+            self._apply_theme(draft.id)  # type: ignore[arg-type]
+
+        dlg = ThemeEditorDialog(
+            list(self._config.custom_themes),
+            active_theme_id=self._theme,
+            preview_callback=_preview,
+            parent=self._dialog_parent(),
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            register_custom_themes(prev_custom)
+            self._apply_theme(prev_theme)
+            return False
+
+        self._config.custom_themes = list(dlg.result_themes)
+        register_custom_themes(self._config.custom_themes)
+        valid_ids = {ct.id for ct in self._config.custom_themes}
+        # Se um perfil referenciava um tema excluído, cai silenciosamente para None (herda global)
+        for prof in self._config.profiles:
+            if prof.theme is not None and prof.theme.startswith("custom:") and prof.theme not in valid_ids:
+                prof.theme = None
+
+        chosen = normalize_theme(dlg.selected_theme_id)
+        if self._config.theme.startswith("custom:") and self._config.theme not in valid_ids:
+            self._config.theme = "dark"
+        self._config.theme = chosen
+        self._settings_tab.reload_themes(chosen)
+        self._apply_theme(chosen)
+        self._schedule_config_save()
+        return True
 
     def _update_window_title(self) -> None:
         name = self._editor.document.name

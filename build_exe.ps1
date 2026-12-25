@@ -293,6 +293,12 @@ function Trim-QtOneDir {
     param([string]$MackerDir)
 
     $qtDir = Join-Path $MackerDir "_internal\PySide6"
+    if (-not (Test-Path $qtDir)) {
+        return
+    }
+    # Allowlist inviolável: Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, pyside6.abi3.dll,
+    # shiboken6.abi3.dll, MSVC CRT, plugins/platforms/qwindows.dll,
+    # plugins/imageformats/qico.dll, plugins/styles/qmodernwindowsstyle.dll
     $translationsDir = Join-Path $qtDir "translations"
     if (Test-Path $translationsDir) {
         Get-ChildItem $translationsDir -Filter "*.qm" -ErrorAction SilentlyContinue |
@@ -303,6 +309,24 @@ function Trim-QtOneDir {
         $p = Join-Path $qtDir "plugins\$unusedPlugin"
         if (Test-Path $p) {
             Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $imgFmtDir = Join-Path $qtDir "plugins\imageformats"
+    if (Test-Path $imgFmtDir) {
+        foreach ($unusedFmt in @("qgif.dll", "qjpeg.dll", "qwebp.dll", "qtiff.dll", "qsvg.dll", "qwbmp.dll", "qtga.dll", "qicns.dll", "qpdf.dll")) {
+            $f = Join-Path $imgFmtDir $unusedFmt
+            if (Test-Path $f) {
+                Remove-Item $f -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    $platDir = Join-Path $qtDir "plugins\platforms"
+    if (Test-Path $platDir) {
+        foreach ($unusedPlat in @("qminimal.dll", "qdirect2d.dll")) {
+            $f = Join-Path $platDir $unusedPlat
+            if (Test-Path $f) {
+                Remove-Item $f -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     foreach ($unusedDll in @("opengl32sw.dll", "Qt6Pdf.dll", "Qt6Network.dll", "Qt6Svg.dll", "Qt6Qml.dll", "Qt6Quick.dll")) {
@@ -353,7 +377,17 @@ function Invoke-PyInstallerBuild {
         "--exclude-module", "PySide6.QtNetwork",
         "--exclude-module", "PySide6.QtSvg",
         "--exclude-module", "PySide6.QtOpenGL",
-        "--exclude-module", "PySide6.QtOpenGLWidgets"
+        "--exclude-module", "PySide6.QtOpenGLWidgets",
+        # Exclusões seguras de stdlib/dev não usados em runtime
+        "--exclude-module", "tkinter",
+        "--exclude-module", "unittest",
+        "--exclude-module", "pydoc",
+        "--exclude-module", "doctest",
+        "--exclude-module", "pytest",
+        "--exclude-module", "mypy",
+        "--exclude-module", "ruff",
+        "--exclude-module", "xmlrpc",
+        "--exclude-module", "http.server"
     )
     if ($AsOneFile) {
         $pyiArgs += "--onefile"
@@ -543,6 +577,7 @@ try {
             "--standalone",
             "--windows-console-mode=disable",
             "--enable-plugin=pyside6",
+            "--include-qt-plugins=platforms,styles,imageformats",
             "--windows-icon-from-ico=$IconPath",
             "--include-data-file=$IconPath=assets/macker.ico",
             "--include-data-file=$DocIconPath=assets/macker_doc.ico",
@@ -552,7 +587,33 @@ try {
             "--product-version=$Version4",
             "--output-dir=dist\nuitka",
             "--output-filename=Macker.exe",
-            "--include-package=macker"
+            "--include-package=macker",
+            "--nofollow-import-to=PySide6.QtWebEngineCore",
+            "--nofollow-import-to=PySide6.QtWebEngineWidgets",
+            "--nofollow-import-to=PySide6.QtWebEngineQuick",
+            "--nofollow-import-to=PySide6.QtPdf",
+            "--nofollow-import-to=PySide6.QtPdfWidgets",
+            "--nofollow-import-to=PySide6.Qt3DCore",
+            "--nofollow-import-to=PySide6.Qt3DRender",
+            "--nofollow-import-to=PySide6.QtMultimedia",
+            "--nofollow-import-to=PySide6.QtMultimediaWidgets",
+            "--nofollow-import-to=PySide6.QtQuick",
+            "--nofollow-import-to=PySide6.QtQml",
+            "--nofollow-import-to=PySide6.QtCharts",
+            "--nofollow-import-to=PySide6.QtSql",
+            "--nofollow-import-to=PySide6.QtNetwork",
+            "--nofollow-import-to=PySide6.QtSvg",
+            "--nofollow-import-to=PySide6.QtOpenGL",
+            "--nofollow-import-to=PySide6.QtOpenGLWidgets",
+            "--nofollow-import-to=tkinter",
+            "--nofollow-import-to=unittest",
+            "--nofollow-import-to=pydoc",
+            "--nofollow-import-to=doctest",
+            "--nofollow-import-to=pytest",
+            "--nofollow-import-to=mypy",
+            "--nofollow-import-to=ruff",
+            "--nofollow-import-to=xmlrpc",
+            "--nofollow-import-to=http.server"
         )
         if ($UseOneFile) {
             $nuitkaArgs += "--onefile"
