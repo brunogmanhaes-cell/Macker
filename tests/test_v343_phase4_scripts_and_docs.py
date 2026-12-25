@@ -78,7 +78,7 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
     # Título H1 solicitado
     assert "Melhor Macro &amp; Auto Clicker disponível" in html
 
-    # Sem link relativo quebrado para o guia interno e usando screenshots bilíngues 1920x1080
+    # Sem link relativo quebrado para o guia interno e usando screenshots bilíngues HiDPI 16:9
     assert 'href="./MEDIA_CAPTURE_GUIDE.md"' not in html
     for stem in ("preview-timeline", "preview-clicker", "preview-themes"):
         for lang in ("pt", "en"):
@@ -87,10 +87,24 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
             raw = png_path.read_bytes()
             assert raw[:8] == b"\x89PNG\r\n\x1a\n"
             w, h = struct.unpack(">II", raw[16:24])
-            assert (w, h) == (1920, 1080), f"{png_path.name} deve ser 1920x1080, obtido {w}x{h}"
-    for stem in ("preview-pip", "preview-palette", "preview-pip-clicker-normal", "preview-pip-clicker-fast"):
+            assert w >= 1920 and h >= 1080 and w * 9 == h * 16, (
+                f"{png_path.name} deve ser >=1920x1080 (16:9), obtido {w}x{h}"
+            )
+    for stem in ("preview-pip", "preview-pip-clicker-normal", "preview-pip-clicker-fast"):
         for lang in ("pt", "en"):
-            assert (assets / f"{stem}-{lang}.png").is_file()
+            png_path = assets / f"{stem}-{lang}.png"
+            assert png_path.is_file(), f"Screenshot PiP ausente: {png_path}"
+            raw = png_path.read_bytes()
+            assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+            w, _ = struct.unpack(">II", raw[16:24])
+            assert w >= 1000, f"{png_path.name} deve ter largura >=1000, obtido {w}"
+    for lang in ("pt", "en"):
+        png_path = assets / f"preview-palette-{lang}.png"
+        assert png_path.is_file(), f"Screenshot palette ausente: {png_path}"
+        raw = png_path.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+        w, _ = struct.unpack(">II", raw[16:24])
+        assert w >= 1400, f"{png_path.name} deve ter largura >=1400, obtido {w}"
 
     # Troca dinâmica PT/EN das imagens e do PiP por ritmo
     assert "data-src-pt" in html and "data-src-en" in html
@@ -110,6 +124,10 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
         "Valores marcados como —",
         "1920x1080",
         "1920×1080",
+        "2560x1440",
+        "2880x1620",
+        "QHD",
+        "4K",
         "alta qualidade",
         "Capturas reais da versão atual",
     ):
@@ -149,3 +167,16 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
     css = (ROOT / "docs" / "styles.css").read_text(encoding="utf-8")
     assert ".keycap.is-pressed" in css
     assert "@keyframes clickRipple" in css
+
+    # Lightbox de imagem em tela cheia e seletor de ritmo estilizado em azul Macker
+    for token in (
+        'id="image-lightbox"',
+        'id="lightbox-img"',
+        'id="lightbox-close"',
+        'data-zoomable="true"',
+    ):
+        assert token in html, f"Token de lightbox ausente em index.html: {token}"
+    assert "initLightbox" in js
+    assert ".speed-btn[aria-pressed=\"true\"]" in css
+    assert "#3B82F6" in css
+    assert "flex-direction: column;" in css

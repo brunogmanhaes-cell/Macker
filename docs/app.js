@@ -46,7 +46,8 @@
       "demo.clicker.stop": "Parar",
       "demo.clicker.count": "Cliques:",
       "demo.clicker.pip.alt": "Auto Clicker no modo PiP do Macker",
-      "demo.clicker.speed": "Ritmo visual:",
+      "demo.clicker.speed": "Ritmo visual",
+      "demo.clicker.speed_group.aria": "Ritmo visual do Auto Clicker",
       "demo.clicker.speed_normal": "Normal (4/s)",
       "demo.clicker.speed_fast": "Rápido (10 ms)",
       "demo.state.idle": "Parado",
@@ -149,7 +150,10 @@
       "s10.cta": "Ver Releases no GitHub",
       "s10.repo": "Código-fonte",
       "footer.logo.alt": "Macker",
-      "footer.copy": "Macker · Software livre para Windows"
+      "footer.copy": "Macker · Software livre para Windows",
+      "lightbox.dialog.aria": "Visualização ampliada",
+      "lightbox.close": "Fechar imagem",
+      "lightbox.img.alt": "Pré-visualização ampliada da tela do Macker"
     },
     "en-US": {
       "meta.title": "Macker — Macros & Auto Clicker for Windows",
@@ -185,7 +189,8 @@
       "demo.clicker.stop": "Stop",
       "demo.clicker.count": "Clicks:",
       "demo.clicker.pip.alt": "Auto Clicker running inside Macker PiP mode",
-      "demo.clicker.speed": "Visual speed:",
+      "demo.clicker.speed": "Visual speed",
+      "demo.clicker.speed_group.aria": "Auto Clicker visual speed",
       "demo.clicker.speed_normal": "Normal (4/s)",
       "demo.clicker.speed_fast": "Fast (10 ms)",
       "demo.state.idle": "Idle",
@@ -288,7 +293,10 @@
       "s10.cta": "View GitHub Releases",
       "s10.repo": "Source code",
       "footer.logo.alt": "Macker",
-      "footer.copy": "Macker · Free software for Windows"
+      "footer.copy": "Macker · Free software for Windows",
+      "lightbox.dialog.aria": "Expanded image view",
+      "lightbox.close": "Close image",
+      "lightbox.img.alt": "Expanded Macker screenshot preview"
     }
   };
 
@@ -973,10 +981,84 @@
     updateLabels();
   }
 
+  function initLightbox() {
+    var lightbox = document.getElementById("image-lightbox");
+    var lightboxImg = document.getElementById("lightbox-img");
+    var lightboxCaption = document.getElementById("lightbox-caption");
+    var closeBtn = document.getElementById("lightbox-close");
+    if (!lightbox || !lightboxImg || !closeBtn) {
+      return;
+    }
+
+    var lastFocused = null;
+    var zoomables = document.querySelectorAll('img[data-zoomable="true"]');
+
+    function openLightbox(sourceImg) {
+      if (!sourceImg) {
+        return;
+      }
+      var src = sourceImg.getAttribute("src");
+      if (!src) {
+        return;
+      }
+      var alt = sourceImg.getAttribute("alt") || "";
+      lastFocused = sourceImg;
+      lightboxImg.setAttribute("src", src);
+      lightboxImg.setAttribute("alt", alt);
+      if (lightboxCaption) {
+        lightboxCaption.textContent = alt;
+      }
+      lightbox.hidden = false;
+      lightbox.setAttribute("aria-hidden", "false");
+      document.body.classList.add("lightbox-open");
+      closeBtn.focus();
+    }
+
+    function closeLightbox() {
+      if (lightbox.hidden) {
+        return;
+      }
+      lightbox.hidden = true;
+      lightbox.setAttribute("aria-hidden", "true");
+      document.body.classList.remove("lightbox-open");
+      if (lastFocused && typeof lastFocused.focus === "function") {
+        lastFocused.focus();
+      }
+      lastFocused = null;
+    }
+
+    for (var i = 0; i < zoomables.length; i += 1) {
+      (function (imgEl) {
+        imgEl.addEventListener("click", function () {
+          openLightbox(imgEl);
+        });
+        imgEl.addEventListener("keydown", function (event) {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openLightbox(imgEl);
+          }
+        });
+      })(zoomables[i]);
+    }
+
+    closeBtn.addEventListener("click", closeLightbox);
+    lightbox.addEventListener("click", function (event) {
+      if (event.target === lightbox) {
+        closeLightbox();
+      }
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !lightbox.hidden) {
+        closeLightbox();
+      }
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     initLanguageToggle();
     initCopyButton();
     initInteractiveDemos();
+    initLightbox();
     loadLatestRelease();
   });
 })();
