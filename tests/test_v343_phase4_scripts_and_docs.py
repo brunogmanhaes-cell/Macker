@@ -66,17 +66,27 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
     html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "docs" / "app.js").read_text(encoding="utf-8")
 
-    # Link de captura aponta para o repositório GitHub (não relativo quebrado no Pages)
-    assert (
-        'href="https://github.com/brunogmanhaes-cell/Macker/blob/main/docs/MEDIA_CAPTURE_GUIDE.md"'
-        in html
-    )
+    # Sem link relativo quebrado para o guia interno e usando screenshots reais PNG
     assert 'href="./MEDIA_CAPTURE_GUIDE.md"' not in html
+    assert "./assets/preview-timeline.png" in html
+    assert "./assets/preview-clicker.png" in html
+    assert "./assets/preview-themes.png" in html
+    assert "./assets/preview-palette.png" in html
+    assert "./assets/preview-pip.png" in html
 
-    # Nota de benchmark limpa (sem typo "non---quick" e sem "Valores marcados como —")
-    assert "non---quick" not in js
-    assert "Valores marcados como —" not in html
-    assert "Valores marcados como —" not in js
+    # Zero textos de slop/jargão interno na página pública
+    for forbidden in (
+        "100% desenvolvido com IA",
+        "100% AI-built",
+        "auditoria técnica",
+        "technical audits",
+        "GPL-3.0 auditável",
+        "Mockups vetoriais",
+        "non---quick",
+        "Valores marcados como —",
+    ):
+        assert forbidden not in html, f"Texto proibido em index.html: {forbidden}"
+        assert forbidden not in js, f"Texto proibido em app.js: {forbidden}"
 
     # i18n de alt do logotipo e aria-label do nav
     assert 'data-i18n-alt="brand.logo.alt"' in html
