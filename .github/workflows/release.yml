@@ -154,6 +154,48 @@ jobs:
           print("Qt6Network.dll exclusion OK")
           '@ | .\.venv\Scripts\python.exe -
 
+      - name: Generate release notes from CHANGELOG and SHA-256
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          @'
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "src")
+          import macker
+
+          ver = str(macker.__version__)
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          notes_section = match.group(1).strip() if match else f"Consulte o [CHANGELOG.md](CHANGELOG.md) para detalhes da versão v{ver}."
+
+          dist = Path("dist")
+          setup_name = f"Macker-Setup-v{ver}-win64.exe"
+          portable_name = f"Macker-Portable-v{ver}-win64.zip"
+          setup_sha = (dist / f"{setup_name}.sha256").read_text(encoding="utf-8").strip().split()[0].lower()
+          portable_sha = (dist / f"{portable_name}.sha256").read_text(encoding="utf-8").strip().split()[0].lower()
+
+          body = (
+              f"### Novidades da v{ver}\n\n"
+              f"{notes_section}\n\n"
+              f"### Downloads & Checksums (SHA-256)\n\n"
+              f"- **`{setup_name}`** *(Instalador Nativo — Recomendado)*:\n"
+              f"  `{setup_sha}`\n"
+              f"- **`{portable_name}`** *(Portátil autocontido)*:\n"
+              f"  `{portable_sha}`\n"
+          )
+          out = Path("build/release_notes.md")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(body, encoding="utf-8")
+          print(f"Generated {out} ({len(body)} bytes)")
+          '@ | .\.venv\Scripts\python.exe -
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -168,7 +210,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Macker ${{ github.ref_name }}
+          body_path: build/release_notes.md
+          generate_release_notes: false
           files: |
             dist/Macker-Setup-v*-win64.exe
             dist/Macker-Setup-v*-win64.exe.sha256
