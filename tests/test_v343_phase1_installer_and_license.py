@@ -9,10 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_license_is_pure_ascii_for_inno_setup_and_macker_iss_cleans_app_dir_and_supports_en_us() -> None:
-    # 1. LICENSE em ASCII puro (LF, sem BOM) compatível com Inno Setup 6
+    # 1. LICENSE em ASCII puro (sem BOM) compatível com Inno Setup 6 (aceita LF ou CRLF no checkout Windows)
     lic_raw = (ROOT / "LICENSE").read_bytes()
     assert not lic_raw.startswith(b"\xef\xbb\xbf"), "LICENSE não deve ter UTF-8 BOM"
-    assert b"\r" not in lic_raw, "LICENSE deve usar LF puro"
     lic_text = lic_raw.decode("ascii")
     assert "GNU GENERAL PUBLIC LICENSE" in lic_text
     assert "Version 3" in lic_text
