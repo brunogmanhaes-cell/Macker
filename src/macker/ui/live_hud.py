@@ -66,6 +66,7 @@ class LiveHudOverlay(QWidget):
             "playing": (_rgba(t["success"], 230), "#FFFFFF"),
             "running": (_rgba(t["accent"], 230), t["accent_fg"]),
             "paused_focus": (_rgba(t["warning"], 235), "#FFFFFF"),
+            "paused_user": (_rgba(t["warning"], 235), "#FFFFFF"),
             "countdown": (_rgba(t["accent"], 230), t["accent_fg"]),
         }
         bg, fg = colors.get(state, (_rgba(t["bg_surface"], 232), t["text"]))

@@ -121,3 +121,89 @@ def test_build_exe_v3_switches_syntax_and_qtnetwork_exclusion() -> None:
         "winget install JRSoftware.InnoSetup",
     ):
         assert required in script_text, f"Faltando em build_exe.ps1: {required}"
+
+
+def test_legal_files_exist_and_referenced_in_installer_and_build_script() -> None:
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    notices_text = (ROOT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    assert "GNU GENERAL PUBLIC LICENSE" in license_text
+    assert "Version 3" in license_text
+    assert "PySide6" in notices_text
+    assert "LGPL-3.0" in notices_text
+    assert "GPL-3.0" in notices_text
+
+    iss_raw = (ROOT / "installer" / "macker.iss").read_bytes()
+    assert iss_raw.startswith(b"\xef\xbb\xbf")
+    iss_text = iss_raw.decode("utf-8-sig")
+    for token in (
+        "#ifndef RootDir",
+        "LicenseFile={#RootDir}\\LICENSE",
+        'Source: "{#RootDir}\\LICENSE"; DestDir: "{app}"',
+        'Source: "{#RootDir}\\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"',
+    ):
+        assert token in iss_text, f"Faltando em installer/macker.iss: {token}"
+
+    ps1_text = (ROOT / "build_exe.ps1").read_text(encoding="utf-8")
+    for token in (
+        "[string]$PythonPath",
+        "Copy-LegalFilesToStage",
+        "/DRootDir=$ProjectRoot",
+        '"LICENSE"',
+        '"THIRD_PARTY_NOTICES.txt"',
+    ):
+        assert token in ps1_text, f"Faltando em build_exe.ps1: {token}"
+
+
+def test_build_exe_stage_guard_blocks_personal_macros_and_user_config() -> None:
+    ps1_text = (ROOT / "build_exe.ps1").read_text(encoding="utf-8")
+    for token in (
+        '.EndsWith(".macker.json")',
+        '.EndsWith(".macker")',
+        '-eq "config.json"',
+        '.EndsWith(".log")',
+        '-eq ".macker_initialized"',
+    ):
+        assert token in ps1_text, f"Assert-NoPersonalMacrosInStage deve checar {token}"
+
+
+def test_release_workflow_contracts_tag_sync_quality_gates_and_zip_audit() -> None:
+    wf_path = ROOT / ".github" / "workflows" / "release.yml"
+    assert wf_path.is_file(), "release.yml deve existir"
+    text = wf_path.read_text(encoding="utf-8")
+    for token in (
+        '"v*"',
+        "workflow_dispatch",
+        "contents: write",
+        "windows-latest",
+        "pyproject.toml",
+        "version_info.txt",
+        "installer/macker.iss",
+        "ruff.exe check src tests",
+        "mypy.exe src",
+        "pytest.exe -v",
+        "build_exe.ps1 -ReleaseAll",
+        "sha256",
+        "license",
+        "third_party_notices.txt",
+        ".macker",
+        ".macker.json",
+        "Qt6Network.dll",
+        "softprops/action-gh-release@v2",
+    ):
+        assert token in text, f"Faltando em .github/workflows/release.yml: {token}"
+
+
+def test_defender_submission_doc_exists_with_portal_and_powershell_snippet() -> None:
+    doc_path = ROOT / "docs" / "DEFENDER_SUBMISSION.md"
+    assert doc_path.is_file(), "docs/DEFENDER_SUBMISSION.md deve existir"
+    text = doc_path.read_text(encoding="utf-8")
+    for token in (
+        "https://www.microsoft.com/en-us/wdsi/filesubmission",
+        "Get-FileHash",
+        "SHA256",
+        "Macker-Setup",
+        "Macker.exe",
+        "MpCmdRun.exe",
+        "-SignatureUpdate",
+    ):
+        assert token in text, f"Faltando em docs/DEFENDER_SUBMISSION.md: {token}"

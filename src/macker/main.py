@@ -200,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         window = MainWindow(
             enable_hooks=True,
             initial_macro_file=cli.macro_file,
+            is_restarting=cli.restarting,
             on_release_single_instance=_release_single_instance,
             on_reacquire_single_instance=_reacquire_single_instance,
         )

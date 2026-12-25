@@ -1,6 +1,13 @@
 # Macker
 
+[![CI](https://github.com/brunogmanhaes-cell/Macker/actions/workflows/ci.yml/badge.svg)](https://github.com/brunogmanhaes-cell/Macker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/brunogmanhaes-cell/Macker?label=Release)](https://github.com/brunogmanhaes-cell/Macker/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)
+
 **Macker** é um **Macro Recorder** e **Auto Clicker** desktop nativo para Windows 10/11 escrito em Python (`PySide6` + API Win32 via `ctypes`), projetado para automação de tarefas repetitivas e jogos de farm com precisão sub-milissegundo, segurança contra teclas presas e interface adaptativa.
+
+> **Transparência de desenvolvimento:** este projeto foi escrito **100% com IA** sob direção arquitetural humana e validação rigorosa — incluindo **auditoria técnica dupla independente**, **98+ testes automatizados (`pytest`)**, checagem estática (`ruff` + `mypy`) e integração contínua no GitHub Actions.
 
 ---
 
@@ -11,7 +18,7 @@
   - **Filtros na origem:** habilite ou desabilite independentemente **Teclado**, **Cliques/Scroll** e **Movimentos do Mouse** (categorias desmarcadas não são gravadas).
   - **Registro ao vivo (Live Feed incremental):** acompanhe teclas seguradas (`segurando`) e eventos capturados em tempo real na timeline virtualizada (`QTableView`) com barra visual de simultaneidade.
   - **Edição completa restrita ao teclado:** troque a tecla, ajuste início/duração (`ms`), adicione, reordene, desloque em lote (`±ms`), remova todas as ocorrências de uma tecla, apare a espera inicial e use `Ctrl+Z` / `Ctrl+Y`. Eventos de mouse permanecem estritamente **somente leitura**.
-  - **Pasta dedicada `macros/` com leitura automática:** clique em **Salvar** para gravar diretamente em `macros/<Nome>.macker.json` (usando o nome do card *Reprodução*), alterne entre macros em 1 clique na aba Macro ou no PiP, duplique, renomeie ou exclua direto na barra superior, monitore alterações pelo Windows Explorer em tempo real e reabra a última macro automaticamente ao iniciar.
+  - **Biblioteca de macros (`.macker` / `.macker.json`):** clique em **Salvar** para gravar diretamente na pasta `macros/`, alterne em 1 clique na aba Macro ou no PiP, duplique, renomeie ou exclua direto na barra superior, abra arquivos com duplo clique ou **Drag & Drop** (com IPC de instância única) e reabra a última macro automaticamente ao iniciar.
 
 - **Auto Clicker Completo e Ultra-Leve**
   - Botões **`Left`**, **`Middle`** e **`Right`** nos modos **`Simples`**, **`Duplo`** e **`Segurar (Hold)`**.
@@ -24,22 +31,24 @@
   - Recolhe a janela principal para um mini painel flutuante `Always-on-Top` arrastável adaptado à ferramenta escolhida (**Macro** ou **Auto Clicker**), com switch rápido `Macro | Clicker`, opacidade configurável com auto-fade, foco automático opcional na janela alvo e sincronização total de estados.
 
 - **Modo Foco Seguro + Safety Release**
-  - Escolha uma janela alvo (ex.: `Roblox`) para pausar automaticamente com **Safety Release imediato** (soltando todas as teclas/botões) sempre que a janela perder o foco (`Alt+Tab`), retomando ao voltar para ela.
-  - **Atalhos globais compostos** (`Ctrl+F1`, `Shift+Esc`, etc.), começando em branco para configuração livre.
+  - Escolha uma janela alvo (ex.: `Roblox`) para pausar automaticamente com **Safety Release imediato** (soltando todas as teclas/botões) sempre que a janela perder o foco (`Alt+Tab`), retomando ao voltar para ela (e restaurando teclas/botões que estavam segurados).
+  - **Atalhos globais compostos** (`Ctrl+F1`, `Shift+Esc`, etc.), começando em branco para configuração livre, com **detector de conflitos** e bloqueio de combinações de alto risco (`Alt+F4`, `Ctrl+Alt+Del`, `Win`, etc.).
+  - ***Stop on User Movement*:** opção configurável para **parar** ou **pausar** automaticamente (com Safety Release imediato) ao detectar movimento físico do mouse ou tecla do usuário durante reprodução/Auto Clicker.
+  - **Guia rápido de 3 passos** no primeiro uso (reabrível em **Configurações → Guia rápido**) e **verificador de atualizações integrado** com validação obrigatória de SHA-256 (stdlib Python pura, sem `Qt6Network.dll`).
   - **8 temas visuais de alto contraste** (**Grafite Escuro**, **Claro**, **Meia-Noite**, **Ametista**, **Esmeralda**, **Rosé Pine**, **Obsidiana Âmbar** e **Nord Ártico**) com barra de título nativa sincronizada (`dwmapi`) e layout responsivo.
 
 ---
 
 ## Instalação no Windows (Recomendado)
 
-Baixe na página de Releases:
+Baixe a versão mais recente na [página de Releases](https://github.com/brunogmanhaes-cell/Macker/releases/latest):
 
-1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.0.0-win64.exe` (+ `.sha256`)
+1. **Instalador Nativo (Recomendado):** `Macker-Setup-v3.1.0-win64.exe` (+ `.sha256`)
    - Instala por usuário sem exigir senha de Administrador (`%LOCALAPPDATA%\Programs\Macker`), com opção no assistente para instalar para todos os usuários (`C:\Program Files\Macker`).
    - Abertura rápida (`--onedir` interno), atalhos no Menu Iniciar/Área de Trabalho, associação de duplo clique para `.macker` e menu de contexto *"Abrir com Macker"* em `.json` (sem alterar seu editor padrão).
    - **Onde ficam suas macros (Modo Instalado):** `%APPDATA%\Macker\macros\` (acessível pelo botão *"Abrir pasta"* nas abas **Macro** e **Configurações**), preservadas em atualizações, elevações UAC e desinstalações.
 
-2. **Versão Portátil:** `Macker-Portable-v3.0.0-win64.zip` (+ `.sha256`)
+2. **Versão Portátil:** `Macker-Portable-v3.1.0-win64.zip` (+ `.sha256`)
    - Não requer instalação. Descompacte em qualquer pasta ou pendrive e execute `Macker.exe`.
    - Com `portable.flag` presente, suas macros (`macros\`), configurações e logs (`data\`) ficam 100% autocontidos na própria pasta portátil.
 
@@ -78,10 +87,10 @@ python -m venv .venv
 # Release completa: Instalador Inno Setup + ZIP Portátil (+ .sha256)
 .\build_exe.ps1 -ReleaseAll
 
-# Apenas Instalador (dist\Macker-Setup-v3.0.0-win64.exe)
+# Apenas Instalador (dist\Macker-Setup-v3.1.0-win64.exe)
 .\build_exe.ps1 -Installer
 
-# Apenas Portátil autocontido (dist\Macker-Portable-v3.0.0-win64.zip)
+# Apenas Portátil autocontido (dist\Macker-Portable-v3.1.0-win64.zip)
 .\build_exe.ps1 -Portable
 
 # Build local rápido em app\Macker.exe preservando app\macros\
@@ -99,3 +108,12 @@ python -m venv .venv
 ## Uso Responsável
 
 O Macker opera exclusivamente em **user-mode** por meio da API legítima `SendInput` do Windows — não injeta DLLs nem lê/modifica memória de outros processos. Ainda assim, respeite sempre os Termos de Serviço e regras de cada aplicativo ou jogo em que for utilizá-lo.
+
+Caso o Microsoft Defender ou SmartScreen emita alerta falso positivo em um executável não assinado, consulte o guia em **[docs/DEFENDER_SUBMISSION.md](docs/DEFENDER_SUBMISSION.md)**.
+
+---
+
+## Licença & Avisos de Terceiros
+
+- Este projeto é distribuído sob a licença **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** — software livre, fornecido **"no estado em que se encontra" (AS IS)**, sem garantias de qualquer tipo (ver termos completos no arquivo `LICENSE`).
+- Componentes de terceiros empacotados ou utilizados no build (incluindo **PySide6 / Qt 6**, **Python**, **PyInstaller** e **Inno Setup 6**) estão documentados em **[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)**.

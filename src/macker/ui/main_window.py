@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QFileSystemWatcher, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QResizeEvent
+from PySide6.QtCore import (
+    QFileSystemWatcher,
+    QMimeData,
+    QObject,
+    QPoint,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,6 +60,9 @@ from macker.core import (
     MacroPlayerService,
     MacroRecorderService,
     PlaybackState,
+    UpdateCheckResult,
+    UpdateService,
+    UserInputGuard,
     delete_library_macro,
     duplicate_library_macro,
     ensure_macros_dir,
@@ -51,7 +76,7 @@ from macker.core import (
     save_config,
     save_macro_to_library,
 )
-from macker.core.library import sanitize_macro_filename
+from macker.core.library import is_supported_macro_file, sanitize_macro_filename
 from macker.core.storage import save_macro
 from macker.models import (
     AppConfig,
@@ -75,9 +100,11 @@ from macker.ui.flow_layout import FlowContainer
 from macker.ui.live_hud import LiveHudOverlay
 from macker.ui.macro_tab import MacroTab
 from macker.ui.mini_pip_window import MiniPipWindow
+from macker.ui.onboarding_dialog import OnboardingDialog
 from macker.ui.position_picker_overlay import PositionPickerOverlay
 from macker.ui.settings_tab import SettingsTab
 from macker.ui.stable_combo import StableComboBox
+from macker.ui.update_dialog import UpdateDialog
 from macker.ui.theme import (
     ThemeName,
     build_stylesheet,
@@ -107,6 +134,8 @@ class _SignalBridge(QObject):
     player_state_changed = Signal(str)
     autoclicker_state_changed = Signal(str)
     ipc_command_requested = Signal(str, str)
+    user_input_triggered = Signal(str, str)
+    update_check_finished = Signal(object, bool)
 
 
 class MainWindow(QMainWindow):
@@ -120,12 +149,19 @@ class MainWindow(QMainWindow):
         *,
         enable_hooks: bool = True,
         initial_macro_file: Path | None = None,
+        is_restarting: bool = False,
         on_release_single_instance: Callable[[], None] | None = None,
         on_reacquire_single_instance: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._enable_hooks = enable_hooks
         self._initial_macro_file = Path(initial_macro_file) if initial_macro_file else None
+        self._had_initial_macro_file = self._initial_macro_file is not None
+        self._is_restarting = bool(is_restarting)
+        self._onboarding_checked = False
+        self._update_cancel_event = threading.Event()
+        self._update_check_in_progress = False
+        self._update_service = UpdateService()
         self._on_release_single_instance = on_release_single_instance
         self._on_reacquire_single_instance = on_reacquire_single_instance
         self._config: AppConfig = load_config()
@@ -149,6 +185,7 @@ class MainWindow(QMainWindow):
 
         self._icon = load_app_icon()
         self.setWindowIcon(self._icon)
+        self.setAcceptDrops(True)
         self.resize(1040, 700)
         self.setMinimumSize(680, 480)
 
@@ -160,13 +197,19 @@ class MainWindow(QMainWindow):
             MacroDocument(capture_filters=self._config.capture_filters)
         )
         self._recorder = MacroRecorderService(hook_manager=self._hook_manager)
+        self._user_input_guard = UserInputGuard(
+            hook_manager=self._hook_manager,
+            on_trigger=self._on_user_input_guard_triggered,
+        )
         self._player = MacroPlayerService(
             input_backend=self._input_simulator,
             on_state_changed=self._bridge.player_state_changed.emit,
+            on_app_mouse_move=self._user_input_guard.notify_app_mouse_move,
         )
         self._autoclicker = AutoClickerService(
             input_backend=self._input_simulator,
             on_state_changed=self._bridge.autoclicker_state_changed.emit,
+            on_app_mouse_move=self._user_input_guard.notify_app_mouse_move,
         )
         self._hotkeys = GlobalHotkeyManager(
             hook_manager=self._hook_manager,
@@ -227,6 +270,13 @@ class MainWindow(QMainWindow):
 
         if enable_hooks:
             self._hook_manager.start()
+
+        if (
+            self._enable_hooks
+            and QApplication.platformName().lower() != "offscreen"
+            and self._config.check_updates_on_startup
+        ):
+            QTimer.singleShot(1500, lambda: self._start_update_check(manual=False))
 
     def _is_any_operation_active(self) -> bool:
         return (
@@ -298,6 +348,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         root_widget = QWidget()
         root_widget.setObjectName("centralRoot")
+        self._central_root = root_widget
         root_layout = QHBoxLayout(root_widget)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
@@ -494,6 +545,8 @@ class MainWindow(QMainWindow):
         self._bridge.player_state_changed.connect(self._on_player_state_changed)
         self._bridge.autoclicker_state_changed.connect(self._on_autoclicker_state_changed)
         self._bridge.ipc_command_requested.connect(self._on_ipc_command)
+        self._bridge.user_input_triggered.connect(self._on_user_input_triggered)
+        self._bridge.update_check_finished.connect(self._on_update_check_finished)
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
@@ -526,6 +579,12 @@ class MainWindow(QMainWindow):
         self._settings_tab.restart_admin_requested.connect(self._on_restart_as_admin)
         self._settings_tab.open_macros_folder_requested.connect(
             self._on_open_macros_folder
+        )
+        self._settings_tab.open_onboarding_requested.connect(
+            lambda: self.open_onboarding_dialog(mark_completed=True)
+        )
+        self._settings_tab.check_updates_requested.connect(
+            lambda: self._start_update_check(manual=True)
         )
         self._settings_tab.status_hint.connect(
             lambda msg: self.statusBar().showMessage(msg, 4000)
@@ -1186,6 +1245,17 @@ class MainWindow(QMainWindow):
                         "paused_focus",
                         anchor_point=self._hud_anchor_point(),
                     )
+            elif st == "paused_user":
+                self.statusBar().showMessage(
+                    "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho."
+                )
+                self._pip.set_macro_telemetry("Pausado (Usuário)")
+                if self._config.show_hud and not self._pip_active:
+                    self._hud.show_status(
+                        "PAUSADO  •  Usuário",
+                        "paused_user",
+                        anchor_point=self._hud_anchor_point(),
+                    )
             else:
                 self.statusBar().showMessage(f"Reproduzindo — ciclo {cyc}/{tot_txt}")
                 self._pip.set_macro_telemetry(
@@ -1211,6 +1281,16 @@ class MainWindow(QMainWindow):
                     self._hud.show_status(
                         "PAUSADO  •  Foco",
                         "paused_focus",
+                        anchor_point=self._hud_anchor_point(),
+                    )
+            elif self._autoclicker.state == "paused_user":
+                self.statusBar().showMessage(
+                    "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho."
+                )
+                if self._config.show_hud and not self._pip_active:
+                    self._hud.show_status(
+                        "PAUSADO  •  Usuário",
+                        "paused_user",
                         anchor_point=self._hud_anchor_point(),
                     )
             elif self._config.show_hud and not self._pip_active:
@@ -1364,6 +1444,42 @@ class MainWindow(QMainWindow):
             5000,
         )
 
+    def _on_user_input_guard_triggered(self, action: str, reason: str) -> None:
+        if action == "pause":
+            if self._player.is_playing:
+                self._player.pause()
+            if self._autoclicker.is_running:
+                self._autoclicker.pause()
+        else:
+            if self._player.is_playing:
+                self._player.stop(wait=False)
+            if self._autoclicker.is_running:
+                self._autoclicker.stop(wait=False)
+        self._bridge.user_input_triggered.emit(action, reason)
+
+    def _on_user_input_triggered(self, action: str, _reason: str) -> None:
+        if action == "pause":
+            self.statusBar().showMessage(
+                "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho.",
+                6000,
+            )
+        else:
+            self.statusBar().showMessage(
+                "Interrompido: movimento do mouse/teclado detectado.",
+                5000,
+            )
+
+    def _sync_user_input_guard(self, state: str) -> None:
+        if state == "running" and self._config.stop_on_user_input:
+            self._user_input_guard.arm(
+                action=self._config.user_input_action,
+                threshold_px=self._config.user_move_threshold_px,
+                hotkeys=self._config.hotkeys,
+                initial_held_vks=self._hotkeys.get_pressed_vks(),
+            )
+        else:
+            self._user_input_guard.disarm()
+
     def _toggle_playback(
         self, *, from_pip: bool = False, from_hotkey: bool = False
     ) -> None:
@@ -1371,6 +1487,9 @@ class MainWindow(QMainWindow):
             return
         if self._countdown_kind == "play":
             self._cancel_countdown()
+            return
+        if self._player.is_paused_by_user:
+            self._player.resume()
             return
         if self._player.is_playing:
             self._player.stop(wait=False)
@@ -1417,6 +1536,7 @@ class MainWindow(QMainWindow):
 
     def _on_player_state_changed(self, state_str: str) -> None:
         state: PlaybackState = state_str  # type: ignore[assignment]
+        self._sync_user_input_guard(state)
         self._sync_busy_states()
         if state == "running":
             play_feedback_tone("play_start", enabled=self._config.beep_feedback)
@@ -1427,6 +1547,12 @@ class MainWindow(QMainWindow):
             self._set_status_pill("PAUSADO: FOCO", "paused_focus")
             self.statusBar().showMessage(
                 f"Pausado — aguardando foco em {self._config.target_window.display_label()}"
+            )
+        elif state == "paused_user":
+            play_feedback_tone("pause_focus", enabled=self._config.beep_feedback)
+            self._set_status_pill("PAUSADO", "paused_user")
+            self.statusBar().showMessage(
+                "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho."
             )
         elif not self._recorder.is_recording and not self._autoclicker.is_running:
             play_feedback_tone("play_stop", enabled=self._config.beep_feedback)
@@ -1441,6 +1567,9 @@ class MainWindow(QMainWindow):
         self, *, from_pip: bool = False, from_hotkey: bool = False
     ) -> None:
         if from_hotkey and QApplication.activeModalWidget() is not None:
+            return
+        if self._autoclicker.is_paused_by_user:
+            self._autoclicker.resume()
             return
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=False)
@@ -1479,6 +1608,7 @@ class MainWindow(QMainWindow):
 
     def _on_autoclicker_state_changed(self, state_str: str) -> None:
         state: ClickerState = state_str  # type: ignore[assignment]
+        self._sync_user_input_guard(state)
         self._clicker_tab.set_click_count(self._autoclicker.clicks_performed)
         self._sync_busy_states()
         if state == "running":
@@ -1490,6 +1620,12 @@ class MainWindow(QMainWindow):
             self._set_status_pill("PAUSADO: FOCO", "paused_focus")
             self.statusBar().showMessage(
                 f"Pausado — aguardando foco em {self._config.target_window.display_label()}"
+            )
+        elif state == "paused_user":
+            play_feedback_tone("pause_focus", enabled=self._config.beep_feedback)
+            self._set_status_pill("PAUSADO", "paused_user")
+            self.statusBar().showMessage(
+                "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho."
             )
         elif not self._recorder.is_recording and not self._player.is_playing:
             play_feedback_tone("play_stop", enabled=self._config.beep_feedback)
@@ -1520,6 +1656,7 @@ class MainWindow(QMainWindow):
     # --- Kill-Switch ---
 
     def _emergency_stop_all(self) -> None:
+        self._user_input_guard.disarm()
         if self._picker_overlay.isVisible():
             self._picker_overlay._finish_close()
             self._hotkeys.resume()
@@ -1700,12 +1837,206 @@ class MainWindow(QMainWindow):
         self._config.ignore_macker_window_on_record = bool(
             opts["ignore_macker_window_on_record"]
         )
+        self._config.stop_on_user_input = bool(opts["stop_on_user_input"])
+        ua = str(opts["user_input_action"])
+        self._config.user_input_action = "pause" if ua == "pause" else "stop"
+        self._config.user_move_threshold_px = int(opts["user_move_threshold_px"])  # type: ignore[call-overload]
+        self._config.check_updates_on_startup = bool(opts["check_updates_on_startup"])
+        if not self._config.stop_on_user_input:
+            self._user_input_guard.disarm()
         self._pip.set_opacity_config(
             self._config.pip_opacity, self._config.pip_auto_fade
         )
         if not self._config.show_hud:
             self._hud.hide()
         self._schedule_config_save()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._should_show_onboarding():
+            QTimer.singleShot(0, self._maybe_show_onboarding)
+
+    def _should_show_onboarding(self) -> bool:
+        if self._config.onboarding_completed or self._onboarding_checked:
+            return False
+        if not self._enable_hooks:
+            return False
+        if QApplication.platformName().lower() == "offscreen":
+            return False
+        if self._is_restarting or self.isMinimized():
+            return False
+        if self._had_initial_macro_file:
+            return False
+        return True
+
+    def _maybe_show_onboarding(self) -> None:
+        if not self._should_show_onboarding():
+            return
+        self._onboarding_checked = True
+        self.open_onboarding_dialog(mark_completed=True)
+
+    def open_onboarding_dialog(self, *, mark_completed: bool = True) -> None:
+        self._settings_tab.cancel_active_captures()
+        self._hotkeys.pause()
+        try:
+            dlg = OnboardingDialog(theme=self._theme, parent=self._dialog_parent())
+            dlg.exec()
+        finally:
+            self._hotkeys.resume()
+            if mark_completed and not self._config.onboarding_completed:
+                self._config.onboarding_completed = True
+                self._schedule_config_save()
+
+    def _start_update_check(self, *, manual: bool) -> None:
+        if self._update_check_in_progress or self._update_cancel_event.is_set():
+            return
+        self._update_check_in_progress = True
+        if manual:
+            self._settings_tab.set_update_status("Verificando atualizações...", busy=True)
+
+        def _worker() -> None:
+            result = self._update_service.check_for_updates(
+                cancel_event=self._update_cancel_event
+            )
+            if not self._update_cancel_event.is_set():
+                self._bridge.update_check_finished.emit(result, manual)
+
+        threading.Thread(target=_worker, name="macker-update-check", daemon=True).start()
+
+    def _on_update_check_finished(self, result_obj: object, manual: bool) -> None:
+        self._update_check_in_progress = False
+        if not isinstance(result_obj, UpdateCheckResult):
+            if manual:
+                self._settings_tab.set_update_status("Erro ao verificar.", busy=False)
+            return
+        result = result_obj
+
+        if result.status == "error":
+            if manual:
+                self._settings_tab.set_update_status("Falha na verificação.", busy=False)
+                self.statusBar().showMessage(result.error_message, 5000)
+                QMessageBox.information(
+                    self._dialog_parent(),
+                    "Verificar atualizações",
+                    result.error_message,
+                )
+            return
+
+        if result.status == "up_to_date":
+            if manual:
+                self._settings_tab.set_update_status(
+                    f"Atualizado (v{result.current_version})", busy=False
+                )
+                QMessageBox.information(
+                    self._dialog_parent(),
+                    "Verificar atualizações",
+                    f"Você já está na versão mais recente (v{result.current_version}).",
+                )
+            return
+
+        # update_available
+        self._settings_tab.set_update_status(
+            f"Nova versão: v{result.latest_version}", busy=False
+        )
+        self.statusBar().showMessage(
+            f"Nova versão do Macker disponível: v{result.latest_version}", 6000
+        )
+        if manual:
+            self._open_update_dialog(result)
+
+    def _open_update_dialog(self, result: UpdateCheckResult) -> None:
+        self._settings_tab.cancel_active_captures()
+        self._hotkeys.pause()
+        try:
+            dlg = UpdateDialog(
+                result,
+                self._update_service,
+                on_install_verified=self._launch_verified_installer,
+                theme=self._theme,
+                parent=self._dialog_parent(),
+            )
+            dlg.exec()
+        finally:
+            if not self._force_quit:
+                self._hotkeys.resume()
+
+    def _launch_verified_installer(self, installer_path: Path) -> None:
+        if not installer_path.is_file():
+            return
+        self._stop_active_operations_for_dialog()
+        self._force_quit = True
+        self.shutdown()
+        if self._on_release_single_instance is not None:
+            self._on_release_single_instance()
+        try:
+            subprocess.Popen([str(installer_path)])
+        except OSError as exc:
+            _logger.error("Falha ao iniciar instalador verificado: %s", exc)
+        QApplication.quit()
+
+    @staticmethod
+    def _extract_dropped_macro_path(mime_data: QMimeData | None) -> Path | None:
+        if mime_data is None or not mime_data.hasUrls():
+            return None
+        urls = mime_data.urls()
+        if len(urls) != 1:
+            return None
+        url = urls[0]
+        if not url.isLocalFile():
+            return None
+        candidate = Path(url.toLocalFile())
+        if not candidate.is_file():
+            return None
+        if not is_supported_macro_file(candidate):
+            return None
+        return candidate
+
+    def _set_drop_active(self, active: bool) -> None:
+        val = "true" if active else "false"
+        if self._central_root.property("dropActive") == val:
+            return
+        self._central_root.setProperty("dropActive", val)
+        _repolish(self._central_root)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if (
+            not self._is_any_operation_active()
+            and self._extract_dropped_macro_path(event.mimeData()) is not None
+        ):
+            self._set_drop_active(True)
+            self.statusBar().showMessage("Solte para abrir a macro...", 2000)
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if (
+            not self._is_any_operation_active()
+            and self._extract_dropped_macro_path(event.mimeData()) is not None
+        ):
+            event.acceptProposedAction()
+            return
+        self._set_drop_active(False)
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self._set_drop_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._set_drop_active(False)
+        if self._is_any_operation_active():
+            self.statusBar().showMessage(
+                "Pare a operação atual antes de abrir outro arquivo.", 4000
+            )
+            event.ignore()
+            return
+        target = self._extract_dropped_macro_path(event.mimeData())
+        if target is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        QTimer.singleShot(0, lambda p=target: self.open_macro_from_external_path(p))
 
     def _on_ipc_command(self, action: str, file_path: str) -> None:
         if self._pip_active:
@@ -1831,6 +2162,7 @@ class MainWindow(QMainWindow):
 
     def shutdown(self) -> None:
         """Encerra com segurança todos os serviços, hooks, timers e overlays."""
+        self._update_cancel_event.set()
         self._ui_poll_timer.stop()
         self._rec_pulse_timer.stop()
         self._countdown_timer.stop()
@@ -1845,6 +2177,7 @@ class MainWindow(QMainWindow):
             self._picker_overlay._finish_close()
         if self._recorder.is_recording:
             self._recorder.stop()
+        self._user_input_guard.disarm()
         self._player.stop(wait=True)
         self._autoclicker.stop(wait=True)
         self._hotkeys.close()

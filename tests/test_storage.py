@@ -166,3 +166,45 @@ def test_save_and_load_config_v2_defaults_blank_hotkeys_and_v1_migration(
     recovered = load_config(cfg_path)
     assert recovered.hotkeys.record_toggle is None
     assert recovered.theme == "dark"
+
+
+def test_app_config_v3_1_defaults_and_sanitization(tmp_path: Path) -> None:
+    # Config v3.0.0 legado (sem os 5 novos campos) carrega com defaults seguros
+    legacy_path = tmp_path / "config_v3_0.json"
+    legacy_path.write_text(json.dumps({"config_version": 2, "theme": "nord"}), encoding="utf-8")
+    legacy = load_config(legacy_path)
+    assert legacy.check_updates_on_startup is True
+    assert legacy.onboarding_completed is False
+    assert legacy.stop_on_user_input is False
+    assert legacy.user_input_action == "stop"
+    assert legacy.user_move_threshold_px == 40
+
+    # Roundtrip com valores válidos
+    cfg_path = tmp_path / "config_v3_1.json"
+    cfg = AppConfig(
+        check_updates_on_startup=False,
+        onboarding_completed=True,
+        stop_on_user_input=True,
+        user_input_action="pause",
+        user_move_threshold_px=120,
+    )
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path)
+    assert loaded.check_updates_on_startup is False
+    assert loaded.onboarding_completed is True
+    assert loaded.stop_on_user_input is True
+    assert loaded.user_input_action == "pause"
+    assert loaded.user_move_threshold_px == 120
+
+    # Sanitização: clamp de threshold [10..500], fallback de ação inválida e null em check_updates
+    sanitized = AppConfig.from_dict(
+        {
+            "check_updates_on_startup": None,
+            "user_input_action": "teleport",
+            "user_move_threshold_px": 9999,
+        }
+    )
+    assert sanitized.check_updates_on_startup is True
+    assert sanitized.user_input_action == "stop"
+    assert sanitized.user_move_threshold_px == 500
+    assert AppConfig(user_move_threshold_px=1).user_move_threshold_px == 10

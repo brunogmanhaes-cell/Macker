@@ -28,6 +28,8 @@ ThemeMode = Literal[
     "obsidian_amber",
     "nord",
 ]
+UserInputAction = Literal["stop", "pause"]
+VALID_USER_INPUT_ACTIONS: tuple[UserInputAction, ...] = ("stop", "pause")
 VALID_THEMES: tuple[ThemeMode, ...] = (
     "dark",
     "light",
@@ -463,6 +465,11 @@ class AppConfig:
     last_macro_path: str = ""
     macro_cards_collapsed: bool = False
     legacy_macros_migrated: bool = False
+    check_updates_on_startup: bool = True
+    onboarding_completed: bool = False
+    stop_on_user_input: bool = False
+    user_input_action: UserInputAction = "stop"
+    user_move_threshold_px: int = 40
 
     def __post_init__(self) -> None:
         if self.theme not in VALID_THEMES:
@@ -483,6 +490,14 @@ class AppConfig:
         self.last_macro_path = str(self.last_macro_path or "")
         self.macro_cards_collapsed = bool(self.macro_cards_collapsed)
         self.legacy_macros_migrated = bool(self.legacy_macros_migrated)
+        self.check_updates_on_startup = bool(self.check_updates_on_startup)
+        self.onboarding_completed = bool(self.onboarding_completed)
+        self.stop_on_user_input = bool(self.stop_on_user_input)
+        if self.user_input_action not in VALID_USER_INPUT_ACTIONS:
+            self.user_input_action = "stop"
+        self.user_move_threshold_px = _safe_int(
+            self.user_move_threshold_px, 40, 10, 500
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -511,6 +526,11 @@ class AppConfig:
             "last_macro_path": self.last_macro_path,
             "macro_cards_collapsed": bool(self.macro_cards_collapsed),
             "legacy_macros_migrated": bool(self.legacy_macros_migrated),
+            "check_updates_on_startup": bool(self.check_updates_on_startup),
+            "onboarding_completed": bool(self.onboarding_completed),
+            "stop_on_user_input": bool(self.stop_on_user_input),
+            "user_input_action": self.user_input_action,
+            "user_move_threshold_px": int(self.user_move_threshold_px),
         }
 
     @classmethod
@@ -595,4 +615,15 @@ class AppConfig:
             last_macro_path=str(data.get("last_macro_path") or ""),
             macro_cards_collapsed=bool(data.get("macro_cards_collapsed", False)),
             legacy_macros_migrated=bool(data.get("legacy_macros_migrated", False)),
+            check_updates_on_startup=bool(
+                True
+                if data.get("check_updates_on_startup") is None
+                else data.get("check_updates_on_startup", True)
+            ),
+            onboarding_completed=bool(data.get("onboarding_completed", False)),
+            stop_on_user_input=bool(data.get("stop_on_user_input", False)),
+            user_input_action=data.get("user_input_action", "stop"),
+            user_move_threshold_px=_safe_int(
+                data.get("user_move_threshold_px", 40), 40, 10, 500
+            ),
         )

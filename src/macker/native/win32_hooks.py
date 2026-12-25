@@ -96,6 +96,7 @@ class Win32HookManager:
         self._ignore_external_injected = bool(ignore_external_injected)
 
         # Estado de instalação e filtro na origem (tupla imutável lida atomicamente no callback)
+        self._mouse_requirements: dict[str, tuple[bool, bool, float]] = {}
         self._want_mouse_hook = False
         self._mouse_cfg: tuple[bool, bool, float] = (False, False, 0.010)
         self._last_move_perf = 0.0
@@ -146,6 +147,48 @@ class Win32HookManager:
         with self._listeners_lock:
             self._key_capture_callback = callback
 
+    def _recompute_mouse_cfg_locked(self) -> None:
+        if not self._mouse_requirements:
+            self._mouse_cfg = (False, False, 0.010)
+            self._want_mouse_hook = False
+            return
+        any_buttons = any(req[0] for req in self._mouse_requirements.values())
+        any_movement = any(req[1] for req in self._mouse_requirements.values())
+        min_throttle = min(req[2] for req in self._mouse_requirements.values())
+        self._mouse_cfg = (any_buttons, any_movement, min_throttle)
+        self._want_mouse_hook = any_buttons or any_movement
+
+    def _post_sync_mouse_hook(self) -> None:
+        if self._running and self._hook_thread_id:
+            user32.PostThreadMessageW(self._hook_thread_id, WM_MACKER_SYNC_HOOKS, 0, 0)
+
+    def set_mouse_requirement(
+        self,
+        owner: str,
+        *,
+        buttons: bool = False,
+        movement: bool = False,
+        throttle_ms: int = 10,
+    ) -> None:
+        """Registra requisitos de captura WH_MOUSE_LL por proprietário (multi-owner)."""
+        cap_buttons = bool(buttons)
+        cap_movement = bool(movement)
+        throttle_s = max(0, int(throttle_ms)) / 1000.0
+        with self._listeners_lock:
+            if cap_buttons or cap_movement:
+                self._mouse_requirements[owner] = (cap_buttons, cap_movement, throttle_s)
+            else:
+                self._mouse_requirements.pop(owner, None)
+            self._recompute_mouse_cfg_locked()
+        self._post_sync_mouse_hook()
+
+    def clear_mouse_requirement(self, owner: str) -> None:
+        """Remove os requisitos de captura WH_MOUSE_LL de um proprietário."""
+        with self._listeners_lock:
+            self._mouse_requirements.pop(owner, None)
+            self._recompute_mouse_cfg_locked()
+        self._post_sync_mouse_hook()
+
     def configure_mouse_capture(
         self,
         *,
@@ -153,15 +196,16 @@ class Win32HookManager:
         movement: bool,
         throttle_ms: int = 10,
     ) -> None:
-        """Instala ou desinstala WH_MOUSE_LL dinamicamente conforme os filtros."""
-        cap_buttons = bool(buttons)
-        cap_movement = bool(movement)
-        throttle_s = max(0, int(throttle_ms)) / 1000.0
-        self._mouse_cfg = (cap_buttons, cap_movement, throttle_s)
-        self._want_mouse_hook = cap_buttons or cap_movement
-
-        if self._running and self._hook_thread_id:
-            user32.PostThreadMessageW(self._hook_thread_id, WM_MACKER_SYNC_HOOKS, 0, 0)
+        """Wrapper retrocompatível para o proprietário padrão ('default')."""
+        if buttons or movement:
+            self.set_mouse_requirement(
+                "default",
+                buttons=buttons,
+                movement=movement,
+                throttle_ms=throttle_ms,
+            )
+        else:
+            self.clear_mouse_requirement("default")
 
     def start(self) -> bool:
         if self._running:
@@ -207,8 +251,9 @@ class Win32HookManager:
             return
 
         self._running = False
-        self._want_mouse_hook = False
-        self._mouse_cfg = (False, False, self._mouse_cfg[2])
+        with self._listeners_lock:
+            self._mouse_requirements.clear()
+            self._recompute_mouse_cfg_locked()
         self._kb_hook_installed = False
         self.set_key_capture_callback(None)
 

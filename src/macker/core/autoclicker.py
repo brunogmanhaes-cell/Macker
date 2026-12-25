@@ -21,7 +21,7 @@ from macker.native.win32_window import (
     matches_target_window,
 )
 
-ClickerState = Literal["idle", "running", "paused_focus"]
+ClickerState = Literal["idle", "running", "paused_focus", "paused_user"]
 WaitFn = Callable[[float, threading.Event | None], bool]
 
 
@@ -37,6 +37,7 @@ class AutoClickerService:
         rng: random.Random | None = None,
         use_high_res_timer: bool = True,
         on_state_changed: Callable[[ClickerState], None] | None = None,
+        on_app_mouse_move: Callable[[int, int], None] | None = None,
     ) -> None:
         self._input = input_backend
         self._clock = clock
@@ -49,9 +50,11 @@ class AutoClickerService:
         self._rng = rng or random.Random()
         self._use_high_res_timer = use_high_res_timer
         self._on_state_changed = on_state_changed
+        self._on_app_mouse_move = on_app_mouse_move
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._user_pause_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._run_id = 0
         self._state: ClickerState = "idle"
@@ -72,6 +75,27 @@ class AutoClickerService:
     def is_running(self) -> bool:
         with self._lock:
             return self._state != "idle"
+
+    @property
+    def is_paused_by_user(self) -> bool:
+        with self._lock:
+            return self._state == "paused_user"
+
+    def pause(self) -> bool:
+        """Pausa o Auto Clicker por entrada do usuário com Safety Release imediato."""
+        with self._lock:
+            if self._state != "running":
+                return False
+            self._user_pause_event.set()
+            return True
+
+    def resume(self) -> bool:
+        """Retoma o Auto Clicker pausado pelo usuário."""
+        with self._lock:
+            if self._state != "paused_user" and not self._user_pause_event.is_set():
+                return False
+            self._user_pause_event.clear()
+            return True
 
     @property
     def clicks_performed(self) -> int:
@@ -108,6 +132,7 @@ class AutoClickerService:
             run_id = self._run_id
             stop_event = threading.Event()
             self._stop_event = stop_event
+            self._user_pause_event.clear()
             self._clicks_performed = 0
             self._state = "running"
 
@@ -143,6 +168,7 @@ class AutoClickerService:
             run_id = self._run_id
             stop_event = threading.Event()
             self._stop_event = stop_event
+            self._user_pause_event.clear()
             self._clicks_performed = 0
             self._state = "running"
 
@@ -154,6 +180,7 @@ class AutoClickerService:
 
     def stop(self, *, wait: bool = False) -> None:
         with self._lock:
+            self._user_pause_event.clear()
             self._stop_event.set()
             thread = self._thread
 
@@ -199,25 +226,43 @@ class AutoClickerService:
         target: TargetWindowConfig,
         held_ref: list[str | None],
     ) -> bool:
-        if not target.is_window_targeted or self._focus_checker(target):
-            return True
-
-        self._release_button(held_ref)
-        self._emit_state(run_id, "paused_focus")
-
         while not stop_event.is_set():
-            if self._focus_checker(target):
-                if target.resume_delay_ms > 0:
-                    if not self._wait_fn(
-                        self._clock() + (target.resume_delay_ms / 1000.0), stop_event
-                    ):
+            if self._user_pause_event.is_set():
+                self._release_button(held_ref)
+                self._emit_state(run_id, "paused_user")
+                while self._user_pause_event.is_set() and not stop_event.is_set():
+                    if not self._wait_fn(self._clock() + 0.050, stop_event):
                         return False
-                    if not self._focus_checker(target):
-                        continue
+                if stop_event.is_set():
+                    return False
+                if target.is_window_targeted and not self._focus_checker(target):
+                    continue
                 self._emit_state(run_id, "running")
                 return True
-            if not self._wait_fn(self._clock() + 0.050, stop_event):
-                return False
+
+            if not target.is_window_targeted or self._focus_checker(target):
+                return True
+
+            self._release_button(held_ref)
+            self._emit_state(run_id, "paused_focus")
+
+            while not stop_event.is_set():
+                if self._user_pause_event.is_set():
+                    break
+                if self._focus_checker(target):
+                    if target.resume_delay_ms > 0:
+                        if not self._wait_fn(
+                            self._clock() + (target.resume_delay_ms / 1000.0), stop_event
+                        ):
+                            return False
+                        if not self._focus_checker(target):
+                            continue
+                    if self._user_pause_event.is_set():
+                        break
+                    self._emit_state(run_id, "running")
+                    return True
+                if not self._wait_fn(self._clock() + 0.050, stop_event):
+                    return False
 
         return False
 
@@ -295,6 +340,11 @@ class AutoClickerService:
                     else:
                         if not self._wait_fn(end_wait, stop_event):
                             break
+                        if self._user_pause_event.is_set():
+                            if not self._ensure_focus(
+                                run_id, stop_event, target, held_ref
+                            ):
+                                return
         finally:
             self._release_button(held_ref)
             self._emit_state(run_id, "idle")
@@ -312,6 +362,12 @@ class AutoClickerService:
                 return
             if held_ref[0] is None:
                 pos_x, pos_y = self._resolve_position(config)
+                if (
+                    self._on_app_mouse_move is not None
+                    and pos_x is not None
+                    and pos_y is not None
+                ):
+                    self._on_app_mouse_move(pos_x, pos_y)
                 self._input.mouse_down(config.button, pos_x, pos_y)
                 held_ref[0] = config.button
                 with self._lock:
@@ -356,6 +412,10 @@ class AutoClickerService:
         if target is not None and target.is_window_targeted:
             if not self._focus_checker(target):
                 return False
+        if self._user_pause_event.is_set():
+            return False
+        if self._on_app_mouse_move is not None and x is not None and y is not None:
+            self._on_app_mouse_move(x, y)
         if hold_s <= 0.0:
             batch_click = getattr(self._input, "mouse_click", None)
             if callable(batch_click):

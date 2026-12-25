@@ -535,6 +535,10 @@ class MiniPipWindow(QWidget):
             self._play_btn.setProperty("state", "paused_focus")
             self._play_btn.setText("Parar (Foco)")
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 13))
+        elif self._playback_state == "paused_user":
+            self._play_btn.setProperty("state", "paused_user")
+            self._play_btn.setText("Retomar")
+            self._play_btn.setIcon(make_icon("play", "#FFFFFF", 13))
         else:
             self._play_btn.setProperty("state", "idle")
             self._play_btn.setText("Reproduzir")
@@ -552,6 +556,10 @@ class MiniPipWindow(QWidget):
             self._clicker_btn.setProperty("state", "paused_focus")
             self._clicker_btn.setText("Parar (Foco)")
             self._clicker_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._clicker_state == "paused_user":
+            self._clicker_btn.setProperty("state", "paused_user")
+            self._clicker_btn.setText("Retomar")
+            self._clicker_btn.setIcon(make_icon("play", "#FFFFFF", 14))
         else:
             self._clicker_btn.setProperty("state", "idle")
             self._clicker_btn.setText("Iniciar")

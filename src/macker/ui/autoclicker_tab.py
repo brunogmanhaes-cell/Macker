@@ -552,6 +552,10 @@ class AutoClickerTab(QWidget):
             self._toggle_btn.setProperty("state", "paused_focus")
             self._toggle_btn.setText("Parar (Foco)")
             self._toggle_btn.setIcon(make_icon("stop", "#FFFFFF", 15))
+        elif self._state == "paused_user":
+            self._toggle_btn.setProperty("state", "paused_user")
+            self._toggle_btn.setText("Retomar")
+            self._toggle_btn.setIcon(make_icon("play", "#FFFFFF", 15))
         else:
             self._toggle_btn.setProperty("state", "idle")
             self._toggle_btn.setText(f"Iniciar{suffix}")

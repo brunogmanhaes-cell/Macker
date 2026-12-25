@@ -12,15 +12,19 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from macker import __version__
 from macker.core.app_paths import get_runtime_summary
+from macker.core.hotkey_validator import SLOT_LABELS, validate_hotkey_binding
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.models import AppConfig, HotkeyBinding, HotkeyConfig
 from macker.native.win32_types import is_modifier_vk, is_running_as_admin
@@ -153,6 +157,8 @@ class SettingsTab(QWidget):
     options_changed = Signal()
     restart_admin_requested = Signal()
     open_macros_folder_requested = Signal()
+    open_onboarding_requested = Signal()
+    check_updates_requested = Signal()
     status_hint = Signal(str)
 
     def __init__(
@@ -289,12 +295,8 @@ class SettingsTab(QWidget):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self._rows: list[tuple[str, _HotkeyCaptureButton, QPushButton]] = []
-        slots = (
-            ("record_toggle", "Gravar / Parar"),
-            ("play_toggle", "Reproduzir / Parar"),
-            ("autoclicker_toggle", "Auto Clicker"),
-            ("emergency_stop", "Parada de Emergência"),
-        )
+        self._conflict_labels: dict[str, QLabel] = {}
+        slots = tuple(SLOT_LABELS.items())
         for field_name, label in slots:
             btn = _HotkeyCaptureButton(
                 None,
@@ -323,11 +325,23 @@ class SettingsTab(QWidget):
                 lambda _=False, fname=field_name, bt=btn: self._clear_single(fname, bt)
             )
 
+            cell_lay = QVBoxLayout()
+            cell_lay.setContentsMargins(0, 0, 0, 0)
+            cell_lay.setSpacing(2)
             row_box = QHBoxLayout()
             row_box.setSpacing(6)
             row_box.addWidget(btn, 1)
             row_box.addWidget(clear_btn)
-            form.addRow(label, row_box)
+            cell_lay.addLayout(row_box)
+
+            conflict_lbl = QLabel("")
+            conflict_lbl.setWordWrap(True)
+            conflict_lbl.setStyleSheet("font-size: 11px;")
+            conflict_lbl.setVisible(False)
+            cell_lay.addWidget(conflict_lbl)
+            self._conflict_labels[field_name] = conflict_lbl
+
+            form.addRow(label, cell_lay)
             self._rows.append((field_name, btn, clear_btn))
 
         hk_layout.addLayout(form)
@@ -368,6 +382,35 @@ class SettingsTab(QWidget):
         rec_host.addWidget(self._cb_ignore_self)
         sys_layout.addWidget(rec_host)
 
+        guard_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._cb_stop_on_user_input = QCheckBox(
+            "Interromper ao mexer o mouse ou teclado"
+        )
+        self._cb_stop_on_user_input.setToolTip(
+            "Para ou pausa automaticamente com Safety Release ao detectar movimento físico ou tecla durante reprodução/Auto Clicker."
+        )
+        self._user_input_action_combo = StableComboBox()
+        self._user_input_action_combo.addItem("Parar", "stop")
+        self._user_input_action_combo.addItem("Pausar", "pause")
+        self._user_move_threshold_spin = QSpinBox()
+        self._user_move_threshold_spin.setRange(10, 500)
+        self._user_move_threshold_spin.setValue(40)
+        self._user_move_threshold_spin.setSuffix(" px")
+        self._user_move_threshold_spin.setToolTip(
+            "Distância mínima (em pixels) para considerar movimento físico real do mouse."
+        )
+        self._user_input_action_combo.setEnabled(False)
+        self._user_move_threshold_spin.setEnabled(False)
+        self._cb_stop_on_user_input.toggled.connect(self._on_user_guard_toggled)
+        self._user_input_action_combo.currentIndexChanged.connect(
+            self.options_changed.emit
+        )
+        self._user_move_threshold_spin.valueChanged.connect(self.options_changed.emit)
+        guard_host.addWidget(self._cb_stop_on_user_input)
+        guard_host.addWidget(self._user_input_action_combo)
+        guard_host.addWidget(self._user_move_threshold_spin)
+        sys_layout.addWidget(guard_host)
+
         uac_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
         is_admin = is_running_as_admin()
         uac_lbl = QLabel("Privilégio:")
@@ -399,12 +442,30 @@ class SettingsTab(QWidget):
         self._open_macros_btn = QPushButton("Abrir pasta")
         self._open_macros_btn.setObjectName("ghostBtn")
         self._open_macros_btn.clicked.connect(self.open_macros_folder_requested.emit)
+        self._guide_btn = QPushButton("Guia rápido")
+        self._guide_btn.setObjectName("ghostBtn")
+        self._guide_btn.clicked.connect(self.open_onboarding_requested.emit)
         env_host.addWidget(mode_title)
         env_host.addWidget(self._runtime_mode_lbl)
         env_host.addWidget(macros_title)
         env_host.addWidget(self._macros_dir_lbl)
         env_host.addWidget(self._open_macros_btn)
+        env_host.addWidget(self._guide_btn)
         sys_layout.addWidget(env_host)
+
+        upd_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._cb_check_updates = QCheckBox("Verificar atualizações ao iniciar")
+        self._cb_check_updates.setChecked(True)
+        self._cb_check_updates.toggled.connect(self.options_changed.emit)
+        self._check_updates_btn = QPushButton("Verificar atualizações")
+        self._check_updates_btn.setObjectName("ghostBtn")
+        self._check_updates_btn.clicked.connect(self.check_updates_requested.emit)
+        self._update_status_lbl = QLabel(f"Versão {__version__}")
+        self._update_status_lbl.setObjectName("mutedLabel")
+        upd_host.addWidget(self._cb_check_updates)
+        upd_host.addWidget(self._check_updates_btn)
+        upd_host.addWidget(self._update_status_lbl)
+        sys_layout.addWidget(upd_host)
 
         root.addWidget(sys_card)
         root.addStretch(1)
@@ -421,6 +482,7 @@ class SettingsTab(QWidget):
         self._hotkeys = HotkeyConfig.from_dict(config.hotkeys.to_dict())
         for fname, btn, _ in self._rows:
             btn.set_binding(getattr(self._hotkeys, fname))
+        self._refresh_all_conflict_labels()
 
         widgets = (
             self._theme_combo,
@@ -432,6 +494,10 @@ class SettingsTab(QWidget):
             self._cb_tray,
             self._countdown_combo,
             self._cb_ignore_self,
+            self._cb_stop_on_user_input,
+            self._user_input_action_combo,
+            self._user_move_threshold_spin,
+            self._cb_check_updates,
         )
         for w in widgets:
             w.blockSignals(True)
@@ -450,6 +516,13 @@ class SettingsTab(QWidget):
         c_idx = self._countdown_combo.findData(config.countdown_s)
         self._countdown_combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
         self._cb_ignore_self.setChecked(config.ignore_macker_window_on_record)
+        self._cb_stop_on_user_input.setChecked(config.stop_on_user_input)
+        ua_idx = self._user_input_action_combo.findData(config.user_input_action)
+        self._user_input_action_combo.setCurrentIndex(ua_idx if ua_idx >= 0 else 0)
+        self._user_move_threshold_spin.setValue(config.user_move_threshold_px)
+        self._user_input_action_combo.setEnabled(config.stop_on_user_input)
+        self._user_move_threshold_spin.setEnabled(config.stop_on_user_input)
+        self._cb_check_updates.setChecked(config.check_updates_on_startup)
 
         for w in widgets:
             w.blockSignals(False)
@@ -465,7 +538,22 @@ class SettingsTab(QWidget):
             "minimize_to_tray": self._cb_tray.isChecked(),
             "countdown_s": int(self._countdown_combo.currentData() or 0),
             "ignore_macker_window_on_record": self._cb_ignore_self.isChecked(),
+            "stop_on_user_input": self._cb_stop_on_user_input.isChecked(),
+            "user_input_action": str(
+                self._user_input_action_combo.currentData() or "stop"
+            ),
+            "user_move_threshold_px": int(self._user_move_threshold_spin.value()),
+            "check_updates_on_startup": self._cb_check_updates.isChecked(),
         }
+
+    def set_update_status(self, text: str, *, busy: bool = False) -> None:
+        self._update_status_lbl.setText(text)
+        self._check_updates_btn.setEnabled(not busy)
+
+    def _on_user_guard_toggled(self, checked: bool) -> None:
+        self._user_input_action_combo.setEnabled(bool(checked))
+        self._user_move_threshold_spin.setEnabled(bool(checked))
+        self.options_changed.emit()
 
     def _on_opacity_changed(self, value: int) -> None:
         self._pip_opacity_lbl.setText(f"{value}%")
@@ -508,33 +596,83 @@ class SettingsTab(QWidget):
             if not still_capturing and self._on_capture_state_changed is not None:
                 self._on_capture_state_changed(False)
 
+    def _set_conflict_label(
+        self, field_name: str, severity: str, message: str
+    ) -> None:
+        lbl = self._conflict_labels.get(field_name)
+        if lbl is None:
+            return
+        if not message or severity == "ok":
+            lbl.setText("")
+            lbl.setVisible(False)
+            return
+        t = get_tokens(self._theme)
+        color = t["danger"] if severity in ("error", "duplicate") else t["warning"]
+        lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
+        lbl.setText(message)
+        lbl.setVisible(True)
+
+    def _refresh_all_conflict_labels(self) -> None:
+        for fname, _btn, _clear in self._rows:
+            binding = getattr(self._hotkeys, fname)
+            result = validate_hotkey_binding(fname, binding, self._hotkeys)
+            self._set_conflict_label(fname, result.severity, result.message)
+
     def _on_binding_captured(
         self,
         field_name: str,
         button: _HotkeyCaptureButton,
         binding: HotkeyBinding,
     ) -> None:
-        new_sig = binding.signature()
-        for other_name, _btn, _ in self._rows:
-            if other_name == field_name:
-                continue
-            other_binding = getattr(self._hotkeys, other_name)
-            if other_binding is not None and other_binding.signature() == new_sig:
+        result = validate_hotkey_binding(field_name, binding, self._hotkeys)
+        if result.severity == "error":
+            button.set_binding(getattr(self._hotkeys, field_name))
+            self._set_conflict_label(field_name, "error", result.message)
+            self.status_hint.emit(result.message)
+            return
+
+        if result.severity == "duplicate" and result.conflicting_slot is not None:
+            other_name = result.conflicting_slot
+            other_label = SLOT_LABELS.get(other_name, other_name)
+            ans = QMessageBox.question(
+                self,
+                "Atalho já em uso",
+                f"O atalho {binding.format_label()} já está definido em '{other_label}'.\n\n"
+                "Deseja substituir e mover o atalho para este slot?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
                 button.set_binding(getattr(self._hotkeys, field_name))
+                self._refresh_all_conflict_labels()
                 self.status_hint.emit(
-                    f"Atalho {binding.format_label()} já está em uso."
+                    f"Atalho {binding.format_label()} mantido em '{other_label}'."
                 )
                 return
 
+            setattr(self._hotkeys, other_name, None)
+            for row_name, row_btn, _ in self._rows:
+                if row_name == other_name:
+                    row_btn.set_binding(None)
+                    break
+
         setattr(self._hotkeys, field_name, binding)
+        button.set_binding(binding)
+        self._refresh_all_conflict_labels()
         self.hotkeys_changed.emit(HotkeyConfig.from_dict(self._hotkeys.to_dict()))
-        self.status_hint.emit(f"Atalho definido: {binding.format_label()}")
+        if result.severity == "warning":
+            self.status_hint.emit(
+                f"Atalho definido com aviso: {binding.format_label()} — {result.message}"
+            )
+        else:
+            self.status_hint.emit(f"Atalho definido: {binding.format_label()}")
 
     def _clear_single(
         self, field_name: str, button: _HotkeyCaptureButton
     ) -> None:
         setattr(self._hotkeys, field_name, None)
         button.set_binding(None)
+        self._refresh_all_conflict_labels()
         self.hotkeys_changed.emit(HotkeyConfig.from_dict(self._hotkeys.to_dict()))
         self.status_hint.emit("Atalho removido.")
 
@@ -542,5 +680,6 @@ class SettingsTab(QWidget):
         self._hotkeys = HotkeyConfig()
         for _fname, btn, _ in self._rows:
             btn.set_binding(None)
+        self._refresh_all_conflict_labels()
         self.hotkeys_changed.emit(HotkeyConfig())
         self.status_hint.emit("Todos os atalhos foram limpos.")

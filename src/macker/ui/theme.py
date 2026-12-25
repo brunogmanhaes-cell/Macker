@@ -490,6 +490,10 @@ QWidget {{
 QWidget#centralRoot {{
     background-color: {t["bg_app"]};
 }}
+QWidget#centralRoot[dropActive="true"] {{
+    border: 2px dashed {t["accent"]};
+    background-color: {t["accent_soft"]};
+}}
 QFrame#sidebar {{
     background-color: {t["bg_rail"]};
     border-right: 1px solid {t["border"]};
@@ -567,7 +571,7 @@ QLabel#statusPill[state="playing"], QLabel#statusPill[state="running"] {{
     border-color: {t["success"]};
     color: #FFFFFF;
 }}
-QLabel#statusPill[state="paused_focus"] {{
+QLabel#statusPill[state="paused_focus"], QLabel#statusPill[state="paused_user"] {{
     background-color: {t["warning"]};
     border-color: {t["warning"]};
     color: #FFFFFF;
@@ -694,13 +698,15 @@ QPushButton#playBtn[state="playing"], QPushButton#clickerToggleBtn[state="runnin
 QPushButton#playBtn[state="playing"]:hover, QPushButton#clickerToggleBtn[state="running"]:hover {{
     background-color: {t["danger_hover"]};
 }}
-QPushButton#playBtn[state="paused_focus"], QPushButton#clickerToggleBtn[state="paused_focus"] {{
+QPushButton#playBtn[state="paused_focus"], QPushButton#clickerToggleBtn[state="paused_focus"],
+QPushButton#playBtn[state="paused_user"], QPushButton#clickerToggleBtn[state="paused_user"] {{
     background-color: {t["warning"]};
     border: 1px solid {t["warning"]};
     color: #FFFFFF;
     padding: 7px 16px;
 }}
-QPushButton#playBtn[state="paused_focus"]:hover, QPushButton#clickerToggleBtn[state="paused_focus"]:hover {{
+QPushButton#playBtn[state="paused_focus"]:hover, QPushButton#clickerToggleBtn[state="paused_focus"]:hover,
+QPushButton#playBtn[state="paused_user"]:hover, QPushButton#clickerToggleBtn[state="paused_user"]:hover {{
     background-color: {t["warning_hover"]};
 }}
 

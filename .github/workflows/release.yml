@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag de release opcional para dry-run/validação (ex.: v3.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create venv and install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\pip.exe install -e ".[dev]"
+
+      - name: Verify tag and version parity
+        shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+        run: |
+          .\.venv\Scripts\python.exe - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "src")
+          import macker
+
+          init_ver = str(macker.__version__)
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_ver = str(pyproject["project"]["version"])
+          vi_text = Path("version_info.txt").read_text(encoding="utf-8")
+          iss_text = Path("installer/macker.iss").read_bytes().decode("utf-8-sig")
+
+          assert pyproject_ver == init_ver, f"pyproject.toml ({pyproject_ver}) != __version__ ({init_ver})"
+          parts = init_ver.split(".")
+          assert len(parts) == 3, f"Versão inválida: {init_ver}"
+          ver4 = f"{init_ver}.0"
+          tuple_str = f"({parts[0]}, {parts[1]}, {parts[2]}, 0)"
+          assert f"filevers={tuple_str}" in vi_text, "filevers divergente em version_info.txt"
+          assert f"prodvers={tuple_str}" in vi_text, "prodvers divergente em version_info.txt"
+          assert f'StringStruct("FileVersion", "{ver4}")' in vi_text, "FileVersion divergente"
+          assert f'StringStruct("ProductVersion", "{ver4}")' in vi_text, "ProductVersion divergente"
+          assert f'#define AppVersion "{init_ver}"' in iss_text, "AppVersion divergente em installer/macker.iss"
+
+          ref = os.environ.get("GITHUB_REF", "")
+          tag = ref.removeprefix("refs/tags/") if ref.startswith("refs/tags/") else os.environ.get("INPUT_TAG", "").strip()
+          if tag:
+              expected_tag = f"v{init_ver}"
+              assert tag == expected_tag, f"Tag ({tag}) != versão esperada ({expected_tag})"
+          print(f"Version parity OK: {init_ver} (tag={tag or 'none'})")
+          PY
+
+      - name: Lint with ruff
+        run: .\.venv\Scripts\ruff.exe check src tests
+
+      - name: Type check with mypy
+        run: .\.venv\Scripts\mypy.exe src
+
+      - name: Run pytest
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .\.venv\Scripts\pytest.exe -v
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $isccCandidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not $isccCandidates) {
+            choco install innosetup -y
+            if ($LASTEXITCODE -ne 0) {
+              winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Build release artifacts
+        shell: pwsh
+        run: .\build_exe.ps1 -ReleaseAll
+
+      - name: Audit SHA-256 checksums, Portable ZIP and QtNetwork exclusion
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe - <<'PY'
+          import hashlib
+          import zipfile
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "src")
+          import macker
+
+          ver = str(macker.__version__)
+          dist = Path("dist")
+          setup_exe = dist / f"Macker-Setup-v{ver}-win64.exe"
+          setup_sha = dist / f"Macker-Setup-v{ver}-win64.exe.sha256"
+          portable_zip = dist / f"Macker-Portable-v{ver}-win64.zip"
+          portable_sha = dist / f"Macker-Portable-v{ver}-win64.zip.sha256"
+
+          for path in (setup_exe, setup_sha, portable_zip, portable_sha):
+              assert path.is_file(), f"Artefato ausente: {path}"
+
+          def check_sha(binary: Path, sidecar: Path) -> None:
+              expected = sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+              actual = hashlib.sha256(binary.read_bytes()).hexdigest().lower()
+              assert actual == expected, f"SHA-256 divergente para {binary.name}: {actual} != {expected}"
+              print(f"SHA-256 OK: {binary.name} ({actual})")
+
+          check_sha(setup_exe, setup_sha)
+          check_sha(portable_zip, portable_sha)
+
+          with zipfile.ZipFile(portable_zip, "r") as zf:
+              names = [n.replace("\\", "/") for n in zf.namelist()]
+              basenames = {n.rsplit("/", 1)[-1].lower() for n in names}
+              for required in ("macker.exe", "portable.flag", "license", "third_party_notices.txt"):
+                  assert required in basenames, f"Faltando no ZIP portátil: {required}"
+              for n in names:
+                  low = n.rsplit("/", 1)[-1].lower()
+                  assert not low.endswith(".macker"), f"Macro pessoal vazou no ZIP: {n}"
+                  assert not low.endswith(".macker.json"), f"Macro pessoal vazou no ZIP: {n}"
+                  assert low != "config.json", f"config.json vazou no ZIP: {n}"
+                  assert not low.endswith(".log"), f"Log vazou no ZIP: {n}"
+                  assert low != ".macker_initialized", f"Flag pessoal vazou no ZIP: {n}"
+          print("Portable ZIP audit OK")
+
+          qt_net = list(Path("build/dist_onedir/Macker").rglob("Qt6Network.dll"))
+          assert not qt_net, f"Qt6Network.dll não deveria existir no bundle: {qt_net}"
+          print("Qt6Network.dll exclusion OK")
+          PY
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macker-release-win64
+          path: |
+            dist/Macker-Setup-v*-win64.exe
+            dist/Macker-Setup-v*-win64.exe.sha256
+            dist/Macker-Portable-v*-win64.zip
+            dist/Macker-Portable-v*-win64.zip.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Macker-Setup-v*-win64.exe
+            dist/Macker-Setup-v*-win64.exe.sha256
+            dist/Macker-Portable-v*-win64.zip
+            dist/Macker-Portable-v*-win64.zip.sha256

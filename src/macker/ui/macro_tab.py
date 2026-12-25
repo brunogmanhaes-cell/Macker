@@ -5,8 +5,24 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QResizeEvent, QShortcut
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QItemSelectionModel,
+    QObject,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -36,7 +52,7 @@ from macker.core.editor import (
     TimelineItem,
 )
 from macker.core.hotkeys import GlobalHotkeyManager
-from macker.core.library import LibraryMacroEntry
+from macker.core.library import LibraryMacroEntry, is_supported_macro_file
 from macker.core.player import PlaybackState
 from macker.core.recorder import LiveRecordingSnapshot
 from macker.models import CaptureFilters, HotkeyConfig, MacroDocument
@@ -318,6 +334,7 @@ class MacroTab(QWidget):
         name_lbl.setObjectName("mutedLabel")
         self._name_edit = QLineEdit("Nova Macro")
         self._name_edit.setMinimumHeight(28)
+        self._name_edit.installEventFilter(self)
         self._name_edit.textChanged.connect(self._on_macro_meta_changed)
         name_row.addWidget(name_lbl)
         name_row.addWidget(self._name_edit, 1)
@@ -441,6 +458,7 @@ class MacroTab(QWidget):
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setFixedWidth(132)
         self._search_edit.setMinimumHeight(28)
+        self._search_edit.installEventFilter(self)
         self._search_edit.textChanged.connect(self._on_search_changed)
 
         self._cb_keyboard_only = QCheckBox("Só teclado")
@@ -761,6 +779,11 @@ class MacroTab(QWidget):
             self._play_btn.setText("Parar (Foco)")
             self._play_btn.setToolTip("Pausado aguardando foco na janela alvo — clique para parar")
             self._play_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._playback_state == "paused_user":
+            self._play_btn.setProperty("state", "paused_user")
+            self._play_btn.setText("Retomar")
+            self._play_btn.setToolTip("Pausado por movimento do usuário — clique para retomar")
+            self._play_btn.setIcon(make_icon("play", "#FFFFFF", 14))
         else:
             self._play_btn.setProperty("state", "idle")
             txt, tip = self._format_btn_text("Reproduzir", self._hotkeys.play_toggle)
@@ -1244,3 +1267,34 @@ class MacroTab(QWidget):
             self.status_hint.emit(f"Espera inicial aparada ({trimmed} ms).")
         else:
             self.status_hint.emit("Macro já inicia em 0 ms.")
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Encaminha drag & drop de arquivos de macro para a MainWindow."""
+        etype = event.type()
+        if etype in (
+            QEvent.Type.DragEnter,
+            QEvent.Type.DragMove,
+            QEvent.Type.DragLeave,
+            QEvent.Type.Drop,
+        ) and watched in (
+            getattr(self, "_name_edit", None),
+            getattr(self, "_search_edit", None),
+        ):
+            if etype == QEvent.Type.DragLeave:
+                win = self.window()
+                if win is not None and win is not self:
+                    QCoreApplication.sendEvent(win, event)
+            elif isinstance(
+                event, (QDragEnterEvent, QDragMoveEvent, QDropEvent)
+            ):
+                mime = event.mimeData()
+                if mime is not None and mime.hasUrls():
+                    urls = mime.urls()
+                    if len(urls) == 1 and urls[0].isLocalFile():
+                        candidate = Path(urls[0].toLocalFile())
+                        if is_supported_macro_file(candidate):
+                            win = self.window()
+                            if win is not None and win is not self:
+                                QCoreApplication.sendEvent(win, event)
+                            return True
+        return super().eventFilter(watched, event)

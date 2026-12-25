@@ -21,7 +21,8 @@ param(
     [switch]$ConsolidateLegacy,
     [switch]$Installer,
     [switch]$Portable,
-    [switch]$ReleaseAll
+    [switch]$ReleaseAll,
+    [string]$PythonPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,7 +38,7 @@ if ($ReleaseAll) {
 }
 
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$Python = if ($PythonPath) { $PythonPath } else { Join-Path $ProjectRoot ".venv\Scripts\python.exe" }
 $AssetsDir = Join-Path $ProjectRoot "assets"
 $IconPath = Join-Path $AssetsDir "macker.ico"
 $DocIconPath = Join-Path $AssetsDir "macker_doc.ico"
@@ -46,9 +47,16 @@ $HeaderBmpPath = Join-Path $AssetsDir "installer_header.bmp"
 $VersionFile = Join-Path $ProjectRoot "version_info.txt"
 $PyProjectFile = Join-Path $ProjectRoot "pyproject.toml"
 $InstallerScript = Join-Path $ProjectRoot "installer\macker.iss"
+$LicenseFile = Join-Path $ProjectRoot "LICENSE"
+$ThirdPartyNoticesFile = Join-Path $ProjectRoot "THIRD_PARTY_NOTICES.txt"
 
 if (-not (Test-Path $Python)) {
     throw "Ambiente virtual não encontrado em $Python. Crie a .venv e instale as dependências primeiro."
+}
+foreach ($legalFile in @($LicenseFile, $ThirdPartyNoticesFile)) {
+    if (-not (Test-Path $legalFile)) {
+        throw "Arquivo legal obrigatório não encontrado: $legalFile"
+    }
 }
 
 $UseOneFile = -not $OneDir
@@ -232,6 +240,13 @@ function Write-Sha256Sidecar {
     return $shaPath
 }
 
+function Copy-LegalFilesToStage {
+    param([string]$StageDir)
+
+    Copy-Item -Path $LicenseFile -Destination (Join-Path $StageDir "LICENSE") -Force
+    Copy-Item -Path $ThirdPartyNoticesFile -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt") -Force
+}
+
 function Assert-NoPersonalMacrosInStage {
     param([string]$StageDir)
 
@@ -239,12 +254,16 @@ function Assert-NoPersonalMacrosInStage {
         Get-ChildItem -Path $StageDir -Recurse -File -Force -ErrorAction SilentlyContinue |
             Where-Object {
                 $n = $_.Name.ToLower()
-                $n.EndsWith(".macker.json") -or $n.EndsWith(".macker")
+                $n.EndsWith(".macker.json") -or
+                $n.EndsWith(".macker") -or
+                $n -eq "config.json" -or
+                $n.EndsWith(".log") -or
+                $n -eq ".macker_initialized"
             }
     )
     if ($leaked.Count -gt 0) {
         $names = ($leaked | ForEach-Object { $_.FullName }) -join ", "
-        throw "Detectada(s) macro(s) pessoal(is) no staging de release: $names"
+        throw "Detectado(s) arquivo(s) pessoal(is) no staging de release: $names"
     }
 }
 
@@ -406,10 +425,12 @@ try {
                 if ($entry.Name.ToLower() -eq "macros") { continue }
                 Copy-Item -Path $entry.FullName -Destination $InstallerStage -Recurse -Force
             }
+            Copy-LegalFilesToStage -StageDir $InstallerStage
             Assert-NoPersonalMacrosInStage -StageDir $InstallerStage
 
             Write-Host "Compilando instalador Inno Setup 6: Macker-Setup-v$Version-win64.exe..." -ForegroundColor Cyan
             & $IsccPath `
+                "/DRootDir=$ProjectRoot" `
                 "/DAppVersion=$Version" `
                 "/DSourceDir=$InstallerStage" `
                 "/DAssetsDir=$AssetsDir" `
@@ -453,6 +474,7 @@ try {
             New-Item -ItemType Directory -Path (Join-Path $PortableStage "macros") -Force | Out-Null
             Copy-Item -Path $AppExe -Destination (Join-Path $PortableStage "Macker.exe") -Force
             "portable" | Set-Content -Path (Join-Path $PortableStage "portable.flag") -Encoding ascii
+            Copy-LegalFilesToStage -StageDir $PortableStage
 
             $PortableZip = Join-Path $DistDir "Macker-Portable-v$Version-win64.zip"
             New-CleanReleaseZip -SourceDir $PortableStage -ZipPath $PortableZip
@@ -491,6 +513,7 @@ try {
                 New-Item -ItemType Directory -Path $ReleaseStage -Force | Out-Null
                 New-Item -ItemType Directory -Path (Join-Path $ReleaseStage "macros") -Force | Out-Null
                 Copy-Item -Path $AppExe -Destination (Join-Path $ReleaseStage "Macker.exe") -Force
+                Copy-LegalFilesToStage -StageDir $ReleaseStage
                 New-CleanReleaseZip -SourceDir $ReleaseStage -ZipPath (Join-Path $DistDir "Macker-v$Version-win64.zip")
             }
         } else {
@@ -570,6 +593,7 @@ try {
                 New-Item -ItemType Directory -Path $ReleaseStage -Force | Out-Null
                 New-Item -ItemType Directory -Path (Join-Path $ReleaseStage "macros") -Force | Out-Null
                 Copy-Item -Path $AppExe -Destination (Join-Path $ReleaseStage "Macker.exe") -Force
+                Copy-LegalFilesToStage -StageDir $ReleaseStage
                 New-CleanReleaseZip -SourceDir $ReleaseStage -ZipPath (Join-Path $DistDir "Macker-v$Version-win64.zip")
             }
         } else {

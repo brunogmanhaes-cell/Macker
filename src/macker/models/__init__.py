@@ -3,6 +3,7 @@
 from .config import (
     MIN_AUTOCLICKER_INTERVAL_MS,
     VALID_THEMES,
+    VALID_USER_INPUT_ACTIONS,
     AppConfig,
     AutoClickerConfig,
     AutoClickerPreset,
@@ -11,6 +12,7 @@ from .config import (
     PipMode,
     TargetWindowConfig,
     ThemeMode,
+    UserInputAction,
 )
 from .events import CaptureFilters, KeyboardAction, MacroDocument, MouseEvent
 from .key_names import (
@@ -30,6 +32,7 @@ __all__ = [
     "MODIFIER_VKS",
     "SHIFT_VKS",
     "VALID_THEMES",
+    "VALID_USER_INPUT_ACTIONS",
     "VK_NAMES",
     "AppConfig",
     "AutoClickerConfig",
@@ -43,6 +46,7 @@ __all__ = [
     "PipMode",
     "TargetWindowConfig",
     "ThemeMode",
+    "UserInputAction",
     "format_static_key_name",
     "get_static_key_name",
 ]

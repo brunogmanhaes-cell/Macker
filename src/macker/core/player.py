@@ -26,7 +26,7 @@ ScheduledKind = Literal[
     "mouse_up",
     "mouse_wheel",
 ]
-PlaybackState = Literal["idle", "running", "paused_focus"]
+PlaybackState = Literal["idle", "running", "paused_focus", "paused_user"]
 WaitFn = Callable[[float, threading.Event | None], bool]
 MIN_PLAYBACK_CYCLE_MS = 10
 
@@ -142,18 +142,23 @@ class MacroPlayerService:
         focus_checker: Callable[[TargetWindowConfig], bool] | None = None,
         use_high_res_timer: bool = True,
         on_state_changed: Callable[[PlaybackState], None] | None = None,
+        on_app_mouse_move: Callable[[int, int], None] | None = None,
     ) -> None:
         self._input = input_backend
         self._clock = clock
+        self._custom_wait_fn = wait_fn is not None
+        self._wait_interrupt_event = threading.Event()
         self._wait_fn = wait_fn or (
             lambda target, stop_ev: wait_until(target, stop_event=stop_ev, clock=clock)
         )
         self._focus_checker = focus_checker or self._default_focus_check
         self._use_high_res_timer = use_high_res_timer
         self._on_state_changed = on_state_changed
+        self._on_app_mouse_move = on_app_mouse_move
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._user_pause_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._run_id = 0
         self._state: PlaybackState = "idle"
@@ -175,6 +180,30 @@ class MacroPlayerService:
     def is_playing(self) -> bool:
         with self._lock:
             return self._state != "idle"
+
+    @property
+    def is_paused_by_user(self) -> bool:
+        with self._lock:
+            return self._state == "paused_user"
+
+    def pause(self) -> bool:
+        """Solicita pausa por entrada do usuário com Safety Release imediato."""
+        with self._lock:
+            if self._state != "running":
+                return False
+            self._user_pause_event.set()
+            self._wait_interrupt_event.set()
+            return True
+
+    def resume(self) -> bool:
+        """Retoma a execução pausada pelo usuário."""
+        with self._lock:
+            if self._state != "paused_user" and not self._user_pause_event.is_set():
+                return False
+            self._user_pause_event.clear()
+            if not self._stop_event.is_set():
+                self._wait_interrupt_event.clear()
+            return True
 
     @property
     def current_cycle(self) -> int:
@@ -230,6 +259,8 @@ class MacroPlayerService:
             run_id = self._run_id
             stop_event = threading.Event()
             self._stop_event = stop_event
+            self._user_pause_event.clear()
+            self._wait_interrupt_event.clear()
             self._current_cycle = 0
             self._total_cycles = cycles
             self._state = "running"
@@ -279,6 +310,8 @@ class MacroPlayerService:
             run_id = self._run_id
             stop_event = threading.Event()
             self._stop_event = stop_event
+            self._user_pause_event.clear()
+            self._wait_interrupt_event.clear()
             self._current_cycle = 0
             self._total_cycles = cycles
             self._state = "running"
@@ -291,7 +324,9 @@ class MacroPlayerService:
     def stop(self, *, wait: bool = False) -> None:
         """Sinaliza parada imediata sem travar a thread da UI (join opcional no shutdown)."""
         with self._lock:
+            self._user_pause_event.clear()
             self._stop_event.set()
+            self._wait_interrupt_event.set()
             thread = self._thread
 
         if (
@@ -325,41 +360,79 @@ class MacroPlayerService:
         active_keys: list[tuple[int, int, bool]],
         active_mouse_buttons: set[str],
     ) -> tuple[bool, float]:
-        """Se perder foco da janela alvo, solta inputs, pausa e ao retomar reengaja teclas/botões suspensos."""
-        if not target.is_window_targeted or self._focus_checker(target):
-            return True, 0.0
-
-        pause_started = self._clock()
-        suspended_keys = list(active_keys)
-        suspended_buttons = list(active_mouse_buttons)
-        self._safety_release(active_keys, active_mouse_buttons)
-        self._emit_state(run_id, "paused_focus")
+        """Trata pausa do usuário (paused_user) e perda de foco (paused_focus) com Safety Release."""
+        total_paused = 0.0
 
         while not stop_event.is_set():
-            if self._focus_checker(target):
-                if target.resume_delay_ms > 0:
-                    resume_target = self._clock() + (target.resume_delay_ms / 1000.0)
-                    if not self._wait_fn(resume_target, stop_event):
-                        return False, self._clock() - pause_started
-                    if not self._focus_checker(target):
-                        continue
+            if self._user_pause_event.is_set():
+                pause_started = self._clock()
+                suspended_keys = list(active_keys)
+                suspended_buttons = list(active_mouse_buttons)
+                self._safety_release(active_keys, active_mouse_buttons)
+                self._emit_state(run_id, "paused_user")
+                while self._user_pause_event.is_set() and not stop_event.is_set():
+                    if not self._wait_fn(self._clock() + 0.050, stop_event):
+                        return False, total_paused + (self._clock() - pause_started)
+                if stop_event.is_set():
+                    return False, total_paused + (self._clock() - pause_started)
+                total_paused += self._clock() - pause_started
+                if target.is_window_targeted and not self._focus_checker(target):
+                    continue
                 self._emit_state(run_id, "running")
                 for vk, sc, ext in suspended_keys:
                     if stop_event.is_set():
-                        return False, self._clock() - pause_started
+                        return False, total_paused
                     self._input.key_down(vk, sc, ext)
                     if (vk, sc, ext) not in active_keys:
                         active_keys.append((vk, sc, ext))
                 for btn in suspended_buttons:
                     if stop_event.is_set():
-                        return False, self._clock() - pause_started
+                        return False, total_paused
                     self._input.mouse_down(btn)
                     active_mouse_buttons.add(btn)
-                return True, self._clock() - pause_started
-            if not self._wait_fn(self._clock() + 0.050, stop_event):
-                return False, self._clock() - pause_started
+                return True, total_paused
 
-        return False, self._clock() - pause_started
+            if not target.is_window_targeted or self._focus_checker(target):
+                return True, total_paused
+
+            pause_started = self._clock()
+            suspended_keys = list(active_keys)
+            suspended_buttons = list(active_mouse_buttons)
+            self._safety_release(active_keys, active_mouse_buttons)
+            self._emit_state(run_id, "paused_focus")
+
+            while not stop_event.is_set():
+                if self._user_pause_event.is_set():
+                    total_paused += self._clock() - pause_started
+                    break
+                if self._focus_checker(target):
+                    if target.resume_delay_ms > 0:
+                        resume_target = self._clock() + (target.resume_delay_ms / 1000.0)
+                        if not self._wait_fn(resume_target, stop_event):
+                            return False, total_paused + (self._clock() - pause_started)
+                        if not self._focus_checker(target):
+                            continue
+                    if self._user_pause_event.is_set():
+                        total_paused += self._clock() - pause_started
+                        break
+                    total_paused += self._clock() - pause_started
+                    self._emit_state(run_id, "running")
+                    for vk, sc, ext in suspended_keys:
+                        if stop_event.is_set():
+                            return False, total_paused
+                        self._input.key_down(vk, sc, ext)
+                        if (vk, sc, ext) not in active_keys:
+                            active_keys.append((vk, sc, ext))
+                    for btn in suspended_buttons:
+                        if stop_event.is_set():
+                            return False, total_paused
+                        self._input.mouse_down(btn)
+                        active_mouse_buttons.add(btn)
+                    return True, total_paused
+                if not self._wait_fn(self._clock() + 0.050, stop_event):
+                    return False, total_paused + (self._clock() - pause_started)
+
+        return False, total_paused
 
     def _wait_until_with_focus(
         self,
@@ -370,9 +443,46 @@ class MacroPlayerService:
         active_keys: list[tuple[int, int, bool]],
         active_mouse_buttons: set[str],
     ) -> tuple[bool, float]:
-        """Aguarda `target_time` monitorando foco da janela alvo em fatias de 50 ms."""
+        """Aguarda `target_time` com resposta imediata a stop()/pause() e foco em 50 ms."""
         if not target_window.is_window_targeted:
-            return self._wait_fn(target_time, stop_event), 0.0
+            total_paused = 0.0
+            if self._custom_wait_fn:
+                ok, paused_s = self._wait_for_focus(
+                    run_id, stop_event, target_window, active_keys, active_mouse_buttons
+                )
+                total_paused += paused_s
+                if not ok:
+                    return False, total_paused
+                res = self._wait_fn(target_time + total_paused, stop_event)
+                if not res or stop_event.is_set():
+                    return False, total_paused
+                if self._user_pause_event.is_set():
+                    ok, paused_s = self._wait_for_focus(
+                        run_id, stop_event, target_window, active_keys, active_mouse_buttons
+                    )
+                    total_paused += paused_s
+                    if not ok:
+                        return False, total_paused
+                return True, total_paused
+
+            while not stop_event.is_set():
+                ok, paused_s = self._wait_for_focus(
+                    run_id, stop_event, target_window, active_keys, active_mouse_buttons
+                )
+                total_paused += paused_s
+                if not ok:
+                    return False, total_paused
+                adjusted = target_time + total_paused
+                if self._clock() >= adjusted:
+                    return True, total_paused
+                if not self._wait_fn(adjusted, self._wait_interrupt_event):
+                    if stop_event.is_set():
+                        return False, total_paused
+                    if self._user_pause_event.is_set():
+                        continue
+                    return False, total_paused
+                return True, total_paused
+            return False, total_paused
 
         total_paused = 0.0
         while not stop_event.is_set():
@@ -389,7 +499,12 @@ class MacroPlayerService:
                 return True, total_paused
 
             step_target = min(adjusted_target, now + 0.050)
-            if not self._wait_fn(step_target, stop_event):
+            wait_ev = stop_event if self._custom_wait_fn else self._wait_interrupt_event
+            if not self._wait_fn(step_target, wait_ev):
+                if stop_event.is_set():
+                    return False, total_paused
+                if self._user_pause_event.is_set():
+                    continue
                 return False, total_paused
 
         return False, total_paused
@@ -511,12 +626,20 @@ class MacroPlayerService:
             if key_sig in active_keys:
                 active_keys.remove(key_sig)
         elif item.kind == "mouse_move":
+            if self._on_app_mouse_move is not None and item.x is not None and item.y is not None:
+                self._on_app_mouse_move(item.x, item.y)
             self._input.mouse_move(item.x, item.y)
         elif item.kind == "mouse_down" and item.button:
+            if self._on_app_mouse_move is not None and item.x is not None and item.y is not None:
+                self._on_app_mouse_move(item.x, item.y)
             self._input.mouse_down(item.button, item.x, item.y)
             active_mouse_buttons.add(item.button)
         elif item.kind == "mouse_up" and item.button:
+            if self._on_app_mouse_move is not None and item.x is not None and item.y is not None:
+                self._on_app_mouse_move(item.x, item.y)
             self._input.mouse_up(item.button, item.x, item.y)
             active_mouse_buttons.discard(item.button)
         elif item.kind == "mouse_wheel":
+            if self._on_app_mouse_move is not None and item.x is not None and item.y is not None:
+                self._on_app_mouse_move(item.x, item.y)
             self._input.mouse_wheel(item.wheel_delta, item.x, item.y)

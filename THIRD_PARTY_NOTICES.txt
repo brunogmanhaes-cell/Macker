@@ -1,0 +1,39 @@
+Macker — Third-Party Software Notices
+=====================================
+
+This software distributes or uses the following third-party open-source
+components. Each component remains subject to its respective license terms.
+
+1. PySide6 / Qt for Python (and Qt 6 Libraries)
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   - Project: https://www.qt.io/qt-for-python
+   - Source: https://code.qt.io/cgit/pyside/pyside-setup.git/
+   - Note: The installer build (--onedir) keeps Qt/PySide6 shared libraries as
+     dynamically linked files inside the `_internal` directory. Full source code
+     for Qt and PySide6 is available from the official repositories above.
+
+2. Python
+   - License: Python Software Foundation License Version 2 (PSF-2.0)
+   - Project: https://www.python.org/
+   - Source: https://github.com/python/cpython
+
+3. PyInstaller (Build-time packaging)
+   - License: GNU General Public License v2.0 or later, with a special exception
+     allowing free distribution of built executables
+   - Project: https://pyinstaller.org/
+   - Source: https://github.com/pyinstaller/pyinstaller
+
+4. Inno Setup 6 (Windows Installer build-time tool)
+   - License: Inno Setup License (modified BSD-style)
+   - Project: https://jrsoftware.org/isinfo.php
+   - Source: https://github.com/jrsoftware/issrc
+
+5. Development & Quality Tools (not bundled in the release binaries)
+   - pytest (MIT License): https://github.com/pytest-dev/pytest
+   - ruff (MIT License): https://github.com/astral-sh/ruff
+   - mypy (MIT License): https://github.com/python/mypy
+
+-------------------------------------------------------------------------------
+Macker itself is licensed under the GNU General Public License v3.0 (GPL-3.0).
+See the LICENSE file in the root of the repository for full terms and warranty
+disclaimers.

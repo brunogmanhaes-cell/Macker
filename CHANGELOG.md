@@ -2,6 +2,17 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.1.0] — 2026-12-24
+
+### Adicionado
+- **Licença GPL-3.0 no empacotamento (`LICENSE` & `THIRD_PARTY_NOTICES.txt`):** exibição obrigatória da licença no assistente Inno Setup (`LicenseFile`), inclusão de `LICENSE` e `THIRD_PARTY_NOTICES.txt` em `{app}\` e no ZIP Portátil, e endurecimento de `Assert-NoPersonalMacrosInStage` em `build_exe.ps1` para bloquear `.macker`, `.macker.json`, `config.json`, `.log` e `.macker_initialized`.
+- **Pipeline automático de Release (`.github/workflows/release.yml` — `4.1`):** disparo em tags `v*` e `workflow_dispatch`, validação de paridade tag ↔ versão, portões `ruff` / `mypy` / `pytest`, Inno Setup 6, `build_exe.ps1 -ReleaseAll`, auditoria SHA-256 + conteúdo do ZIP portátil e ausência de `Qt6Network.dll`, e publicação automática no GitHub Release.
+- **Verificador de atualizações no app (`core/updater.py` & `ui/update_dialog.py` — `4.2`):** implementado 100% em **stdlib Python pura** (zero `PySide6.QtNetwork`), com HTTPS + allowlist de hosts do GitHub (inclusive em redirects), verificação obrigatória de sidecar `.sha256` em tempo constante (`hmac.compare_digest`) com exclusão imediata em falha, checagem silenciosa opcional no boot e botão manual na aba Configurações.
+- **Drag & Drop de macros (`3.3`):** arraste arquivos `.macker`, `.macker.json` ou `.json` diretamente do Explorer para qualquer aba da `MainWindow` (inclusive sobre `QLineEdit` na aba Macro), com destaque visual discreto e abertura adiada via `QTimer.singleShot(0, ...)` para evitar bloqueio OLE.
+- **Guia rápido de 3 passos (`ui/onboarding_dialog.py`) & detector de conflito de atalhos (`core/hotkey_validator.py` — `3.13`):** onboarding exibido uma única vez no primeiro uso interativo (sem definir atalhos default e sem abrir em `offscreen`/CLI/`--restarting`), botão *"Guia rápido"* em Configurações, bloqueio de combinações de sistema perigosas (`Alt+F4`, `Ctrl+Alt+Del`, `Win`, `Alt+Tab`, etc.), avisos para teclas simples e prompt **Cancelar / Substituir** para duplicatas.
+- ***Stop on User Movement* (`core/user_input_guard.py` — `1.13`):** controle multi-owner de captura de mouse em `Win32HookManager` (`set_mouse_requirement`/`clear_mouse_requirement`), estado `"paused_user"` com `pause()`/`resume()` e Safety Release imediato em `MacroPlayerService` e `AutoClickerService`, reset de âncora em `on_app_mouse_move` (zero falsos positivos), suporte a coordenadas negativas multi-monitor e controles de ação (`Parar`/`Pausar`) e sensibilidade (`10..500 px`) em Configurações.
+- **Guia Microsoft Defender (`docs/DEFENDER_SUBMISSION.md` — `4.5`):** ficha técnica pré-preenchida e snippet PowerShell para coleta de metadados e hashes SHA-256 para submissão de falso positivo no portal Microsoft Security Intelligence.
+
 ## [3.0.0] — 2026-12-24
 
 ### Adicionado

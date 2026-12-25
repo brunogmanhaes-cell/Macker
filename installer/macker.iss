@@ -1,7 +1,10 @@
-﻿; Script Inno Setup 6 para o instalador nativo Windows do Macker v3.0.0
+﻿; Script Inno Setup 6 para o instalador nativo Windows do Macker v3.1.0
 
+#ifndef RootDir
+  #define RootDir ".."
+#endif
 #ifndef AppVersion
-  #define AppVersion "3.0.0"
+  #define AppVersion "3.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\installer_stage"
@@ -39,6 +42,7 @@ UninstallDisplayIcon={app}\Macker.exe
 UninstallDisplayName=Macker {#AppVersion}
 WizardImageFile={#AssetsDir}\installer_sidebar.bmp
 WizardSmallImageFile={#AssetsDir}\installer_header.bmp
+LicenseFile={#RootDir}\LICENSE
 InfoBeforeFile=NOTICE_PTBR.txt
 OutputDir={#OutputDir}
 OutputBaseFilename=Macker-Setup-v{#AppVersion}-win64
@@ -55,6 +59,8 @@ Name: "context_json"; Description: "Adicionar 'Abrir com Macker' ao menu de cont
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#AssetsDir}\macker_doc.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "{#RootDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RootDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Macker\Macker"; Filename: "{app}\Macker.exe"; Comment: "Macker — Macro Recorder & Auto Clicker"
