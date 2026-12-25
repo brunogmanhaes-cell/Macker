@@ -24,7 +24,7 @@
       "nav.gallery": "Telas",
       "nav.download": "Download",
       "hero.badge": "Windows 10 & 11 · 64-bit",
-      "hero.title": "Macros precisas. Sem bagunça.",
+      "hero.title": "Melhor Macro & Auto Clicker disponível",
       "hero.subtitle": "Grave teclas simultâneas, edite tudo em uma timeline visual e dispare cliques a 10 ms — leve, rápido e direto ao ponto.",
       "hero.cta.setup": "Baixar Instalador",
       "hero.cta.portable": "Versão Portátil",
@@ -40,10 +40,12 @@
       "demo.macro.title": "Macro (WASD + Mouse)",
       "demo.macro.play": "Reproduzir",
       "demo.macro.stop": "Parar",
+      "demo.macro.shot.alt": "Macro WASD Combo configurada na timeline do Macker",
       "demo.clicker.title": "Auto Clicker",
       "demo.clicker.play": "Iniciar",
       "demo.clicker.stop": "Parar",
       "demo.clicker.count": "Cliques:",
+      "demo.clicker.pip.alt": "Auto Clicker no modo PiP do Macker",
       "demo.clicker.speed": "Ritmo visual:",
       "demo.clicker.speed_normal": "Normal (4/s)",
       "demo.clicker.speed_fast": "Rápido (10 ms)",
@@ -135,7 +137,7 @@
       "s8.note": "Execute o benchmark no seu próprio computador quando quiser comparar os números.",
       "s9.eyebrow": "Telas",
       "s9.title": "O app por dentro",
-      "s9.desc": "Capturas reais da versão atual.",
+      "s9.desc": "Interface pensada para produtividade e jogos.",
       "s9.c1.alt": "Tela principal do Macker com timeline visual",
       "s9.c1": "Timeline visual com faixas por tecla e alinhamento de 10 ms.",
       "s9.c2.alt": "Tela do Auto Clicker no Macker",
@@ -161,7 +163,7 @@
       "nav.gallery": "Screenshots",
       "nav.download": "Download",
       "hero.badge": "Windows 10 & 11 · 64-bit",
-      "hero.title": "Precise macros. Zero clutter.",
+      "hero.title": "The Best Macro & Auto Clicker Available",
       "hero.subtitle": "Record simultaneous keys, edit everything on a visual timeline, and fire clicks at 10 ms — fast, light, and straight to the point.",
       "hero.cta.setup": "Download Installer",
       "hero.cta.portable": "Portable Version",
@@ -177,10 +179,12 @@
       "demo.macro.title": "Macro (WASD + Mouse)",
       "demo.macro.play": "Play",
       "demo.macro.stop": "Stop",
+      "demo.macro.shot.alt": "WASD Combo macro configured in the Macker timeline",
       "demo.clicker.title": "Auto Clicker",
       "demo.clicker.play": "Start",
       "demo.clicker.stop": "Stop",
       "demo.clicker.count": "Clicks:",
+      "demo.clicker.pip.alt": "Auto Clicker running inside Macker PiP mode",
       "demo.clicker.speed": "Visual speed:",
       "demo.clicker.speed_normal": "Normal (4/s)",
       "demo.clicker.speed_fast": "Fast (10 ms)",
@@ -272,7 +276,7 @@
       "s8.note": "Run the benchmark on your own machine anytime to compare numbers.",
       "s9.eyebrow": "Screenshots",
       "s9.title": "Inside the app",
-      "s9.desc": "Real captures from the latest release.",
+      "s9.desc": "Interface built for productivity and gaming.",
       "s9.c1.alt": "Main Macker window showing the visual timeline",
       "s9.c1": "Visual timeline with per-key lanes and 10 ms snapping.",
       "s9.c2.alt": "Auto Clicker screen in Macker",
@@ -357,6 +361,16 @@
       var ariaKey = ariaEl.getAttribute("data-i18n-aria-label");
       if (ariaKey && dict[ariaKey]) {
         ariaEl.setAttribute("aria-label", dict[ariaKey]);
+      }
+    }
+
+    var imgSrcAttr = resolved === "en-US" ? "data-src-en" : "data-src-pt";
+    var localizedImgs = document.querySelectorAll("img[data-src-pt][data-src-en]");
+    for (var m = 0; m < localizedImgs.length; m += 1) {
+      var locImg = localizedImgs[m];
+      var nextSrc = locImg.getAttribute(imgSrcAttr);
+      if (nextSrc) {
+        locImg.setAttribute("src", nextSrc);
       }
     }
 
@@ -633,6 +647,7 @@
     var mouseLmb = document.getElementById("demo-mouse-lmb");
     var speedNormalBtn = document.getElementById("demo-clicker-speed-normal");
     var speedFastBtn = document.getElementById("demo-clicker-speed-fast");
+    var pipDemoImg = document.getElementById("demo-pip-img");
     var ripples = [
       document.getElementById("demo-click-ripple-0"),
       document.getElementById("demo-click-ripple-1"),
@@ -730,6 +745,25 @@
       positionMacroOrbit(-Math.PI / 4, false);
     }
 
+    function syncPipDemoImage() {
+      if (!pipDemoImg) {
+        return;
+      }
+      var isEn = currentLang === "en-US";
+      var attrName =
+        clickerSpeed === "fast"
+          ? isEn
+            ? "data-src-fast-en"
+            : "data-src-fast-pt"
+          : isEn
+            ? "data-src-normal-en"
+            : "data-src-normal-pt";
+      var nextPipSrc = pipDemoImg.getAttribute(attrName);
+      if (nextPipSrc) {
+        pipDemoImg.setAttribute("src", nextPipSrc);
+      }
+    }
+
     function updateLabels() {
       var dict = TRANSLATIONS[currentLang] || TRANSLATIONS["pt-BR"];
       if (macroBtn) {
@@ -750,6 +784,7 @@
         clickerCountEl.textContent = dict["demo.clicker.count"] + " " + Math.floor(clickerCount);
         clickerCountEl.classList.toggle("is-running", clickerRunning);
       }
+      syncPipDemoImage();
     }
 
     syncDemoLabels = updateLabels;
@@ -904,6 +939,7 @@
       if (clickerRunning) {
         clickerLastPulse = 0;
       }
+      syncPipDemoImage();
     }
 
     if (macroBtn) {

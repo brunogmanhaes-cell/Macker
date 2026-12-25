@@ -63,16 +63,40 @@ def test_measure_build_sorts_semver_numerically_and_isolates_benchmark_data_dir(
 
 
 def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist() -> None:
+    import struct
+
     html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "docs" / "app.js").read_text(encoding="utf-8")
+    assets = ROOT / "docs" / "assets"
 
-    # Sem link relativo quebrado para o guia interno e usando screenshots reais PNG
+    # Logo original (sem barra azul inferior)
+    logo_svg = (assets / "macker-logo.svg").read_text(encoding="utf-8")
+    assert "#18181B" in logo_svg
+    assert "#EF4444" in logo_svg
+    assert "#3B82F6" not in logo_svg
+
+    # Título H1 solicitado
+    assert "Melhor Macro &amp; Auto Clicker disponível" in html
+
+    # Sem link relativo quebrado para o guia interno e usando screenshots bilíngues 1920x1080
     assert 'href="./MEDIA_CAPTURE_GUIDE.md"' not in html
-    assert "./assets/preview-timeline.png" in html
-    assert "./assets/preview-clicker.png" in html
-    assert "./assets/preview-themes.png" in html
-    assert "./assets/preview-palette.png" in html
-    assert "./assets/preview-pip.png" in html
+    for stem in ("preview-timeline", "preview-clicker", "preview-themes"):
+        for lang in ("pt", "en"):
+            png_path = assets / f"{stem}-{lang}.png"
+            assert png_path.is_file(), f"Screenshot ausente: {png_path}"
+            raw = png_path.read_bytes()
+            assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+            w, h = struct.unpack(">II", raw[16:24])
+            assert (w, h) == (1920, 1080), f"{png_path.name} deve ser 1920x1080, obtido {w}x{h}"
+    for stem in ("preview-pip", "preview-palette", "preview-pip-clicker-normal", "preview-pip-clicker-fast"):
+        for lang in ("pt", "en"):
+            assert (assets / f"{stem}-{lang}.png").is_file()
+
+    # Troca dinâmica PT/EN das imagens e do PiP por ritmo
+    assert "data-src-pt" in html and "data-src-en" in html
+    assert "data-src-normal-pt" in html and "data-src-fast-en" in html
+    assert "img[data-src-pt][data-src-en]" in js
+    assert 'getElementById("demo-pip-img")' in js
 
     # Zero textos de slop/jargão interno na página pública
     for forbidden in (
@@ -84,6 +108,10 @@ def test_landing_page_media_link_bench_note_aria_i18n_and_strict_repo_allowlist(
         "Mockups vetoriais",
         "non---quick",
         "Valores marcados como —",
+        "1920x1080",
+        "1920×1080",
+        "alta qualidade",
+        "Capturas reais da versão atual",
     ):
         assert forbidden not in html, f"Texto proibido em index.html: {forbidden}"
         assert forbidden not in js, f"Texto proibido em app.js: {forbidden}"
