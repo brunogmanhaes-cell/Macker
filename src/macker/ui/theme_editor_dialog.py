@@ -132,6 +132,7 @@ class ThemeEditorDialog(QDialog):
         self._populate_base_combo()
 
         initial_custom = self._find_theme(active_theme_id)
+        self._initial_draft_pending: bool = (not self._themes and initial_custom is None)
         if initial_custom is not None:
             self._load_custom_theme_into_draft(initial_custom)
         else:
@@ -356,7 +357,7 @@ class ThemeEditorDialog(QDialog):
                 self._delete_btn.setEnabled(False)
             else:
                 self._saved_combo.setEnabled(True)
-                target_idx = 0
+                target_idx = -1
                 for idx, spec in enumerate(self._themes):
                     self._saved_combo.addItem(spec.name, spec.id)
                     if spec.id == select_id:
@@ -390,7 +391,9 @@ class ThemeEditorDialog(QDialog):
             return dict(custom.tokens)
         return dict(THEMES["dark"].tokens)
 
-    def _start_new_draft_from_base(self, base_id: str) -> None:
+    def _start_new_draft_from_base(
+        self, base_id: str, *, emit_callback: bool = False
+    ) -> None:
         self._editing_id = None
         self._draft_base_tokens = self._resolve_base_tokens(base_id)
         self._draft_overrides = {}
@@ -412,9 +415,10 @@ class ThemeEditorDialog(QDialog):
         finally:
             self._updating_ui = False
         self._refresh_color_buttons()
-        self._refresh_preview(emit_callback=False)
+        self._refresh_preview(emit_callback=emit_callback)
 
     def _load_custom_theme_into_draft(self, spec: CustomThemeSpec) -> None:
+        self._initial_draft_pending = False
         self._editing_id = spec.id
         self._selected_theme_id = spec.id
         self._draft_base_tokens = dict(spec.tokens)
@@ -620,6 +624,7 @@ class ThemeEditorDialog(QDialog):
             if spec.id in self._deleted_ids:
                 self._deleted_ids.remove(spec.id)
 
+        self._initial_draft_pending = False
         self._editing_id = spec.id
         self._selected_theme_id = spec.id
         self._draft_base_tokens = dict(spec.tokens)
@@ -641,22 +646,26 @@ class ThemeEditorDialog(QDialog):
         target_id = self._editing_id
         if not target_id:
             return
+        removed = self._find_theme(target_id)
+        removed_name = removed.name if removed is not None else target_id
         self._themes = [item for item in self._themes if item.id != target_id]
         if target_id not in self._deleted_ids:
             self._deleted_ids.append(target_id)
         if self._selected_theme_id == target_id:
             self._selected_theme_id = "dark"
         self._editing_id = None
+        self._initial_draft_pending = False
         self._populate_saved_combo()
         self._populate_base_combo()
         if self._themes:
             self._load_custom_theme_into_draft(self._themes[0])
         else:
-            self._start_new_draft_from_base("dark")
+            self._start_new_draft_from_base("dark", emit_callback=True)
         self._status_label.setText(
             _t(
                 "theme_editor.deleted_status",
-                "Tema excluído. Tema ativo voltou para Grafite Escuro se necessário.",
+                "Tema '{name}' excluído.",
+                name=removed_name,
             )
         )
 
@@ -691,8 +700,8 @@ class ThemeEditorDialog(QDialog):
         self._status_label.setText(
             _t(
                 "theme_editor.exported_status",
-                "Tema exportado para {filename}.",
-                filename=saved_path.name,
+                "Tema exportado para {path}.",
+                path=saved_path.name,
             )
         )
 
@@ -732,7 +741,7 @@ class ThemeEditorDialog(QDialog):
         )
 
     def _on_apply_clicked(self) -> None:
-        if self._draft_dirty:
+        if self._draft_dirty or self._initial_draft_pending:
             if self._commit_draft() is None:
                 return
         self.result_themes = _clone_theme_list(self._themes)

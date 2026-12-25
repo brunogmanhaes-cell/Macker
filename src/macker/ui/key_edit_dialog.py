@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from macker.core.hotkeys import GlobalHotkeyManager
+from macker.core.i18n import tr
 from macker.models import KeyboardAction
 from macker.native.win32_hooks import RawKeyboardEvent
 from macker.native.win32_types import get_key_name, is_extended_vk, vk_to_scan_code
@@ -50,7 +51,7 @@ class KeyEditDialog(QDialog):
         self._hotkeys_paused_for_dialog = False
 
         if action is not None:
-            self.setWindowTitle("Editar Tecla")
+            self.setWindowTitle(tr("key_edit.title_edit"))
             self._vk_code = action.vk_code
             self._scan_code = action.scan_code
             self._extended = action.extended
@@ -58,7 +59,7 @@ class KeyEditDialog(QDialog):
             initial_start = action.start_ms
             initial_duration = action.duration_ms
         else:
-            self.setWindowTitle("Adicionar Tecla")
+            self.setWindowTitle(tr("key_edit.title_add"))
             self._vk_code = 0x20  # Space
             self._scan_code = vk_to_scan_code(0x20)
             self._extended = False
@@ -84,13 +85,13 @@ class KeyEditDialog(QDialog):
         self._key_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._key_badge.setMinimumWidth(140)
 
-        self._capture_btn = QPushButton("Capturar")
+        self._capture_btn = QPushButton(tr("keypresser.capture_btn"))
         self._capture_btn.setCheckable(True)
         self._capture_btn.clicked.connect(self._toggle_capture)
 
         key_row.addWidget(self._key_badge, 1)
         key_row.addWidget(self._capture_btn)
-        form.addRow("Tecla:", key_row)
+        form.addRow(f"{tr('keypresser.key_label')}:", key_row)
 
         max_start = min(2_147_483_647, max(86_400_000, int(initial_start)))
         self._start_spin = QSpinBox()
@@ -100,7 +101,7 @@ class KeyEditDialog(QDialog):
         self._start_spin.setValue(
             max(self._start_spin.minimum(), min(self._start_spin.maximum(), int(initial_start)))
         )
-        form.addRow("Início:", self._start_spin)
+        form.addRow(tr("key_edit.start_label"), self._start_spin)
 
         max_duration = min(2_147_483_647, max(86_400_000, int(initial_duration)))
         self._duration_spin = QSpinBox()
@@ -113,15 +114,15 @@ class KeyEditDialog(QDialog):
                 min(self._duration_spin.maximum(), int(initial_duration)),
             )
         )
-        form.addRow("Duração:", self._duration_spin)
+        form.addRow(tr("clicker.duration_label"), self._duration_spin)
 
         root.addLayout(form)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Salvar")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(tr("common.save"))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("common.cancel"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -154,8 +155,8 @@ class KeyEditDialog(QDialog):
         self._capture_btn.setChecked(active)
 
         if active:
-            self._capture_btn.setText("Pressione...")
-            self._key_badge.setText("Aguardando...")
+            self._capture_btn.setText(tr("keypresser.capturing_btn"))
+            self._key_badge.setText(tr("key_edit.waiting"))
             if self._use_hook_capture and self._hotkey_manager is not None:
                 self._capture_session_id = self._hotkey_manager.start_single_key_capture(
                     self._on_hook_key
@@ -170,7 +171,7 @@ class KeyEditDialog(QDialog):
                     self._hotkey_manager.pause()
             else:
                 self.releaseKeyboard()
-            self._capture_btn.setText("Capturar")
+            self._capture_btn.setText(tr("keypresser.capture_btn"))
             self._key_badge.setText(self._format_key_badge())
 
     def _on_hook_key(self, event: RawKeyboardEvent) -> None:
@@ -187,7 +188,7 @@ class KeyEditDialog(QDialog):
         if self._hotkeys_paused_for_dialog and self._hotkey_manager is not None:
             self._hotkey_manager.pause()
         self._capture_btn.setChecked(False)
-        self._capture_btn.setText("Capturar")
+        self._capture_btn.setText(tr("keypresser.capture_btn"))
         self._key_badge.setText(self._format_key_badge())
 
     def _toggle_capture(self, checked: bool) -> None:

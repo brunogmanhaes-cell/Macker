@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import macker
 from macker.core.app_paths import RuntimeMode, detect_runtime_mode
+from macker.core.i18n import tr
 
 DEFAULT_GITHUB_REPO = "brunogmanhaes-cell/Macker"
 GITHUB_API_LATEST_TEMPLATE = "https://api.github.com/repos/{repo}/releases/latest"
@@ -121,19 +122,19 @@ def validate_https_url(
 ) -> str:
     """Garante HTTPS estrito, host na allowlist, sem credenciais embutidas e porta padrão."""
     if not isinstance(url, str) or not url.strip():
-        raise ValueError("URL de atualização vazia ou inválida.")
+        raise ValueError(tr("updater.err_empty_url"))
     cleaned = url.strip()
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() != "https":
-        raise ValueError(f"Esquema não permitido em URL de atualização: {parsed.scheme!r}")
+        raise ValueError(tr("updater.err_bad_scheme", scheme=repr(parsed.scheme)))
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError("URL de atualização não pode conter credenciais embutidas.")
+        raise ValueError(tr("updater.err_url_credentials"))
     hostname = (parsed.hostname or "").lower()
     allowed_lower = {h.lower() for h in allowed_hosts}
     if not hostname or hostname not in allowed_lower:
-        raise ValueError(f"Host não autorizado para atualização: {hostname!r}")
+        raise ValueError(tr("updater.err_bad_host", host=repr(hostname)))
     if parsed.port is not None and parsed.port != 443:
-        raise ValueError(f"Porta não permitida em URL de atualização: {parsed.port!r}")
+        raise ValueError(tr("updater.err_bad_port", port=repr(parsed.port)))
     return cleaned
 
 
@@ -146,7 +147,7 @@ def _validate_asset_name(name: str) -> str:
         or ".." in name
         or ASSET_NAME_RE.match(name) is None
     ):
-        raise ValueError(f"Nome de asset inválido ou inseguro: {name!r}")
+        raise ValueError(tr("updater.err_bad_asset_name", name=repr(name)))
     return name
 
 
@@ -157,7 +158,7 @@ def parse_sha256_sidecar(
 ) -> str:
     """Extrai hash SHA-256 (64 hex minúsculos) de um arquivo sidecar ``.sha256``."""
     if not isinstance(text, str):
-        raise ValueError("Conteúdo SHA-256 inválido.")
+        raise ValueError(tr("updater.err_sha_content"))
     first_line = ""
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
@@ -165,21 +166,25 @@ def parse_sha256_sidecar(
             first_line = stripped
             break
     if not first_line:
-        raise ValueError("Arquivo .sha256 vazio.")
+        raise ValueError(tr("updater.err_sha_empty"))
 
     match = _SHA256_LINE_RE.match(first_line)
     if match is None:
-        raise ValueError("Formato inválido no arquivo .sha256.")
+        raise ValueError(tr("updater.err_sha_format"))
 
     digest = match.group(1).lower()
     fname = match.group(2)
     if fname is not None:
         fname_clean = fname.strip()
         if "/" in fname_clean or "\\" in fname_clean or ".." in fname_clean:
-            raise ValueError(f"Nome de arquivo inseguro no .sha256: {fname_clean!r}")
+            raise ValueError(tr("updater.err_sha_unsafe_name", name=repr(fname_clean)))
         if expected_filename is not None and fname_clean.lower() != expected_filename.lower():
             raise ValueError(
-                f"Arquivo .sha256 refere-se a '{fname_clean}', esperado '{expected_filename}'."
+                tr(
+                    "updater.err_sha_mismatch_name",
+                    found=fname_clean,
+                    expected=expected_filename,
+                )
             )
     return digest
 
@@ -371,7 +376,7 @@ class UpdateService:
                 status="error",
                 current_version=self._current_version,
                 runtime_mode=runtime_mode,
-                error_message="Verificação cancelada.",
+                error_message=tr("updater.err_check_cancelled"),
             )
 
         url = GITHUB_API_LATEST_TEMPLATE.format(repo=self._repo)
@@ -382,9 +387,9 @@ class UpdateService:
             payload = json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429):
-                msg = "Limite de requisições da API do GitHub atingido. Tente mais tarde."
+                msg = tr("updater.err_rate_limit")
             else:
-                msg = f"Erro HTTP {exc.code} ao verificar atualizações."
+                msg = tr("updater.err_http", code=exc.code)
             return UpdateCheckResult(
                 status="error",
                 current_version=self._current_version,
@@ -396,7 +401,7 @@ class UpdateService:
                 status="error",
                 current_version=self._current_version,
                 runtime_mode=runtime_mode,
-                error_message=f"Não foi possível verificar atualizações: {exc}",
+                error_message=tr("updater.err_check_failed", error=exc),
             )
 
         if not isinstance(payload, dict):
@@ -404,7 +409,7 @@ class UpdateService:
                 status="error",
                 current_version=self._current_version,
                 runtime_mode=runtime_mode,
-                error_message="Resposta inválida do servidor de atualizações.",
+                error_message=tr("updater.err_invalid_response"),
             )
 
         if payload.get("draft") or payload.get("prerelease"):
@@ -420,7 +425,7 @@ class UpdateService:
                 status="error",
                 current_version=self._current_version,
                 runtime_mode=runtime_mode,
-                error_message="Tag de versão inválida na release.",
+                error_message=tr("updater.err_invalid_tag"),
             )
 
         latest_version = tag_name.lstrip("vV")
@@ -470,33 +475,31 @@ class UpdateService:
         """Baixa asset + sidecar ``.sha256`` e garante integridade antes de publicar o arquivo."""
         safe_name = _validate_asset_name(asset.name)
         if sha256_asset is None:
-            raise ValueError(
-                f"Checksum SHA-256 obrigatório ausente para '{safe_name}'."
-            )
+            raise ValueError(tr("updater.err_sha_required", name=safe_name))
         if asset.size > self._max_download_bytes:
             raise ValueError(
-                f"Asset excede o limite máximo permitido ({self._max_download_bytes} bytes)."
+                tr("updater.err_asset_too_large", max_bytes=self._max_download_bytes)
             )
 
         asset_url = validate_https_url(asset.download_url)
         sha_url = validate_https_url(sha256_asset.download_url)
 
         if cancel_event is not None and cancel_event.is_set():
-            raise _CancelledError("Download cancelado.")
+            raise _CancelledError(tr("updater.err_dl_cancelled"))
 
         # 1. Baixa e valida o sidecar .sha256 primeiro
         sha_req = self._build_request(sha_url, accept="application/octet-stream")
         with self._open(sha_req) as sha_resp:
             sha_bytes = sha_resp.read(MAX_SIDECAR_BYTES + 1)
         if len(sha_bytes) > MAX_SIDECAR_BYTES:
-            raise ValueError("Arquivo .sha256 excede o tamanho máximo permitido.")
+            raise ValueError(tr("updater.err_sha_too_large"))
         expected_hash = parse_sha256_sidecar(
             sha_bytes.decode("utf-8", errors="strict"),
             expected_filename=safe_name,
         )
 
         if cancel_event is not None and cancel_event.is_set():
-            raise _CancelledError("Download cancelado.")
+            raise _CancelledError(tr("updater.err_dl_cancelled"))
 
         # 2. Baixa o binário em arquivo temporário dentro de dest_dir
         dest_root = Path(dest_dir)
@@ -519,18 +522,21 @@ class UpdateService:
                             total_hint = int(cl)
                 if total_hint > self._max_download_bytes:
                     raise ValueError(
-                        f"Download excede o limite máximo permitido ({self._max_download_bytes} bytes)."
+                        tr("updater.err_dl_too_large", max_bytes=self._max_download_bytes)
                     )
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
-                        raise _CancelledError("Download cancelado.")
+                        raise _CancelledError(tr("updater.err_dl_cancelled"))
                     chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
                     downloaded += len(chunk)
                     if downloaded > self._max_download_bytes:
                         raise ValueError(
-                            f"Download excedeu o limite máximo permitido ({self._max_download_bytes} bytes)."
+                            tr(
+                                "updater.err_dl_exceeded",
+                                max_bytes=self._max_download_bytes,
+                            )
                         )
                     hasher.update(chunk)
                     fh.write(chunk)
@@ -541,12 +547,10 @@ class UpdateService:
 
             actual_hash = hasher.hexdigest().lower()
             if not hmac.compare_digest(actual_hash, expected_hash):
-                raise ValueError(
-                    "Falha na verificação SHA-256: o arquivo baixado está corrompido ou adulterado."
-                )
+                raise ValueError(tr("updater.err_sha_verify_failed"))
 
             if cancel_event is not None and cancel_event.is_set():
-                raise _CancelledError("Download cancelado.")
+                raise _CancelledError(tr("updater.err_dl_cancelled"))
 
             retry_delays = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30)
             for attempt in range(len(retry_delays) + 1):
@@ -559,7 +563,7 @@ class UpdateService:
                     delay = retry_delays[attempt]
                     if cancel_event is not None:
                         if cancel_event.wait(delay):
-                            raise _CancelledError("Download cancelado.") from None
+                            raise _CancelledError(tr("updater.err_dl_cancelled")) from None
                     else:
                         time.sleep(delay)
             return final_path

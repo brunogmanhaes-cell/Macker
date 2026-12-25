@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.4.2] — 2026-12-25
+
+### Corrigido
+- **Biblioteca de Macros e IPC:** limite consistente de `16 MB` por arquivo (`MAX_MACRO_FILE_BYTES`) em carregamento e migração de legados; `os.walk` recursivo preservando subpastas e ignorando symlinks/pastas ocultas; cache de `tags` em listagem e preservação de `tags` ao duplicar macros (sem espaço extra no sufixo de cópia); limpeza segura de metadados órfãos apenas em varreduras completas sem erro de I/O; salvamento de novas macros respeitando a categoria filtrada; uso consistente de `display_name_from_path()` em Favoritar/Tags/Renomear; restauração de janela preservando estado maximizado (IPC e Bandeja); e bloqueio antecipado de caminhos UNC e extensões inválidas na abertura externa.
+- **Perfis e Elevação UAC:** aplicação inicial de perfil apenas quando diferente do perfil padrão (`default`), preservando configurações legadas; uso de atalhos efetivos (`_effective_hotkeys`) em gravação, reprodução e guarda de entrada do usuário; re-resolução correta de atalhos ao editar em Configurações mantendo overrides do perfil ativo; cópia de `hotkeys_override` ao criar perfil a partir do atual; reset seguro de `_update_cancel_event`, `_update_check_in_progress` e watcher recursivo de `macros/` ao cancelar reinício como Administrador; e liberação explícita de janelas auxiliares (`_destroy_aux_windows()`) somente no encerramento definitivo.
+- **Editor de Temas Personalizados:** formatação correta de `{name}` e `{path}` nas mensagens de status de exclusão e exportação; reversão automática da pré-visualização para o tema escuro ao excluir o último tema salvo; seleção consistente no combo quando há apenas 1 tema; e controle de rascunho inicial (`_initial_draft_pending`) evitando gravações acidentais ao aplicar sem alterações.
+- **Auto Clicker / Auto Key Presser:** alinhamento dos limites dos `QSpinBox` com `AutoClickerConfig` (coordenadas multi-monitor `-32768..32767`, horas `0..999`, jitter `0..60000 ms`) e resolução fiel de teclas estendidas e ABNT2 (`get_key_name` + `KeypadModifier`).
+- **Timeline Visual (Gantt) e Seletor de Posição Multi-monitor:** suporte a arraste em grupo (multi-drag) com pré-visualização simultânea de todas as barras selecionadas em um único passo de `Undo`/`Redo` (`shift_actions_timing`), correção de `Ctrl+Click` ao desselecionar sem disparar arraste, tooltip de eventos de mouse exibindo timestamp `{ms} ms`, e espelhos interativos (`_ScreenMirrorOverlay`) com mira visível e repasse de eventos em telas secundárias.
+- **Internacionalização `EN-US` 100% Completa:** eliminadas todas as sobrescritas PT-BR em runtime (`AutoClickerTab`, `MacroTab`, `MiniPipWindow`, `MainWindow`, `SettingsTab`), internacionalizados os diálogos (`OnboardingDialog`, `UpdateDialog`, `KeyEditDialog`, `HumanizationDialog`, `SimplifyMouseDialog`, `PositionPickerOverlay`), mensagens de domínio (`MouseEvent.describe()`, `HumanizationConfig.summary_label()`, `hotkey_validator`, `updater`, `timeline_model`) e catálogo `i18n.py` com 100% de paridade entre `PT_BR` e `EN_US` e zero chaves órfãs.
+
 ## [3.4.1] — 2026-12-25
 
 ### Corrigido

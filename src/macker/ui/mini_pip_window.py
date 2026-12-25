@@ -569,15 +569,17 @@ class MiniPipWindow(QWidget):
         _repolish(self._clicker_summary)
         self._clicks_badge.setText(str(clicks))
         pos_txt = (
-            "Teclado"
+            tr("pip.meta_keyboard")
             if config.target_kind == "keyboard"
             else (
                 f"{config.fixed_x}, {config.fixed_y}"
                 if config.position_mode == "fixed"
-                else "Cursor"
+                else tr("pip.meta_cursor")
             )
         )
-        self._clicker_meta.setText(f"Alvo: {target_label}  •  {pos_txt}")
+        self._clicker_meta.setText(
+            tr("pip.meta_target", target=target_label, detail=pos_txt)
+        )
         self._refresh_buttons()
 
     def set_clicker_clicks(self, clicks: int) -> None:
@@ -590,6 +592,10 @@ class MiniPipWindow(QWidget):
         self._expand_btn.setToolTip(tr("pip.expand_tooltip"))
         self._macro_lib_combo.setToolTip(tr("pip.macro_combo_tooltip"))
         self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._preset_combo.blockSignals(True)
+        if self._preset_combo.count() > 0:
+            self._preset_combo.setItemText(0, tr("common.custom"))
+        self._preset_combo.blockSignals(False)
         self._refresh_buttons()
 
     def _refresh_buttons(self) -> None:

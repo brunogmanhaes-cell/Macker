@@ -213,6 +213,9 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         self._drag_preview_start_ms: int = 0
         self._drag_preview_duration_ms: int = 1
         self._drag_moved: bool = False
+        self._multi_drag_origins: dict[str, int] = {}
+        self._multi_drag_delta_ms: int = 0
+        self._pending_collapse_id: str | None = None
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -603,7 +606,11 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         return (x - float(self.lane_header_width) + self._scroll_x_px()) / self._px_per_ms
 
     def _entry_rect(self, entry: _BarEntry) -> QRectF:
-        if self._drag_item_id == entry.item.item_id:
+        eid = entry.item.item_id
+        if self._multi_drag_origins and eid in self._multi_drag_origins:
+            start_ms = max(0, self._multi_drag_origins[eid] + self._multi_drag_delta_ms)
+            dur_ms = entry.duration_ms
+        elif self._drag_item_id == eid:
             start_ms = self._drag_preview_start_ms
             dur_ms = self._drag_preview_duration_ms
         else:
@@ -712,6 +719,9 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         self._drag_preview_start_ms = 0
         self._drag_preview_duration_ms = 1
         self._drag_moved = False
+        self._multi_drag_origins = {}
+        self._multi_drag_delta_ms = 0
+        self._pending_collapse_id = None
 
     def _cancel_drag(self) -> None:
         if self._drag_item_id is None:
@@ -769,16 +779,26 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         if kb_hit is not None:
             entry, mode = kb_hit
             item = entry.item
+            deselected = False
+            preserve_multi = False
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 if item.item_id in self._selected_set:
                     new_sel = [sid for sid in self._selected_ids if sid != item.item_id]
+                    deselected = True
                 else:
                     new_sel = [*self._selected_ids, item.item_id]
                 self.set_selected_ids(new_sel, emit=True)
+            elif (
+                item.item_id in self._selected_set
+                and len(self._selected_ids) > 1
+                and mode == "move"
+            ):
+                preserve_multi = True
+                self._pending_collapse_id = item.item_id
             else:
                 self.set_selected_ids([item.item_id], emit=True)
 
-            if not self._busy and item.editable and not item.is_live:
+            if not deselected and not self._busy and item.editable and not item.is_live:
                 self._drag_item_id = item.item_id
                 self._drag_mode = mode
                 self._drag_origin_x = pos.x()
@@ -787,6 +807,15 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                 self._drag_preview_start_ms = entry.start_ms
                 self._drag_preview_duration_ms = entry.duration_ms
                 self._drag_moved = False
+                if preserve_multi:
+                    self._multi_drag_origins = {
+                        sid: e.start_ms
+                        for sid in self._selected_ids
+                        if (e := self._entry_by_id.get(sid)) is not None
+                        and e.item.editable
+                        and not e.item.is_live
+                    }
+                    self._multi_drag_delta_ms = 0
                 if mode in ("resize_left", "resize_right"):
                     self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
                 else:
@@ -836,6 +865,8 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             )
             self._drag_preview_start_ms = new_start
             self._drag_preview_duration_ms = new_dur
+            if self._multi_drag_origins:
+                self._multi_drag_delta_ms = new_start - self._drag_orig_start_ms
             self.viewport().update()
             event.accept()
             return
@@ -897,11 +928,19 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             new_dur = self._drag_preview_duration_ms
             moved = self._drag_moved
             busy = self._busy
+            multi_ids = list(self._multi_drag_origins.keys())
+            multi_delta = self._multi_drag_delta_ms
+            pending_collapse = self._pending_collapse_id
             self._clear_drag()
             self.viewport().unsetCursor()
             self.viewport().update()
-            if moved and not busy and (new_start != orig_start or new_dur != orig_dur):
-                self.timing_committed.emit(item_id, new_start, new_dur)
+            if moved and not busy:
+                if len(multi_ids) > 1 and multi_delta != 0:
+                    self.multi_shift_committed.emit(multi_ids, multi_delta)
+                elif new_start != orig_start or new_dur != orig_dur:
+                    self.timing_committed.emit(item_id, new_start, new_dur)
+            elif not moved and pending_collapse is not None:
+                self.set_selected_ids([pending_collapse], emit=True)
             event.accept()
             return
 
@@ -1060,11 +1099,10 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                 continue
 
             start_idx, end_idx = self._visible_entry_slice(lane, vis_start_ms, vis_end_ms)
-            drag_drawn = False
+            drawn_ids: set[str] = set()
             for idx in range(start_idx, end_idx):
                 entry = lane.entries[idx]
-                if entry.item.item_id == self._drag_item_id:
-                    drag_drawn = True
+                drawn_ids.add(entry.item.item_id)
                 self._paint_keyboard_bar(
                     painter,
                     entry,
@@ -1076,9 +1114,16 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                     border_strong=border_strong,
                 )
 
-            # Garante que a barra sendo arrastada fique desenhada mesmo fora do slice original
-            if not drag_drawn and self._drag_item_id is not None:
-                drag_entry = self._entry_by_id.get(self._drag_item_id)
+            # Garante que barras sendo arrastadas fiquem desenhadas mesmo fora do slice original
+            extra_drag_ids = (
+                self._multi_drag_origins.keys()
+                if self._multi_drag_origins
+                else ([self._drag_item_id] if self._drag_item_id is not None else ())
+            )
+            for drag_id in extra_drag_ids:
+                if drag_id in drawn_ids:
+                    continue
+                drag_entry = self._entry_by_id.get(drag_id)
                 if drag_entry is not None and drag_entry.lane_idx == lane_idx:
                     drag_rect = self._entry_rect(drag_entry)
                     if drag_rect.right() >= header_w and drag_rect.left() <= float(vp_w):

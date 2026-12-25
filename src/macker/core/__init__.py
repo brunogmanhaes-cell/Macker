@@ -51,6 +51,7 @@ if TYPE_CHECKING:
         clear_default_macros_dir_cache,
         create_library_category,
         delete_library_macro,
+        display_name_from_path,
         duplicate_library_macro,
         ensure_macros_dir,
         get_app_base_dir,
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     from .recorder import LiveKeyHold, LiveRecordingSnapshot, MacroRecorderService
     from .sound_feedback import SoundEvent, play_feedback_tone
     from .storage import (
+        MAX_MACRO_FILE_BYTES,
         get_default_config_path,
         get_default_library_meta_path,
         load_config,
@@ -149,6 +151,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "clear_default_macros_dir_cache": ("library", "clear_default_macros_dir_cache"),
     "create_library_category": ("library", "create_library_category"),
     "delete_library_macro": ("library", "delete_library_macro"),
+    "display_name_from_path": ("library", "display_name_from_path"),
     "duplicate_library_macro": ("library", "duplicate_library_macro"),
     "ensure_macros_dir": ("library", "ensure_macros_dir"),
     "get_app_base_dir": ("library", "get_app_base_dir"),
@@ -187,6 +190,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SoundEvent": ("sound_feedback", "SoundEvent"),
     "play_feedback_tone": ("sound_feedback", "play_feedback_tone"),
     # storage
+    "MAX_MACRO_FILE_BYTES": ("storage", "MAX_MACRO_FILE_BYTES"),
     "get_default_config_path": ("storage", "get_default_config_path"),
     "get_default_library_meta_path": ("storage", "get_default_library_meta_path"),
     "load_config": ("storage", "load_config"),
@@ -237,6 +241,7 @@ __all__ = [
     "LiveRecordingSnapshot",
     "MACRO_FILE_EXTENSIONS",
     "MAX_DOWNLOAD_BYTES",
+    "MAX_MACRO_FILE_BYTES",
     "MacroEditorService",
     "MacroMetaEntry",
     "MacroPlayerService",
@@ -261,6 +266,7 @@ __all__ = [
     "create_library_category",
     "delete_library_macro",
     "detect_runtime_mode",
+    "display_name_from_path",
     "duplicate_library_macro",
     "ensure_macros_dir",
     "get_app_base_dir",

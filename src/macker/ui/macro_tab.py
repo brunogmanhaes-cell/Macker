@@ -94,7 +94,7 @@ class HumanizationDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Humanização da Macro")
+        self.setWindowTitle(tr("macro.humanize_title"))
         self.setModal(True)
         self.setMinimumWidth(360)
         t = get_tokens(theme)
@@ -103,9 +103,7 @@ class HumanizationDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        hint = QLabel(
-            "Variações sutis em user-mode (tudo 0/desmarcado mantém reprodução 100% determinística)."
-        )
+        hint = QLabel(tr("macro.humanize_hint"))
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
         layout.addWidget(hint)
@@ -132,7 +130,7 @@ class HumanizationDialog(QDialog):
         self._delay_jitter_spin.setSuffix(" ms")
         self._delay_jitter_spin.setValue(config.cycle_delay_jitter_ms)
 
-        self._cb_smooth = QCheckBox("Curvas suaves de mouse (Bézier > 40 px)")
+        self._cb_smooth = QCheckBox(tr("macro.humanize_smooth"))
         self._cb_smooth.setChecked(config.smooth_mouse_curves)
 
         self._curve_steps_spin = QSpinBox()
@@ -141,14 +139,14 @@ class HumanizationDialog(QDialog):
         self._curve_steps_spin.setEnabled(config.smooth_mouse_curves)
         self._cb_smooth.toggled.connect(self._curve_steps_spin.setEnabled)
 
-        form.addRow("Variação de velocidade:", self._speed_var_spin)
-        form.addRow("Jitter de duração da tecla:", self._key_jitter_spin)
-        form.addRow("Jitter da pausa entre ciclos:", self._delay_jitter_spin)
+        form.addRow(tr("macro.humanize_speed"), self._speed_var_spin)
+        form.addRow(tr("macro.humanize_key_jitter"), self._key_jitter_spin)
+        form.addRow(tr("macro.humanize_delay_jitter"), self._delay_jitter_spin)
         form.addRow("", self._cb_smooth)
-        form.addRow("Passos da curva:", self._curve_steps_spin)
+        form.addRow(tr("macro.humanize_steps"), self._curve_steps_spin)
         layout.addLayout(form)
 
-        reset_btn = QPushButton("Zerar (Determinístico)")
+        reset_btn = QPushButton(tr("macro.humanize_reset"))
         reset_btn.setObjectName("ghostBtn")
         reset_btn.clicked.connect(self._reset_defaults)
 
@@ -193,7 +191,7 @@ class SimplifyMouseDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._mouse_events = mouse_events
-        self.setWindowTitle("Otimizar movimentos do mouse")
+        self.setWindowTitle(tr("macro.simplify_title"))
         self.setModal(True)
         self.setMinimumWidth(360)
         t = get_tokens(theme)
@@ -202,16 +200,14 @@ class SimplifyMouseDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        hint = QLabel(
-            "Remove pontos redundantes de movimento mantendo 100% dos cliques, scroll e âncoras intactos."
-        )
+        hint = QLabel(tr("macro.simplify_hint"))
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
         layout.addWidget(hint)
 
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
-        ctrl_lbl = QLabel("Tolerância:")
+        ctrl_lbl = QLabel(tr("macro.simplify_tolerance"))
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setRange(10, 100)  # 1.0 .. 10.0 px (x10)
         self._slider.setSingleStep(5)
@@ -258,7 +254,9 @@ class SimplifyMouseDialog(QDialog):
         eps = float(self._spin.value())
         _, before, after = preview_simplify_mouse_movement(self._mouse_events, eps)
         pct = ((before - after) / before * 100.0) if before > 0 else 0.0
-        self._preview_lbl.setText(f"Movimentos: {before} → {after} (-{pct:.0f}%)")
+        self._preview_lbl.setText(
+            tr("macro.simplify_preview", before=before, after=after, pct=f"{pct:.0f}")
+        )
 
     def epsilon_px(self) -> float:
         return float(self._spin.value())
@@ -567,42 +565,42 @@ class MacroTab(QWidget):
         cap_layout.setContentsMargins(12, 10, 12, 10)
         cap_layout.setSpacing(8)
 
-        cap_title = QLabel("CAPTURAR")
-        cap_title.setObjectName("sectionTitle")
-        cap_layout.addWidget(cap_title)
+        self._cap_title = QLabel(tr("macro.card_capture"))
+        self._cap_title.setObjectName("sectionTitle")
+        cap_layout.addWidget(self._cap_title)
 
         self._checks_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
 
-        self._cb_keyboard = QCheckBox("Teclado")
+        self._cb_keyboard = QCheckBox(tr("macro.filter_keyboard"))
         self._cb_keyboard.setChecked(True)
         self._cb_keyboard.setMinimumHeight(22)
-        self._cb_keyboard.setToolTip("Registra teclas pressionadas, mantidas e simultâneas.")
+        self._cb_keyboard.setToolTip(tr("macro.filter_keyboard_tooltip"))
 
-        self._cb_mouse_buttons = QCheckBox("Cliques")
+        self._cb_mouse_buttons = QCheckBox(tr("macro.filter_mouse_clicks"))
         self._cb_mouse_buttons.setChecked(True)
         self._cb_mouse_buttons.setMinimumHeight(22)
-        self._cb_mouse_buttons.setToolTip("Registra botões e scroll do mouse.")
+        self._cb_mouse_buttons.setToolTip(tr("macro.filter_mouse_clicks_tooltip"))
 
-        self._cb_mouse_move = QCheckBox("Movimento")
+        self._cb_mouse_move = QCheckBox(tr("macro.filter_mouse_move"))
         self._cb_mouse_move.setChecked(True)
         self._cb_mouse_move.setMinimumHeight(22)
-        self._cb_mouse_move.setToolTip("Registra trajetórias do cursor.")
+        self._cb_mouse_move.setToolTip(tr("macro.filter_mouse_move_tooltip"))
 
         for cb in (self._cb_keyboard, self._cb_mouse_buttons, self._cb_mouse_move):
             cb.stateChanged.connect(self._on_filter_ui_changed)
             self._checks_host.addWidget(cb)
         cap_layout.addWidget(self._checks_host)
 
-        throttle_lbl = QLabel("Amostragem:")
-        throttle_lbl.setObjectName("mutedLabel")
+        self._throttle_lbl = QLabel(tr("macro.filter_throttle_label"))
+        self._throttle_lbl.setObjectName("mutedLabel")
         self._throttle_spin = QSpinBox()
         self._throttle_spin.setRange(0, 500)
         self._throttle_spin.setValue(10)
         self._throttle_spin.setSuffix(" ms")
         self._throttle_spin.setMinimumHeight(28)
-        self._throttle_spin.setToolTip("Intervalo mínimo entre pontos de movimento do mouse.")
+        self._throttle_spin.setToolTip(tr("macro.filter_throttle_tooltip"))
         self._throttle_spin.valueChanged.connect(self._on_filter_ui_changed)
-        cap_layout.addWidget(_inline_pair(throttle_lbl, self._throttle_spin))
+        cap_layout.addWidget(_inline_pair(self._throttle_lbl, self._throttle_spin))
 
         self._playback_card = QFrame()
         self._playback_card.setObjectName("card")
@@ -610,26 +608,26 @@ class MacroTab(QWidget):
         play_layout.setContentsMargins(12, 10, 12, 10)
         play_layout.setSpacing(8)
 
-        play_title = QLabel("REPRODUÇÃO")
-        play_title.setObjectName("sectionTitle")
-        play_layout.addWidget(play_title)
+        self._play_title = QLabel(tr("macro.card_playback"))
+        self._play_title.setObjectName("sectionTitle")
+        play_layout.addWidget(self._play_title)
 
         name_row = QHBoxLayout()
         name_row.setSpacing(8)
-        name_lbl = QLabel("Nome:")
-        name_lbl.setObjectName("mutedLabel")
-        self._name_edit = QLineEdit("Nova Macro")
+        self._name_lbl = QLabel(tr("macro.name_label"))
+        self._name_lbl.setObjectName("mutedLabel")
+        self._name_edit = QLineEdit(tr("macro.new_macro_name"))
         self._name_edit.setMinimumHeight(28)
         self._name_edit.installEventFilter(self)
         self._name_edit.textChanged.connect(self._on_macro_meta_changed)
-        name_row.addWidget(name_lbl)
+        name_row.addWidget(self._name_lbl)
         name_row.addWidget(self._name_edit, 1)
         play_layout.addLayout(name_row)
 
         self._params_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
 
-        spd_lbl = QLabel("Vel:")
-        spd_lbl.setObjectName("mutedLabel")
+        self._spd_lbl = QLabel(tr("macro.speed_label"))
+        self._spd_lbl.setObjectName("mutedLabel")
         self._speed_spin = QDoubleSpinBox()
         self._speed_spin.setRange(0.1, 10.0)
         self._speed_spin.setSingleStep(0.25)
@@ -640,8 +638,8 @@ class MacroTab(QWidget):
         self._speed_spin.setMinimumHeight(28)
         self._speed_spin.valueChanged.connect(self._on_macro_meta_changed)
 
-        rep_lbl = QLabel("Rep:")
-        rep_lbl.setObjectName("mutedLabel")
+        self._rep_lbl = QLabel(tr("macro.repeat_label"))
+        self._rep_lbl.setObjectName("mutedLabel")
         self._repeat_spin = QSpinBox()
         self._repeat_spin.setRange(1, 100_000)
         self._repeat_spin.setValue(1)
@@ -654,37 +652,37 @@ class MacroTab(QWidget):
         self._infinity_btn.setCheckable(True)
         self._infinity_btn.setIconSize(QSize(16, 16))
         self._infinity_btn.setMinimumHeight(28)
-        self._infinity_btn.setToolTip("Repetição infinita")
+        self._infinity_btn.setToolTip(tr("macro.infinity_tooltip"))
         self._infinity_btn.toggled.connect(self._on_infinity_toggled)
 
-        delay_lbl = QLabel("Pausa:")
-        delay_lbl.setObjectName("mutedLabel")
+        self._delay_lbl = QLabel(tr("macro.delay_label"))
+        self._delay_lbl.setObjectName("mutedLabel")
         self._cycle_delay_spin = QSpinBox()
         self._cycle_delay_spin.setRange(0, 600_000)
         self._cycle_delay_spin.setSingleStep(50)
         self._cycle_delay_spin.setSuffix(" ms")
         self._cycle_delay_spin.setMinimumWidth(82)
         self._cycle_delay_spin.setMinimumHeight(28)
-        self._cycle_delay_spin.setToolTip("Espera entre repetições da macro.")
+        self._cycle_delay_spin.setToolTip(tr("macro.delay_tooltip"))
         self._cycle_delay_spin.valueChanged.connect(self._on_macro_meta_changed)
 
-        act_lbl = QLabel("Ativação:")
-        act_lbl.setObjectName("mutedLabel")
+        self._activation_lbl = QLabel(tr("macro.activation_label"))
+        self._activation_lbl.setObjectName("mutedLabel")
         self._activation_combo = StableComboBox()
-        self._activation_combo.addItem("Alternar (Toggle)", "toggle")
-        self._activation_combo.addItem("Segurar (Hold)", "hold")
+        self._activation_combo.addItem(tr("macro.activation_toggle"), "toggle")
+        self._activation_combo.addItem(tr("macro.activation_hold"), "hold")
         self._activation_combo.setMinimumHeight(28)
-        self._activation_combo.setToolTip(
-            "Alternar inicia/para ao pressionar o atalho. Segurar executa enquanto o atalho estiver pressionado."
-        )
+        self._activation_combo.setToolTip(tr("macro.activation_tooltip"))
         self._activation_combo.currentIndexChanged.connect(self._on_macro_meta_changed)
 
-        self._params_host.addWidget(_inline_pair(spd_lbl, self._speed_spin))
+        self._params_host.addWidget(_inline_pair(self._spd_lbl, self._speed_spin))
         self._params_host.addWidget(
-            _inline_pair(rep_lbl, self._repeat_spin, self._infinity_btn)
+            _inline_pair(self._rep_lbl, self._repeat_spin, self._infinity_btn)
         )
-        self._params_host.addWidget(_inline_pair(delay_lbl, self._cycle_delay_spin))
-        self._params_host.addWidget(_inline_pair(act_lbl, self._activation_combo))
+        self._params_host.addWidget(_inline_pair(self._delay_lbl, self._cycle_delay_spin))
+        self._params_host.addWidget(
+            _inline_pair(self._activation_lbl, self._activation_combo)
+        )
         self._humanize_btn = QPushButton("Humanização...")
         self._humanize_btn.setObjectName("ghostBtn")
         self._humanize_btn.setMinimumHeight(28)
@@ -708,63 +706,59 @@ class MacroTab(QWidget):
 
         self._toolbar_host = FlowContainer(margin=0, h_spacing=6, v_spacing=6)
 
-        self._add_key_btn = QPushButton("Tecla")
+        self._add_key_btn = QPushButton(tr("macro.add_key"))
         self._add_key_btn.setObjectName("iconToolBtn")
-        self._add_key_btn.setToolTip("Adicionar ação de teclado")
+        self._add_key_btn.setToolTip(tr("macro.add_key_tooltip"))
         self._add_key_btn.clicked.connect(self._on_add_key)
 
-        self._edit_key_btn = QPushButton("Editar")
+        self._edit_key_btn = QPushButton(tr("macro.edit_key"))
         self._edit_key_btn.setObjectName("iconToolBtn")
-        self._edit_key_btn.setToolTip("Editar tecla, início e duração")
+        self._edit_key_btn.setToolTip(tr("macro.edit_key_tooltip"))
         self._edit_key_btn.clicked.connect(self._on_edit_selected)
 
         self._up_btn = QPushButton()
         self._up_btn.setObjectName("iconToolBtn")
-        self._up_btn.setToolTip("Subir tecla")
+        self._up_btn.setToolTip(tr("macro.up_tooltip"))
         self._up_btn.clicked.connect(self._on_move_up)
 
         self._down_btn = QPushButton()
         self._down_btn.setObjectName("iconToolBtn")
-        self._down_btn.setToolTip("Descer tecla")
+        self._down_btn.setToolTip(tr("macro.down_tooltip"))
         self._down_btn.clicked.connect(self._on_move_down)
 
         self._undo_btn = QPushButton()
         self._undo_btn.setObjectName("iconToolBtn")
-        self._undo_btn.setToolTip("Desfazer (Ctrl+Z)")
+        self._undo_btn.setToolTip(tr("macro.undo_tooltip"))
         self._undo_btn.clicked.connect(self._on_undo)
 
         self._redo_btn = QPushButton()
         self._redo_btn.setObjectName("iconToolBtn")
-        self._redo_btn.setToolTip("Refazer (Ctrl+Y)")
+        self._redo_btn.setToolTip(tr("macro.redo_tooltip"))
         self._redo_btn.clicked.connect(self._on_redo)
 
-        self._trim_btn = QPushButton("Aparar")
+        self._trim_btn = QPushButton(tr("macro.trim"))
         self._trim_btn.setObjectName("iconToolBtn")
-        self._trim_btn.setToolTip("Remover tempo morto antes do primeiro evento")
+        self._trim_btn.setToolTip(tr("macro.trim_tooltip"))
         self._trim_btn.clicked.connect(self._on_trim_silence)
 
-        self._simplify_mouse_btn = QPushButton("Otimizar mouse...")
+        self._simplify_mouse_btn = QPushButton(tr("macro.simplify"))
         self._simplify_mouse_btn.setObjectName("iconToolBtn")
-        self._simplify_mouse_btn.setToolTip(
-            "Compactar pontos redundantes de movimento do mouse (Ramer-Douglas-Peucker)"
-        )
+        self._simplify_mouse_btn.setToolTip(tr("macro.simplify_tooltip"))
         self._simplify_mouse_btn.clicked.connect(self._on_simplify_mouse)
 
-        self._shift_btn = QPushButton("±ms")
+        self._shift_btn = QPushButton(tr("macro.shift"))
         self._shift_btn.setObjectName("iconToolBtn")
-        self._shift_btn.setToolTip("Deslocar início (±ms) das teclas selecionadas")
+        self._shift_btn.setToolTip(tr("macro.shift_tooltip"))
         self._shift_btn.clicked.connect(self._on_shift_selected)
 
-        self._remove_all_key_btn = QPushButton("Limpar tecla")
+        self._remove_all_key_btn = QPushButton(tr("macro.remove_all_key"))
         self._remove_all_key_btn.setObjectName("iconToolBtn")
-        self._remove_all_key_btn.setToolTip(
-            "Remover todas as ocorrências da tecla selecionada"
-        )
+        self._remove_all_key_btn.setToolTip(tr("macro.remove_all_key_tooltip"))
         self._remove_all_key_btn.clicked.connect(self._on_delete_all_of_selected_key)
 
-        self._delete_btn = QPushButton("Excluir")
+        self._delete_btn = QPushButton(tr("macro.delete"))
         self._delete_btn.setObjectName("iconToolBtn")
-        self._delete_btn.setToolTip("Excluir teclas selecionadas (Delete)")
+        self._delete_btn.setToolTip(tr("macro.delete_tooltip"))
         self._delete_btn.clicked.connect(self._on_delete_selected)
 
         self._search_edit = QLineEdit()
@@ -899,6 +893,9 @@ class MacroTab(QWidget):
         self._timeline_canvas.timing_committed.connect(
             self._on_canvas_timing_committed
         )
+        self._timeline_canvas.multi_shift_committed.connect(
+            self._on_canvas_multi_shift_committed
+        )
         self._timeline_canvas.action_activated.connect(
             self._on_canvas_action_activated
         )
@@ -987,14 +984,14 @@ class MacroTab(QWidget):
         t = get_tokens(self._theme)
         fg = t["text"]
         if self._cards_collapsed:
-            self._toggle_cards_btn.setText("Mostrar cards")
+            self._toggle_cards_btn.setText(tr("macro.cards_show"))
             self._toggle_cards_btn.setIcon(make_icon("chevron_down", fg, 14))
         else:
-            self._toggle_cards_btn.setText("Ocultar cards")
+            self._toggle_cards_btn.setText(tr("macro.cards_hide"))
             self._toggle_cards_btn.setIcon(make_icon("chevron_up", fg, 14))
 
     def get_macro_name(self) -> str:
-        return self._name_edit.text().strip() or "Nova Macro"
+        return self._name_edit.text().strip() or tr("macro.new_macro_name")
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -1322,16 +1319,49 @@ class MacroTab(QWidget):
             tr("macro.cards_show") if self._cards_collapsed else tr("macro.cards_hide")
         )
         self._toggle_cards_btn.setToolTip(tr("macro.cards_toggle_tooltip"))
+        self._cap_title.setText(tr("macro.card_capture"))
+        self._play_title.setText(tr("macro.card_playback"))
+        self._name_lbl.setText(tr("macro.name_label"))
+        self._spd_lbl.setText(tr("macro.speed_label"))
+        self._rep_lbl.setText(tr("macro.repeat_label"))
+        self._infinity_btn.setToolTip(tr("macro.infinity_tooltip"))
+        self._delay_lbl.setText(tr("macro.delay_label"))
+        self._cycle_delay_spin.setToolTip(tr("macro.delay_tooltip"))
+        self._activation_lbl.setText(tr("macro.activation_label"))
+        self._activation_combo.setToolTip(tr("macro.activation_tooltip"))
+        cur_act = self._activation_combo.currentData()
+        self._activation_combo.blockSignals(True)
+        self._activation_combo.setItemText(0, tr("macro.activation_toggle"))
+        self._activation_combo.setItemText(1, tr("macro.activation_hold"))
+        act_idx = self._activation_combo.findData(cur_act)
+        self._activation_combo.setCurrentIndex(act_idx if act_idx >= 0 else 0)
+        self._activation_combo.blockSignals(False)
         self._cb_keyboard.setText(tr("macro.filter_keyboard"))
+        self._cb_keyboard.setToolTip(tr("macro.filter_keyboard_tooltip"))
         self._cb_mouse_buttons.setText(tr("macro.filter_mouse_clicks"))
+        self._cb_mouse_buttons.setToolTip(tr("macro.filter_mouse_clicks_tooltip"))
         self._cb_mouse_move.setText(tr("macro.filter_mouse_move"))
+        self._cb_mouse_move.setToolTip(tr("macro.filter_mouse_move_tooltip"))
+        self._throttle_lbl.setText(tr("macro.filter_throttle_label"))
+        self._throttle_spin.setToolTip(tr("macro.filter_throttle_tooltip"))
         self._add_key_btn.setText(tr("macro.add_key"))
+        self._add_key_btn.setToolTip(tr("macro.add_key_tooltip"))
         self._edit_key_btn.setText(tr("macro.edit_key"))
+        self._edit_key_btn.setToolTip(tr("macro.edit_key_tooltip"))
+        self._up_btn.setToolTip(tr("macro.up_tooltip"))
+        self._down_btn.setToolTip(tr("macro.down_tooltip"))
+        self._undo_btn.setToolTip(tr("macro.undo_tooltip"))
+        self._redo_btn.setToolTip(tr("macro.redo_tooltip"))
         self._trim_btn.setText(tr("macro.trim"))
+        self._trim_btn.setToolTip(tr("macro.trim_tooltip"))
         self._simplify_mouse_btn.setText(tr("macro.simplify"))
+        self._simplify_mouse_btn.setToolTip(tr("macro.simplify_tooltip"))
         self._shift_btn.setText(tr("macro.shift"))
+        self._shift_btn.setToolTip(tr("macro.shift_tooltip"))
         self._remove_all_key_btn.setText(tr("macro.remove_all_key"))
+        self._remove_all_key_btn.setToolTip(tr("macro.remove_all_key_tooltip"))
         self._delete_btn.setText(tr("macro.delete"))
+        self._delete_btn.setToolTip(tr("macro.delete_tooltip"))
         self._search_edit.setPlaceholderText(tr("macro.search_placeholder"))
         self._cb_keyboard_only.setText(tr("macro.keyboard_only"))
         self._humanize_btn.setText(tr("macro.humanize_btn"))
@@ -1624,6 +1654,24 @@ class MacroTab(QWidget):
         self.refresh_timeline(select_item_id=action_id)
         self.document_changed.emit()
 
+    def _on_canvas_multi_shift_committed(
+        self, action_ids: list[str], delta_ms: int
+    ) -> None:
+        if self._is_busy or not action_ids or int(delta_ms) == 0:
+            return
+        kb_ids = {a.id for a in self._editor.document.keyboard_actions}
+        editable_ids = [aid for aid in action_ids if aid in kb_ids]
+        if not editable_ids:
+            return
+        try:
+            self._editor.shift_actions_timing(editable_ids, int(delta_ms))
+        except (ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline()
+        self._timeline_canvas.set_selected_ids(editable_ids, emit=False)
+        self.document_changed.emit()
+
     def _on_canvas_action_activated(self, action_id: str) -> None:
         if self._is_busy:
             return
@@ -1646,10 +1694,14 @@ class MacroTab(QWidget):
             self._table.scrollToBottom()
 
         kb_total = len(snapshot.keyboard_actions) + len(snapshot.active_keys)
-        prefix = "Anexando ao vivo" if appending else "Gravando ao vivo"
+        key = "macro.summary_live_append" if appending else "macro.summary_live"
         self._summary_label.setText(
-            f"{prefix}  •  Teclado: {kb_total}  •  "
-            f"Mouse: {len(snapshot.mouse_events)}  •  Tempo: {snapshot.elapsed_ms} ms"
+            tr(
+                key,
+                kb=kb_total,
+                ms=len(snapshot.mouse_events),
+                elapsed=snapshot.elapsed_ms,
+            )
         )
 
     def refresh_timeline(self, select_item_id: str | None = None) -> None:
@@ -1663,12 +1715,18 @@ class MacroTab(QWidget):
         self._timeline_canvas.set_items(items, total_duration_ms=total_ms)
 
         filter_suffix = (
-            f"  •  Exibindo: {len(items)}" if self._search_edit.text().strip() else ""
+            tr("macro.summary_showing", count=len(items))
+            if self._search_edit.text().strip()
+            else ""
         )
         self._summary_label.setText(
-            f"Teclado: {len(doc.keyboard_actions)}  •  "
-            f"Mouse: {len(doc.mouse_events)} (somente leitura)  •  "
-            f"Duração: {doc.total_duration_ms} ms{filter_suffix}"
+            tr(
+                "macro.summary_idle",
+                kb=len(doc.keyboard_actions),
+                ms=len(doc.mouse_events),
+                duration=doc.total_duration_ms,
+                suffix=filter_suffix,
+            )
         )
         self._play_btn.setEnabled(
             (not self._recording)

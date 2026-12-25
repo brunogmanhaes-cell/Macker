@@ -163,8 +163,15 @@ def test_ipc_server_ignores_external_shutdown_and_survives_stalled_client_withou
         ]
         k32.CreateFileW.restype = wintypes.HANDLE
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        stalled = k32.CreateFileW(pipe_name, 0xC0000000, 0, None, 3, 0, None)
-        assert stalled not in (0, None, ctypes.c_void_p(-1).value)
+        stalled = None
+        deadline = time.perf_counter() + 0.5
+        while time.perf_counter() < deadline:
+            h = k32.CreateFileW(pipe_name, 0xC0000000, 0, None, 3, 0, None)
+            if h not in (0, None, ctypes.c_void_p(-1).value):
+                stalled = h
+                break
+            time.sleep(0.01)
+        assert stalled is not None
         try:
             t0 = time.perf_counter()
             time.sleep(0.05)

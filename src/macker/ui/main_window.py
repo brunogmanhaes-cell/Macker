@@ -92,8 +92,12 @@ from macker.core.i18n import (
     set_language,
     tr,
 )
-from macker.core.library import is_supported_macro_file, sanitize_macro_filename
-from macker.core.storage import save_macro
+from macker.core.library import (
+    display_name_from_path,
+    is_supported_macro_file,
+    sanitize_macro_filename,
+)
+from macker.core.storage import get_default_library_meta_path, save_macro
 from macker.models import (
     DEFAULT_PROFILE_ID,
     AppConfig,
@@ -317,6 +321,14 @@ class MainWindow(QMainWindow):
         self._apply_loaded_config()
         self._refresh_target_windows(preserve_saved=True)
         self._init_macros_folder_and_watcher()
+        self._sync_profile_combos()
+        if self._config.active_profile_id.strip().lower() != DEFAULT_PROFILE_ID:
+            self.apply_profile(
+                self._config.active_profile_id,
+                interactive=False,
+                save_config_after=False,
+                respect_initial_macro=self._had_initial_macro_file,
+            )
         self._setup_tray()
         self._update_window_title()
         self._sync_pip_view()
@@ -531,10 +543,10 @@ class MainWindow(QMainWindow):
         self._pin_btn.setToolTip("Sempre no topo (Pin)")
         self._pin_btn.toggled.connect(self._on_pin_toggled)
 
-        self._palette_btn = QPushButton("Ctrl+K")
+        self._palette_btn = QPushButton(tr("header.palette_btn"))
         self._palette_btn.setObjectName("pipBtn")
         self._palette_btn.setIconSize(QSize(13, 13))
-        self._palette_btn.setToolTip(tr("palette.title"))
+        self._palette_btn.setToolTip(tr("header.palette_tooltip"))
         self._palette_btn.clicked.connect(
             lambda: self.open_command_palette(from_shortcut=False)
         )
@@ -558,7 +570,7 @@ class MainWindow(QMainWindow):
         self._profile_combo.setMinimumWidth(105)
         self._profile_combo.setMaximumWidth(145)
         self._profile_combo.setMinimumHeight(28)
-        self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._profile_combo.setToolTip(tr("header.profile_tooltip"))
         self._profile_combo.activated.connect(self._on_header_profile_activated)
         self._profile_combo.popup_hidden.connect(self._flush_pending_profile_refresh)
 
@@ -608,18 +620,20 @@ class MainWindow(QMainWindow):
         # Barra de status
         status_bar = QStatusBar()
         self.setStatusBar(status_bar)
-        status_bar.showMessage("Pronto.")
+        status_bar.showMessage(tr("status.ready"))
 
+        self._status_admin_lbl: QLabel | None = None
+        self._status_admin_btn: QPushButton | None = None
         if is_running_as_admin():
-            admin_lbl = QLabel("Admin")
-            admin_lbl.setStyleSheet("color: #22C55E; font-weight: 600; padding: 0 8px;")
-            status_bar.addPermanentWidget(admin_lbl)
+            self._status_admin_lbl = QLabel(tr("header.admin_badge"))
+            self._status_admin_lbl.setStyleSheet("color: #22C55E; font-weight: 600; padding: 0 8px;")
+            status_bar.addPermanentWidget(self._status_admin_lbl)
         else:
-            admin_btn = QPushButton("Elevar UAC")
-            admin_btn.setObjectName("ghostBtn")
-            admin_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
-            admin_btn.clicked.connect(self._on_restart_as_admin)
-            status_bar.addPermanentWidget(admin_btn)
+            self._status_admin_btn = QPushButton(tr("header.elevate_uac"))
+            self._status_admin_btn.setObjectName("ghostBtn")
+            self._status_admin_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+            self._status_admin_btn.clicked.connect(self._on_restart_as_admin)
+            status_bar.addPermanentWidget(self._status_admin_btn)
 
     def _connect_signals(self) -> None:
         self._bridge.record_toggle_requested.connect(
@@ -1117,6 +1131,42 @@ class MainWindow(QMainWindow):
         categories = list_library_categories(self._macros_dir)
         self._macro_tab.set_library_categories(categories)
         cat_filter, fav_only, query = self._macro_tab.get_library_filters()
+
+        if (
+            cat_filter is None
+            and not fav_only
+            and not query
+            and self._macros_dir is not None
+            and self._macros_dir.is_dir()
+        ):
+            all_disk_keys: list[str] = []
+            walk_ok = True
+            try:
+                for root, dirs, files in os.walk(self._macros_dir, followlinks=False):
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if not d.startswith(".") and not (Path(root) / d).is_symlink()
+                    ]
+                    root_path = Path(root)
+                    cat = (
+                        ""
+                        if root_path == self._macros_dir
+                        else root_path.relative_to(self._macros_dir).as_posix()
+                    )
+                    for fname in files:
+                        fpath = root_path / fname
+                        if not fpath.is_symlink() and is_supported_macro_file(fpath):
+                            all_disk_keys.append(f"{cat}/{fname}" if cat else fname)
+            except OSError:
+                walk_ok = False
+            if (
+                walk_ok
+                and len(all_disk_keys) > 0
+                and self._library_meta.prune_orphans(all_disk_keys) > 0
+            ):
+                save_library_meta(self._library_meta)
+
         self._library_entries = list_library_macros(
             directory=self._macros_dir,
             recursive=True,
@@ -1142,7 +1192,7 @@ class MainWindow(QMainWindow):
         self._library_meta.set_favorite(rel, favorite)
         save_library_meta(self._library_meta)
         self._refresh_macro_library()
-        name = Path(path_str).stem
+        name = display_name_from_path(Path(path_str))
         key = "library.status_fav_added" if favorite else "library.status_fav_removed"
         self.statusBar().showMessage(tr(key, name=name), 3000)
 
@@ -1162,9 +1212,11 @@ class MainWindow(QMainWindow):
         tags = [part.strip() for part in raw.split(",") if part.strip()]
         self._library_meta.set_tags(rel, tags)
         save_library_meta(self._library_meta)
+        if self._same_path(self._current_macro_path, Path(path_str)):
+            self._editor.document.tags = list(tags)
         self._refresh_macro_library()
         self.statusBar().showMessage(
-            tr("library.status_tags_updated", name=Path(path_str).stem), 3000
+            tr("library.status_tags_updated", name=display_name_from_path(Path(path_str))), 3000
         )
 
     def _on_move_macro_category(self, path_str: str) -> None:
@@ -1262,18 +1314,15 @@ class MainWindow(QMainWindow):
         if not src_path.exists():
             self._refresh_macro_library()
             return
-        old_rel = self._rel_macro_key(src_path)
         try:
-            new_path = duplicate_library_macro(src_path)
+            new_path = duplicate_library_macro(
+                src_path,
+                meta_path=get_default_library_meta_path(),
+                base_dir=self._macros_dir,
+            )
         except Exception as exc:
             QMessageBox.critical(self._dialog_parent(), "Erro ao duplicar macro", str(exc))
             return
-        new_rel = self._rel_macro_key(new_path)
-        if old_rel and new_rel:
-            tags = self._library_meta.get_entry(old_rel).tags
-            if tags:
-                self._library_meta.set_tags(new_rel, tags)
-                save_library_meta(self._library_meta)
         self._refresh_macro_library()
         self.statusBar().showMessage(f"Cópia criada: {new_path.name}", 4000)
 
@@ -1284,13 +1333,7 @@ class MainWindow(QMainWindow):
         if not old_path.exists():
             self._refresh_macro_library()
             return
-        current_label = old_path.name
-        if current_label.lower().endswith(".macker.json"):
-            current_label = current_label[: -len(".macker.json")]
-        elif current_label.lower().endswith(".macker"):
-            current_label = current_label[: -len(".macker")]
-        else:
-            current_label = old_path.stem
+        current_label = display_name_from_path(old_path)
 
         new_name, ok = QInputDialog.getText(
             self._dialog_parent(),
@@ -1364,8 +1407,8 @@ class MainWindow(QMainWindow):
             return
         ans = QMessageBox.question(
             self._dialog_parent(),
-            "Excluir macro",
-            f"Excluir permanentemente '{target.name}' da pasta macros/?",
+            tr("dialog.delete_macro_title"),
+            tr("dialog.delete_macro_body", name=target.name),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1459,7 +1502,9 @@ class MainWindow(QMainWindow):
                         break
 
         if preserve_saved and saved.is_window_targeted and selected_idx == 0:
-            self._target_combo.addItem(f"{saved.display_label()} (fechada)", saved)
+            self._target_combo.addItem(
+                f"{saved.display_label()} {tr('header.target_closed_suffix')}", saved
+            )
             selected_idx = self._target_combo.count() - 1
         elif preserve_saved and selected_idx > 0:
             sel_cfg = self._target_combo.itemData(selected_idx)
@@ -1566,7 +1611,7 @@ class MainWindow(QMainWindow):
         if self._autoclicker.is_running or self._player.is_playing:
             skip_ac_vk: int | None = None
             ac_cfg = self._config.autoclicker
-            ac_trigger = self._config.hotkeys.autoclicker_toggle
+            ac_trigger = self._effective_hotkeys.autoclicker_toggle
             if (
                 self._autoclicker.is_running
                 and ac_cfg.activation_mode == "hold"
@@ -1596,7 +1641,7 @@ class MainWindow(QMainWindow):
             )
             if self._config.show_hud and not self._pip_active:
                 self._hud.show_status(
-                    f"REC  {sec // 60:02d}:{sec % 60:02d}  •  {total_ev}",
+                    tr("hud.recording", mm=sec // 60, ss=sec % 60, count=total_ev),
                     "recording",
                     anchor_point=self._hud_anchor_point(),
                 )
@@ -1625,7 +1670,7 @@ class MainWindow(QMainWindow):
                 self._pip.set_macro_telemetry("Pausado (Usuário)")
                 if self._config.show_hud and not self._pip_active:
                     self._hud.show_status(
-                        "PAUSADO  •  Usuário",
+                        tr("hud.paused_user"),
                         "paused_user",
                         anchor_point=self._hud_anchor_point(),
                     )
@@ -1636,7 +1681,7 @@ class MainWindow(QMainWindow):
                 )
                 if self._config.show_hud and not self._pip_active:
                     self._hud.show_status(
-                        f"PLAY  {cyc}/{tot_txt}",
+                        tr("hud.playing", cycle=cyc, total=tot_txt),
                         "playing",
                         anchor_point=self._hud_anchor_point(),
                     )
@@ -1662,13 +1707,13 @@ class MainWindow(QMainWindow):
                 )
                 if self._config.show_hud and not self._pip_active:
                     self._hud.show_status(
-                        "PAUSADO  •  Usuário",
+                        tr("hud.paused_user"),
                         "paused_user",
                         anchor_point=self._hud_anchor_point(),
                     )
             elif self._config.show_hud and not self._pip_active:
                 self._hud.show_status(
-                    f"CLICKER  •  {clicks}",
+                    tr("hud.clicker", count=clicks),
                     "running",
                     anchor_point=self._hud_anchor_point(),
                 )
@@ -1682,7 +1727,7 @@ class MainWindow(QMainWindow):
         self._set_status_pill(f"EM {self._countdown_left}s", "countdown")
         if self._config.show_hud and not self._pip_active:
             self._hud.show_status(
-                f"INICIANDO EM {self._countdown_left}s",
+                tr("hud.countdown", seconds=self._countdown_left),
                 "countdown",
                 anchor_point=self._hud_anchor_point(),
             )
@@ -1780,8 +1825,8 @@ class MainWindow(QMainWindow):
             ignored_bindings=[
                 b
                 for b in (
-                    self._config.hotkeys.record_toggle,
-                    self._config.hotkeys.emergency_stop,
+                    self._effective_hotkeys.record_toggle,
+                    self._effective_hotkeys.emergency_stop,
                 )
                 if b is not None
             ],
@@ -1869,7 +1914,7 @@ class MainWindow(QMainWindow):
             )
         else:
             self.statusBar().showMessage(
-                "Interrompido: movimento do mouse/teclado detectado.",
+                tr("status.user_stopped"),
                 5000,
             )
 
@@ -1878,7 +1923,7 @@ class MainWindow(QMainWindow):
             self._user_input_guard.arm(
                 action=self._config.user_input_action,
                 threshold_px=self._config.user_move_threshold_px,
-                hotkeys=self._config.hotkeys,
+                hotkeys=self._effective_hotkeys,
                 initial_held_vks=self._hotkeys.get_pressed_vks(),
             )
         else:
@@ -2140,8 +2185,8 @@ class MainWindow(QMainWindow):
             return True
         ans = QMessageBox.question(
             self._dialog_parent(),
-            "Alterações não salvas",
-            "Existem alterações não salvas na macro atual. Deseja descartar?",
+            tr("dialog.unsaved_title"),
+            tr("dialog.unsaved_body"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -2210,6 +2255,7 @@ class MainWindow(QMainWindow):
 
         in_library = False
         save_dir = macros_dir
+        active_cat = ""
         if self._current_macro_path is not None:
             try:
                 in_library = self._current_macro_path.resolve().is_relative_to(
@@ -2222,6 +2268,11 @@ class MainWindow(QMainWindow):
                     str(self._current_macro_path.parent).lower()
                     == str(macros_dir).lower()
                 )
+        else:
+            cat_filter, _fav, _q = self._macro_tab.get_library_filters()
+            if cat_filter:
+                active_cat = cat_filter
+                save_dir = macros_dir / Path(*active_cat.split("/"))
         library_target = save_dir / f"{safe_name}{preferred_ext}"
 
         if self._current_macro_path is not None and not in_library:
@@ -2247,6 +2298,10 @@ class MainWindow(QMainWindow):
         try:
             if save_to_external:
                 saved = save_macro(doc, target_path)
+            elif active_cat:
+                saved = save_macro_to_library(
+                    doc, directory=macros_dir, category=active_cat, extension=preferred_ext
+                )
             else:
                 saved = save_macro_to_library(
                     doc, directory=save_dir, extension=preferred_ext
@@ -2261,11 +2316,11 @@ class MainWindow(QMainWindow):
         self._update_window_title()
         self._refresh_macro_library()
         self._schedule_config_save()
-        label = (
-            saved.name
-            if save_to_external
-            else f"macros/{saved.name}"
-        )
+        if save_to_external:
+            label = saved.name
+        else:
+            rel_saved = self._rel_macro_key(saved)
+            label = f"macros/{rel_saved or saved.name}"
         self.statusBar().showMessage(f"Salva em {label}", 4000)
 
     # --- Configurações, Tema e UAC ---
@@ -2712,11 +2767,8 @@ class MainWindow(QMainWindow):
 
     def _on_hotkeys_changed(self, hotkeys: HotkeyConfig) -> None:
         self._config.hotkeys = hotkeys
-        self._effective_hotkeys = HotkeyConfig.from_dict(hotkeys.to_dict())
-        self._hotkeys.set_config(hotkeys)
-        self._macro_tab.set_hotkey_labels(hotkeys)
-        self._clicker_tab.set_hotkey_labels(hotkeys)
-        self._clicker_tab._refresh_hold_warning()
+        eff = self._resolve_effective_hotkeys(self._config.get_active_profile())
+        self._apply_effective_hotkeys(eff)
         self._schedule_config_save()
 
     # --- Perfis por Jogo / Aplicativo (v3.3.0 - 3.4) ---
@@ -2817,7 +2869,14 @@ class MainWindow(QMainWindow):
     def _apply_profile_theme(self, theme: ThemeName) -> None:
         self._apply_theme(normalize_theme(theme))
 
-    def apply_profile(self, profile_id: str, *, interactive: bool = True) -> bool:
+    def apply_profile(
+        self,
+        profile_id: str,
+        *,
+        interactive: bool = True,
+        save_config_after: bool = True,
+        respect_initial_macro: bool = False,
+    ) -> bool:
         """Aplica perfil de forma atômica com rollback integral em erro."""
         if self._is_any_operation_active():
             self.statusBar().showMessage(tr("profiles.blocked_busy"), 4000)
@@ -2830,7 +2889,11 @@ class MainWindow(QMainWindow):
         self._clicker_tab.cancel_key_capture()
 
         target_macro_raw = profile.default_macro_path.strip()
-        if target_macro_raw and self._editor.is_dirty:
+        if (
+            not respect_initial_macro
+            and target_macro_raw
+            and self._editor.is_dirty
+        ):
             cand = Path(target_macro_raw)
             if not self._same_path(self._current_macro_path, cand) and interactive:
                 if not self._confirm_discard_unsaved():
@@ -2855,13 +2918,15 @@ class MainWindow(QMainWindow):
             self._config.active_profile_id = profile.id
             self._apply_profile_target(profile.target_window)
             self._apply_profile_macro_category(profile.macro_category)
-            self._apply_profile_default_macro(profile.default_macro_path)
+            if not respect_initial_macro:
+                self._apply_profile_default_macro(profile.default_macro_path)
             self._apply_profile_preset(profile.autoclicker_preset)
             self._apply_profile_theme(profile.theme or self._config.theme)
             self._apply_effective_hotkeys(self._resolve_effective_hotkeys(profile))
             self._sync_profile_combos()
             self._sync_pip_view()
-            self._schedule_config_save()
+            if save_config_after:
+                self._schedule_config_save()
             self.statusBar().showMessage(
                 tr("profiles.switched", name=profile.name), 3500
             )
@@ -2901,8 +2966,14 @@ class MainWindow(QMainWindow):
             new_id = f"{base_id}_{suffix}"
             suffix += 1
         if from_current:
+            prev_active = self._config.get_active_profile()
             cat, _fav, _q = self._macro_tab.get_library_filters()
             preset_name = str(self._clicker_tab._preset_combo.currentData() or "")
+            hk_copy = (
+                HotkeyConfig.from_dict(prev_active.hotkeys_override.to_dict())
+                if prev_active.hotkeys_override is not None
+                else None
+            )
             prof = AppProfile(
                 id=new_id,
                 name=cleaned,
@@ -2915,14 +2986,13 @@ class MainWindow(QMainWindow):
                 ),
                 autoclicker_preset=preset_name,
                 theme=self._theme if self._theme != self._config.theme else None,
+                hotkeys_override=hk_copy,
             )
         else:
             prof = AppProfile(id=new_id, name=cleaned)
         self._config.profiles.append(prof)
-        self._config.active_profile_id = prof.id
-        self._sync_profile_combos()
+        self.apply_profile(prof.id, interactive=False)
         self._settings_tab.profiles_changed.emit()
-        self._schedule_config_save()
 
     def _on_edit_profile(self, profile_id: str) -> None:
         if self._is_any_operation_active():
@@ -2967,7 +3037,7 @@ class MainWindow(QMainWindow):
             suffix += 1
         data = src.to_dict()
         data["id"] = new_id
-        data["name"] = f"{src.name} (Cópia)"
+        data["name"] = f"{src.name}{tr('library.copy_suffix')}"
         clone = AppProfile.from_dict(data)
         self._config.profiles.append(clone)
         self._sync_profile_combos()
@@ -3055,7 +3125,7 @@ class MainWindow(QMainWindow):
         self._rail_toggle_btn.setToolTip(tr("nav.sidebar_toggle_tooltip"))
         self._target_lbl.setText(tr("header.target_label"))
         self._target_lbl.setToolTip(tr("header.target_tooltip"))
-        self._profile_combo.setToolTip(tr("profiles.active_label"))
+        self._profile_combo.setToolTip(tr("header.profile_tooltip"))
         self._target_combo.setToolTip(tr("header.target_combo_tooltip"))
         self._target_combo.blockSignals(True)
         if self._target_combo.count() > 0:
@@ -3063,7 +3133,12 @@ class MainWindow(QMainWindow):
         self._target_combo.blockSignals(False)
         self._refresh_win_btn.setToolTip(tr("header.refresh_windows_tooltip"))
         self._pin_btn.setToolTip(tr("header.pin_tooltip"))
-        self._palette_btn.setToolTip(tr("palette.title"))
+        self._palette_btn.setText(tr("header.palette_btn"))
+        self._palette_btn.setToolTip(tr("header.palette_tooltip"))
+        if self._status_admin_lbl is not None:
+            self._status_admin_lbl.setText(tr("header.admin_badge"))
+        if self._status_admin_btn is not None:
+            self._status_admin_btn.setText(tr("header.elevate_uac"))
         self._pip_btn.setText(tr("header.pip"))
         self._pip_btn.setToolTip(tr("header.pip_tooltip"))
         if hasattr(self, "_tray") and self._tray is not None:
@@ -3296,12 +3371,18 @@ class MainWindow(QMainWindow):
         event.acceptProposedAction()
         QTimer.singleShot(0, lambda p=target: self.open_macro_from_external_path(p))
 
+    def _restore_window_preserving_state(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        elif not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
     def _on_ipc_command(self, action: str, file_path: str) -> None:
         if self._pip_active:
             self.exit_pip_mode("macro")
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        self._restore_window_preserving_state()
         if action == "open_file" and file_path:
             self.open_macro_from_external_path(Path(file_path))
 
@@ -3318,17 +3399,25 @@ class MainWindow(QMainWindow):
             )
             return False
         raw_path = str(path)
-        if raw_path.startswith(("\\\\", "//")):
+        if raw_path.startswith(("\\\\", "//")) or raw_path.lower().startswith("\\\\?\\unc\\"):
             self.statusBar().showMessage(
                 "Caminho de rede UNC bloqueado por segurança.", 5000
             )
             return False
-        if not self._confirm_discard_unsaved():
+        if not is_supported_macro_file(Path(raw_path)):
+            self.statusBar().showMessage(
+                "Formato de arquivo de macro não suportado.", 5000
+            )
             return False
         try:
             target = Path(raw_path).resolve()
         except OSError:
             target = Path(os.path.abspath(raw_path))
+        if not target.is_file():
+            self.statusBar().showMessage("Arquivo de macro não encontrado.", 5000)
+            return False
+        if not self._confirm_discard_unsaved():
+            return False
         try:
             doc = load_macro(target)
         except Exception as exc:
@@ -3351,6 +3440,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _recover_after_cancelled_restart(self) -> None:
+        self._update_cancel_event.clear()
+        self._update_check_in_progress = False
         if self._on_reacquire_single_instance is not None:
             self._on_reacquire_single_instance()
         self._hotkeys.reopen()
@@ -3359,10 +3450,7 @@ class MainWindow(QMainWindow):
                 self._hook_manager.last_error
                 or "Falha ao reiniciar hooks globais Win32."
             )
-        if self._macros_dir is not None and self._macros_dir.exists():
-            watched = self._macros_watcher.directories()
-            if str(self._macros_dir) not in watched:
-                self._macros_watcher.addPath(str(self._macros_dir))
+        self._sync_macros_watcher_paths()
         if self._tray is not None:
             self._tray.show()
 
@@ -3423,8 +3511,7 @@ class MainWindow(QMainWindow):
         if self._pip_active:
             self.exit_pip_mode()
             return
-        self.showNormal()
-        self.activateWindow()
+        self._restore_window_preserving_state()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -3440,7 +3527,13 @@ class MainWindow(QMainWindow):
             self._pip_active = False
         self.close()
 
-    def shutdown(self) -> None:
+    def _destroy_aux_windows(self) -> None:
+        self._pip._allow_close = True
+        self._hud.deleteLater()
+        self._pip.deleteLater()
+        self._picker_overlay.deleteLater()
+
+    def shutdown(self, *, destroy_aux: bool = False) -> None:
         """Encerra com segurança todos os serviços, hooks, timers e overlays."""
         self._update_cancel_event.set()
         self._ui_poll_timer.stop()
@@ -3465,6 +3558,8 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.hide()
         self._flush_config_to_disk()
+        if destroy_aux:
+            self._destroy_aux_windows()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if (
@@ -3475,7 +3570,7 @@ class MainWindow(QMainWindow):
             self.hide()
             self._tray.showMessage(
                 "Macker",
-                "Continuando em segundo plano na bandeja.",
+                tr("tray.bg_msg"),
                 QSystemTrayIcon.MessageIcon.Information,
                 2000,
             )
@@ -3489,5 +3584,6 @@ class MainWindow(QMainWindow):
                 return
 
         self.shutdown()
+        self._destroy_aux_windows()
         event.accept()
         QApplication.quit()

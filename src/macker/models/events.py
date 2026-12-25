@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
+from macker.models.language import translate_model_text
+
 MouseEventType = Literal["move", "down", "up", "wheel"]
 MouseButton = Literal["left", "middle", "right", "x1", "x2"]
 ActivationMode = Literal["toggle", "hold"]
@@ -264,17 +266,21 @@ class MouseEvent:
     def describe(self) -> str:
         """Descrição curta e legível do evento para exibição na timeline."""
         if self.event_type == "move":
-            return f"Mover ({self.x}, {self.y})"
+            return translate_model_text("mouse.move", x=self.x, y=self.y)
         if self.event_type == "down":
             btn = (self.button or "?").capitalize()
-            return f"{btn} Down ({self.x}, {self.y})"
+            return translate_model_text("mouse.down", button=btn, x=self.x, y=self.y)
         if self.event_type == "up":
             btn = (self.button or "?").capitalize()
-            return f"{btn} Up ({self.x}, {self.y})"
+            return translate_model_text("mouse.up", button=btn, x=self.x, y=self.y)
         if self.wheel_delta == 0:
-            return "Scroll (0)"
-        direction = "Cima" if self.wheel_delta > 0 else "Baixo"
-        return f"Scroll {direction} ({self.wheel_delta})"
+            return translate_model_text("mouse.scroll_zero")
+        direction = translate_model_text(
+            "mouse.dir_up" if self.wheel_delta > 0 else "mouse.dir_down"
+        )
+        return translate_model_text(
+            "mouse.scroll_dir", direction=direction, delta=self.wheel_delta
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -347,16 +353,26 @@ class HumanizationConfig:
 
     def summary_label(self) -> str:
         if not self.is_active:
-            return "Desligada"
+            return translate_model_text("humanize.off")
         parts: list[str] = []
         if self.speed_variance_pct > 0.0:
-            parts.append(f"±{self.speed_variance_pct:.0f}% vel")
+            parts.append(
+                translate_model_text("humanize.speed", pct=self.speed_variance_pct)
+            )
         if self.key_duration_jitter_ms > 0:
-            parts.append(f"±{self.key_duration_jitter_ms} ms")
+            parts.append(
+                translate_model_text(
+                    "humanize.key_jitter", ms=self.key_duration_jitter_ms
+                )
+            )
         if self.cycle_delay_jitter_ms > 0:
-            parts.append(f"±{self.cycle_delay_jitter_ms} ms pausa")
+            parts.append(
+                translate_model_text(
+                    "humanize.delay_jitter", ms=self.cycle_delay_jitter_ms
+                )
+            )
         if self.smooth_mouse_curves:
-            parts.append("Curvas")
+            parts.append(translate_model_text("humanize.curves"))
         return " • ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:

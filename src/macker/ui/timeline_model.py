@@ -91,7 +91,7 @@ class TimelineTableModel(QAbstractTableModel):
                     TimelineItem(
                         item_id=hold.id,
                         category="keyboard",
-                        label=f"{hold.key_name}  (segurando)",
+                        label=f"{hold.key_name}  ({tr('timeline.holding')})",
                         start_ms=hold.start_ms,
                         duration_ms=hold.current_duration_ms,
                         editable=False,
@@ -286,10 +286,14 @@ class TimelineTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             if item.category == "mouse":
-                return "Evento de mouse (somente leitura)"
+                return tr("timeline.tooltip_mouse_ro")
             if item.is_live:
-                return "Tecla mantida pressionada neste momento"
-            return f"Duplo clique para editar ({item.start_ms} ms .. {item.start_ms + (item.duration_ms or 0)} ms)"
+                return tr("timeline.tooltip_live")
+            return tr(
+                "timeline.tooltip_edit",
+                start=item.start_ms,
+                end=item.start_ms + (item.duration_ms or 0),
+            )
 
         return None
 

@@ -17,7 +17,92 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from macker.core.i18n import tr
 from macker.native.win32_types import get_cursor_pos
+
+
+def _paint_picker_surface(
+    widget: QWidget,
+    local_pos: QPoint,
+    phys_x: int,
+    phys_y: int,
+) -> None:
+    p = QPainter(widget)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    # Véu escuro suave evita click-through em alpha 0 no Windows e dá contraste à mira
+    p.fillRect(widget.rect(), QColor(0, 0, 0, 48))
+
+    x = local_pos.x()
+    y = local_pos.y()
+
+    p.setPen(QPen(QColor(244, 244, 245, 170), 1))
+    p.drawLine(x, 0, x, widget.height())
+    p.drawLine(0, y, widget.width(), y)
+
+    p.setPen(QPen(QColor(59, 130, 246, 230), 2))
+    p.drawEllipse(QPoint(x, y), 10, 10)
+
+    label = f"X: {phys_x}   Y: {phys_y}   •   {tr('picker.hint')}"
+    font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+    p.setFont(font)
+    fm = p.fontMetrics()
+    tw = fm.horizontalAdvance(label) + 20
+    th = fm.height() + 12
+
+    bx = x + 16
+    by = y + 16
+    if bx + tw > widget.width() - 12:
+        bx = x - tw - 16
+    if by + th > widget.height() - 12:
+        by = y - th - 16
+
+    box = QRect(max(8, bx), max(8, by), tw, th)
+    p.setPen(QPen(QColor(63, 63, 73), 1))
+    p.setBrush(QColor(20, 20, 22, 230))
+    p.drawRoundedRect(box, 6, 6)
+
+    p.setPen(QColor(244, 244, 245))
+    p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+    p.end()
+
+
+class _ScreenMirrorOverlay(QWidget):
+    """Espelho interativo para telas secundárias em configurações multi-monitor."""
+
+    def __init__(self, coordinator: PositionPickerOverlay) -> None:
+        super().__init__(None)
+        self._coordinator = coordinator
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._local_pos = QPoint(0, 0)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._local_pos = event.position().toPoint()
+        self._coordinator._sync_cursor_from_mirror()
+        self.update()
+        event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._coordinator.mousePressEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        self._coordinator.keyPressEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        _paint_picker_surface(
+            self,
+            self._local_pos,
+            self._coordinator._phys_x,
+            self._coordinator._phys_y,
+        )
 
 
 class PositionPickerOverlay(QWidget):
@@ -42,13 +127,17 @@ class PositionPickerOverlay(QWidget):
         self._phys_x, self._phys_y = get_cursor_pos()
         self._active_pick = False
         self._resolved = False
-        self._mirror_overlays: list[QWidget] = []
+        self._mirror_overlays: list[_ScreenMirrorOverlay] = []
 
     def _clear_mirrors(self) -> None:
         for mirror in self._mirror_overlays:
             mirror.hide()
             mirror.deleteLater()
         self._mirror_overlays.clear()
+
+    def _sync_cursor_from_mirror(self) -> None:
+        self._phys_x, self._phys_y = get_cursor_pos()
+        self.update()
 
     def open_fullscreen(self) -> None:
         self._clear_mirrors()
@@ -70,24 +159,22 @@ class PositionPickerOverlay(QWidget):
         self.activateWindow()
         self.grabKeyboard()
 
-        # Em multi-monitor com DPIs distintos, cobre monitores adicionais sem vazar cliques
         if len(screens) > 1:
             primary = QGuiApplication.primaryScreen()
             for screen in screens:
                 if screen is primary:
                     continue
-                if not virtual_rect.contains(screen.geometry()):
-                    mirror = QWidget()
-                    mirror.setWindowFlags(
-                        Qt.WindowType.FramelessWindowHint
-                        | Qt.WindowType.WindowStaysOnTopHint
-                        | Qt.WindowType.Tool
-                    )
-                    mirror.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-                    mirror.setGeometry(screen.geometry())
-                    mirror.show()
-                    mirror.raise_()
-                    self._mirror_overlays.append(mirror)
+                mirror = _ScreenMirrorOverlay(self)
+                mirror.setGeometry(screen.geometry())
+                wh = mirror.windowHandle()
+                if wh is not None and hasattr(screen, "handle"):
+                    try:
+                        wh.setScreen(screen)
+                    except Exception:
+                        pass
+                mirror.show()
+                mirror.raise_()
+                self._mirror_overlays.append(mirror)
 
     def _finish_close(self) -> None:
         self._resolved = True
@@ -142,43 +229,4 @@ class PositionPickerOverlay(QWidget):
         super().keyPressEvent(event)
 
     def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        # Véu escuro bem suave para dar contraste à mira sem atrapalhar a visão
-        p.fillRect(self.rect(), QColor(0, 0, 0, 48))
-
-        x = self._local_pos.x()
-        y = self._local_pos.y()
-
-        # Linhas da mira
-        p.setPen(QPen(QColor(244, 244, 245, 170), 1))
-        p.drawLine(x, 0, x, self.height())
-        p.drawLine(0, y, self.width(), y)
-
-        p.setPen(QPen(QColor(59, 130, 246, 230), 2))
-        p.drawEllipse(QPoint(x, y), 10, 10)
-
-        # Etiqueta compacta com coordenadas físicas reais
-        label = f"X: {self._phys_x}   Y: {self._phys_y}   •   Clique para fixar  |  Esc cancela"
-        font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
-        p.setFont(font)
-        fm = p.fontMetrics()
-        tw = fm.horizontalAdvance(label) + 20
-        th = fm.height() + 12
-
-        bx = x + 16
-        by = y + 16
-        if bx + tw > self.width() - 12:
-            bx = x - tw - 16
-        if by + th > self.height() - 12:
-            by = y - th - 16
-
-        box = QRect(max(8, bx), max(8, by), tw, th)
-        p.setPen(QPen(QColor(63, 63, 73), 1))
-        p.setBrush(QColor(20, 20, 22, 230))
-        p.drawRoundedRect(box, 6, 6)
-
-        p.setPen(QColor(244, 244, 245))
-        p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
-        p.end()
+        _paint_picker_surface(self, self._local_pos, self._phys_x, self._phys_y)

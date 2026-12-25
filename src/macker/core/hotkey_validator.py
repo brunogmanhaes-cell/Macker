@@ -5,10 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from macker.core.i18n import tr
 from macker.models import HotkeyBinding, HotkeyConfig
 from macker.models.key_names import MODIFIER_VKS, MOUSE_TRIGGER_VKS
 
 HotkeySeverity = Literal["ok", "warning", "error", "duplicate"]
+
+SLOT_LABEL_KEYS: dict[str, str] = {
+    "record_toggle": "settings.slot_record",
+    "play_toggle": "settings.slot_play",
+    "autoclicker_toggle": "settings.slot_clicker",
+    "emergency_stop": "settings.slot_emergency",
+}
 
 SLOT_LABELS: dict[str, str] = {
     "record_toggle": "Gravar / Parar",
@@ -16,6 +24,12 @@ SLOT_LABELS: dict[str, str] = {
     "autoclicker_toggle": "Auto Clicker",
     "emergency_stop": "Parada de Emergência",
 }
+
+
+def get_slot_label(slot_name: str) -> str:
+    """Retorna o rótulo traduzido do slot de atalho global."""
+    key = SLOT_LABEL_KEYS.get(slot_name)
+    return tr(key) if key is not None else slot_name
 
 _COMMON_SHORTCUT_VKS: frozenset[int] = frozenset(
     {
@@ -107,7 +121,7 @@ def validate_hotkey_binding(
         return HotkeyValidationResult(
             "error",
             "modifier_only",
-            "Escolha uma tecla principal além do modificador.",
+            tr("hotkey.err_modifier_only"),
         )
 
     if vk in MOUSE_TRIGGER_VKS:
@@ -119,51 +133,51 @@ def validate_hotkey_binding(
         return HotkeyValidationResult(
             "error",
             "win_key",
-            "Tecla Windows não pode ser usada como atalho global.",
+            tr("hotkey.err_win_key"),
         )
     if vk == 0x2E and binding.ctrl and binding.alt:
         return HotkeyValidationResult(
             "error",
             "ctrl_alt_del",
-            "Ctrl+Alt+Delete é reservado pelo Windows.",
+            tr("hotkey.err_ctrl_alt_del"),
         )
     if vk == 0x73 and binding.alt and not binding.ctrl and not binding.shift:
         return HotkeyValidationResult(
             "error",
             "alt_f4",
-            "Alt+F4 fecha a janela ativa e não é permitido como atalho.",
+            tr("hotkey.err_alt_f4"),
         )
     if vk == 0x09 and binding.alt:
         return HotkeyValidationResult(
             "error",
             "alt_tab",
-            "Alt+Tab é reservado para alternar janelas no Windows.",
+            tr("hotkey.err_alt_tab"),
         )
     if vk == 0x1B and binding.alt:
         return HotkeyValidationResult(
             "error",
             "alt_esc",
-            "Alt+Esc é reservado pelo sistema operacional.",
+            tr("hotkey.err_alt_esc"),
         )
     if vk == 0x1B and binding.ctrl:
         return HotkeyValidationResult(
             "error",
             "ctrl_esc",
-            "Ctrl+Esc abre o Menu Iniciar e é reservado pelo Windows.",
+            tr("hotkey.err_ctrl_esc"),
         )
 
     # Duplicata interna com outro slot
     new_sig = binding.signature()
-    for other_slot in SLOT_LABELS:
+    for other_slot in SLOT_LABEL_KEYS:
         if other_slot == slot_name:
             continue
         other_binding = getattr(current_config, other_slot, None)
         if other_binding is not None and other_binding.signature() == new_sig:
-            other_label = SLOT_LABELS.get(other_slot, other_slot)
+            other_label = get_slot_label(other_slot)
             return HotkeyValidationResult(
                 "duplicate",
                 "duplicate_slot",
-                f"Já está em uso por '{other_label}'.",
+                tr("hotkey.err_duplicate", slot=other_label),
                 conflicting_slot=other_slot,
             )
 
@@ -175,28 +189,28 @@ def validate_hotkey_binding(
         return HotkeyValidationResult(
             "warning",
             "esc_non_emergency",
-            "Esc puro pode interferir em jogos/diálogos fora da Parada de Emergência.",
+            tr("hotkey.warn_esc_non_emergency"),
         )
 
     if binding.ctrl and not binding.alt and not binding.shift and vk in _COMMON_SHORTCUT_VKS:
         return HotkeyValidationResult(
             "warning",
             "common_shortcut",
-            "Atalho comum do Windows; pode conflitar com outros programas.",
+            tr("hotkey.warn_common_shortcut"),
         )
 
     if not has_mods and vk in _COMMON_SINGLE_VKS:
         return HotkeyValidationResult(
             "warning",
             "common_key",
-            "Tecla frequentemente usada por navegadores/Windows.",
+            tr("hotkey.warn_common_key"),
         )
 
     if not has_mods and vk in _PLAIN_TYPING_VKS:
         return HotkeyValidationResult(
             "warning",
             "plain_typing_key",
-            "Tecla de digitação sem modificador pode disparar enquanto você digita.",
+            tr("hotkey.warn_plain_typing"),
         )
 
     return HotkeyValidationResult("ok", "ok", "")

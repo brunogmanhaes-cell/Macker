@@ -17,12 +17,14 @@ from macker.core.app_paths import (
     get_roaming_data_dir,
     is_dir_writable,
 )
+from macker.core.i18n import tr
 from macker.core.library_meta import (
     LibraryMetadata,
+    clean_tags,
     load_library_meta,
     save_library_meta,
 )
-from macker.core.storage import load_macro, save_macro
+from macker.core.storage import MAX_MACRO_FILE_BYTES, load_macro, save_macro
 from macker.models import MacroDocument
 
 MACRO_FILE_EXTENSIONS: tuple[str, ...] = (".macker", ".macker.json")
@@ -40,6 +42,7 @@ _DOS_RESERVED_NAMES: frozenset[str] = frozenset(
 )
 _MAX_MACRO_FILENAME_LEN = 120
 _DEFAULT_MACROS_DIR_CACHE: tuple[tuple[RuntimeMode, Path, Path], Path] | None = None
+_DOC_TAGS_CACHE: dict[str, tuple[int, int, tuple[str, ...]]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +126,8 @@ def _normalize_extension(extension: str | None, *, default: str = ".macker.json"
 
 def _is_valid_legacy_json_macro(path: Path) -> bool:
     try:
+        if path.stat().st_size > MAX_MACRO_FILE_BYTES:
+            return False
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError):
         return False
@@ -131,7 +136,32 @@ def _is_valid_legacy_json_macro(path: Path) -> bool:
     )
 
 
-def _display_name_from_path(path: Path) -> str:
+def _read_document_tags_cached(path: Path) -> tuple[str, ...]:
+    """Lê tags embutidas no documento com cache por (mtime_ns, size), 100% read-only."""
+    try:
+        st = path.stat()
+    except OSError:
+        return ()
+    if st.st_size > MAX_MACRO_FILE_BYTES:
+        return ()
+    key = str(path)
+    cached = _DOC_TAGS_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return ()
+    if not isinstance(raw, dict):
+        return ()
+    raw_tags = raw.get("tags")
+    tags = clean_tags(raw_tags) if isinstance(raw_tags, list) else ()
+    _DOC_TAGS_CACHE[key] = (st.st_mtime_ns, st.st_size, tags)
+    return tags
+
+
+def display_name_from_path(path: Path) -> str:
+    """Remove extensões .macker.json / .macker / .json preservando o nome de exibição."""
     fname = path.name
     lname = fname.lower()
     if lname.endswith(".macker.json"):
@@ -143,12 +173,15 @@ def _display_name_from_path(path: Path) -> str:
     return path.stem
 
 
+_display_name_from_path = display_name_from_path
+
+
 def migrate_legacy_macros(
     *,
     target_dir: str | Path | None = None,
     legacy_dir: str | Path | None = None,
 ) -> list[Path]:
-    """Copia macros legadas (.macker, .macker.json e .json válidas) sem sobrescrever."""
+    """Copia macros legadas recursivamente preservando subpastas sem sobrescrever."""
     dest = ensure_macros_dir(target_dir)
     src = Path(legacy_dir) if legacy_dir is not None else get_legacy_macros_dir()
     try:
@@ -159,26 +192,42 @@ def migrate_legacy_macros(
                 return []
         except OSError:
             pass
-        entries = sorted(src.iterdir(), key=lambda p: p.name.lower())
     except OSError:
         return []
 
     migrated: list[Path] = []
-    for file_path in entries:
-        if not file_path.is_file():
-            continue
-        if not is_supported_macro_file(file_path):
-            continue
-        lname = file_path.name.lower()
-        if lname.endswith(".json") and not lname.endswith(".macker.json"):
-            if not _is_valid_legacy_json_macro(file_path):
+    try:
+        for root, dirs, files in os.walk(src, followlinks=False):
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".") and not (Path(root) / d).is_symlink()
+            )
+            root_path = Path(root)
+            try:
+                rel_dir = root_path.relative_to(src)
+            except ValueError:
                 continue
+            for fname in sorted(files, key=str.lower):
+                file_path = root_path / fname
+                if file_path.is_symlink() or not file_path.is_file():
+                    continue
+                if not is_supported_macro_file(file_path):
+                    continue
+                lname = file_path.name.lower()
+                if lname.endswith(".json") and not lname.endswith(".macker.json"):
+                    if not _is_valid_legacy_json_macro(file_path):
+                        continue
 
-        target_file = dest / file_path.name
-        if target_file.exists():
-            continue
-        shutil.copy2(file_path, target_file)
-        migrated.append(target_file)
+                target_parent = dest if str(rel_dir) == "." else (dest / rel_dir)
+                target_file = target_parent / file_path.name
+                if target_file.exists():
+                    continue
+                target_parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(file_path, target_file)
+                migrated.append(target_file)
+    except OSError:
+        return migrated
 
     return migrated
 
@@ -333,7 +382,7 @@ def list_library_macros(
 
         m_entry = meta.get_entry(rel) if meta is not None else None
         is_fav = bool(m_entry.favorite) if m_entry is not None else False
-        tags = m_entry.tags if m_entry is not None else ()
+        tags = m_entry.tags if (m_entry is not None and m_entry.tags) else _read_document_tags_cached(fpath)
 
         if cat_filter is not None and cat_key != cat_filter:
             continue
@@ -512,12 +561,16 @@ def duplicate_library_macro(
     doc = load_macro(src_path)
     folder = ensure_macros_dir(directory) if directory is not None else src_path.parent
 
-    base_name = _display_name_from_path(src_path).strip() or (doc.name or "").strip() or "Macro"
+    base_name = display_name_from_path(src_path).strip() or (doc.name or "").strip() or "Macro"
     ext = _extension_for_existing_path(src_path)
 
     idx = 1
     while True:
-        candidate = f"{base_name} (Cópia)" if idx == 1 else f"{base_name} (Cópia {idx})"
+        candidate = (
+            f"{base_name}{tr('library.copy_suffix')}"
+            if idx == 1
+            else f"{base_name}{tr('library.copy_suffix_n', n=idx)}"
+        )
         target_path = folder / f"{sanitize_macro_filename(candidate)}{ext}"
         if not target_path.exists():
             break

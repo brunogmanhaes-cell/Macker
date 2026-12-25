@@ -16,6 +16,7 @@ from macker.core.app_paths import get_user_data_dir
 from macker.models import AppConfig, MacroDocument
 
 logger = logging.getLogger(__name__)
+MAX_MACRO_FILE_BYTES = 16 * 1024 * 1024
 
 
 def get_default_config_path() -> Path:
@@ -64,6 +65,10 @@ def save_macro(document: MacroDocument, path: str | Path) -> Path:
 def load_macro(path: str | Path) -> MacroDocument:
     """Carrega e valida um arquivo .macker / .macker.json (v1 ou v2), inclusive UTF-8 BOM."""
     source = Path(path)
+    if source.stat().st_size > MAX_MACRO_FILE_BYTES:
+        raise ValueError(
+            f"Arquivo de macro excede o limite máximo de 16 MB ({MAX_MACRO_FILE_BYTES} bytes)."
+        )
     raw = json.loads(source.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError("Arquivo de macro inválido: raiz JSON deve ser um objeto.")

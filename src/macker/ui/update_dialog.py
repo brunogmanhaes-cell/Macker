@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from macker.core.i18n import tr
 from macker.core.updater import (
     ReleaseAsset,
     UpdateCheckResult,
@@ -61,7 +62,7 @@ class UpdateDialog(QDialog):
         self._bridge.succeeded.connect(self._on_download_ok)
         self._bridge.failed.connect(self._on_download_failed)
 
-        self.setWindowTitle("Atualização disponível — Macker")
+        self.setWindowTitle(tr("updater.title"))
         self.setModal(True)
         self.setMinimumWidth(460)
         self.resize(520, 380)
@@ -72,29 +73,33 @@ class UpdateDialog(QDialog):
         layout.setSpacing(10)
 
         title = QLabel(
-            f"Nova versão disponível: v{result.current_version} → v{result.latest_version}"
+            tr(
+                "updater.heading",
+                current=result.current_version,
+                latest=result.latest_version,
+            )
         )
         title.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {t['text']};")
         layout.addWidget(title)
 
         mode_hint = {
-            "installed": "Modo Instalado: o instalador será baixado e verificado por SHA-256 antes da instalação.",
-            "portable": "Modo Portátil: baixe o ZIP verificado (ou abra a Release) e extraia preservando macros/ e data/.",
-            "dev": "Modo Desenvolvimento: abra a página da Release no GitHub para ver os detalhes.",
+            "installed": tr("updater.mode_installed"),
+            "portable": tr("updater.mode_portable"),
+            "dev": tr("updater.mode_dev"),
         }[result.runtime_mode]
         subtitle = QLabel(mode_hint)
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet(f"color: {t['text_muted']}; font-size: 12px;")
         layout.addWidget(subtitle)
 
-        notes_lbl = QLabel("Notas da versão:")
+        notes_lbl = QLabel(tr("updater.notes_label"))
         notes_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px; font-weight: 600;")
         layout.addWidget(notes_lbl)
 
         self._notes_edit = QPlainTextEdit()
         self._notes_edit.setReadOnly(True)
         self._notes_edit.setPlainText(
-            result.release_notes or "Consulte a página da Release para ver as novidades."
+            result.release_notes or tr("updater.notes_empty")
         )
         layout.addWidget(self._notes_edit, 1)
 
@@ -113,7 +118,7 @@ class UpdateDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self._open_release_btn = QPushButton("Abrir página da Release")
+        self._open_release_btn = QPushButton(tr("updater.open_release_btn"))
         self._open_release_btn.setObjectName("ghostBtn")
         self._open_release_btn.setEnabled(bool(result.release_url))
         self._open_release_btn.clicked.connect(self._open_release_page)
@@ -126,17 +131,17 @@ class UpdateDialog(QDialog):
         self._download_btn.clicked.connect(self._on_download_clicked)
         btn_row.addWidget(self._download_btn)
 
-        self._install_btn = QPushButton("Instalar agora")
+        self._install_btn = QPushButton(tr("updater.install_btn"))
         self._install_btn.setVisible(False)
         self._install_btn.clicked.connect(self._on_install_clicked)
         btn_row.addWidget(self._install_btn)
 
-        self._open_folder_btn = QPushButton("Abrir pasta")
+        self._open_folder_btn = QPushButton(tr("common.open_folder"))
         self._open_folder_btn.setVisible(False)
         self._open_folder_btn.clicked.connect(self._on_open_folder_clicked)
         btn_row.addWidget(self._open_folder_btn)
 
-        self._close_btn = QPushButton("Fechar")
+        self._close_btn = QPushButton(tr("common.close"))
         self._close_btn.setObjectName("ghostBtn")
         self._close_btn.clicked.connect(self._on_close_clicked)
         btn_row.addWidget(self._close_btn)
@@ -154,24 +159,20 @@ class UpdateDialog(QDialog):
     def _configure_mode_buttons(self) -> None:
         asset, sha_asset = self._active_assets()
         if self._result.runtime_mode == "installed":
-            self._download_btn.setText("Baixar e verificar instalador")
+            self._download_btn.setText(tr("updater.download_installer"))
             self._download_btn.setVisible(True)
             can_dl = asset is not None and sha_asset is not None
             self._download_btn.setEnabled(can_dl)
             if not can_dl:
-                self._status_lbl.setText(
-                    "Instalador ou arquivo .sha256 não encontrado nesta release. Use 'Abrir página da Release'."
-                )
+                self._status_lbl.setText(tr("updater.missing_installer_asset"))
                 self._status_lbl.setVisible(True)
         elif self._result.runtime_mode == "portable":
-            self._download_btn.setText("Baixar ZIP Portátil (verificado)")
+            self._download_btn.setText(tr("updater.download_portable"))
             self._download_btn.setVisible(True)
             can_dl = asset is not None and sha_asset is not None
             self._download_btn.setEnabled(can_dl)
             if not can_dl:
-                self._status_lbl.setText(
-                    "ZIP portátil ou arquivo .sha256 não encontrado nesta release. Use 'Abrir página da Release'."
-                )
+                self._status_lbl.setText(tr("updater.missing_portable_asset"))
                 self._status_lbl.setVisible(True)
 
     def _open_release_page(self) -> None:
@@ -192,13 +193,13 @@ class UpdateDialog(QDialog):
         self._cancel_event.clear()
         self._downloading = True
         self._download_btn.setEnabled(False)
-        self._close_btn.setText("Cancelar")
+        self._close_btn.setText(tr("common.cancel"))
         self._progress_bar.setRange(0, 0)
         self._progress_bar.setVisible(True)
         self._status_lbl.setStyleSheet(
             f"color: {get_tokens(self._theme)['text_muted']}; font-size: 12px;"
         )
-        self._status_lbl.setText(f"Baixando e verificando {asset.name}...")
+        self._status_lbl.setText(tr("updater.downloading_asset", name=asset.name))
         self._status_lbl.setVisible(True)
 
         dest_dir = (
@@ -230,30 +231,32 @@ class UpdateDialog(QDialog):
             self._progress_bar.setValue(pct)
             mb_cur = current / (1024 * 1024)
             mb_tot = total / (1024 * 1024)
-            self._status_lbl.setText(f"Baixando... {mb_cur:.1f} / {mb_tot:.1f} MB ({pct}%)")
+            self._status_lbl.setText(
+                tr("updater.progress_pct", cur=mb_cur, tot=mb_tot, pct=pct)
+            )
         else:
             mb_cur = current / (1024 * 1024)
-            self._status_lbl.setText(f"Baixando... {mb_cur:.1f} MB")
+            self._status_lbl.setText(tr("updater.progress_unknown", cur=mb_cur))
 
     def _on_download_ok(self, path_str: str) -> None:
         self._downloading = False
         self._verified_path = Path(path_str)
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(100)
-        self._close_btn.setText("Fechar")
+        self._close_btn.setText(tr("common.close"))
         t = get_tokens(self._theme)
         self._status_lbl.setStyleSheet(
             f"color: {t['success']}; font-size: 12px; font-weight: 600;"
         )
         if self._result.runtime_mode == "installed":
             self._status_lbl.setText(
-                f"SHA-256 OK: {self._verified_path.name} pronto para instalação."
+                tr("updater.verified_installer", name=self._verified_path.name)
             )
             self._download_btn.setVisible(False)
             self._install_btn.setVisible(True)
         else:
             self._status_lbl.setText(
-                f"SHA-256 OK: salvo em {self._verified_path}. Extraia preservando macros/ e data/."
+                tr("updater.verified_portable", path=self._verified_path)
             )
             self._download_btn.setVisible(False)
             self._open_folder_btn.setVisible(True)
@@ -262,7 +265,7 @@ class UpdateDialog(QDialog):
         self._downloading = False
         self._verified_path = None
         self._progress_bar.setVisible(False)
-        self._close_btn.setText("Fechar")
+        self._close_btn.setText(tr("common.close"))
         self._download_btn.setEnabled(True)
         t = get_tokens(self._theme)
         self._status_lbl.setStyleSheet(

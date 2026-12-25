@@ -27,7 +27,11 @@ from PySide6.QtWidgets import (
 
 from macker import __version__
 from macker.core.app_paths import get_runtime_summary
-from macker.core.hotkey_validator import SLOT_LABELS, validate_hotkey_binding
+from macker.core.hotkey_validator import (
+    SLOT_LABEL_KEYS,
+    get_slot_label,
+    validate_hotkey_binding,
+)
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.core.i18n import LANGUAGE_LABELS, VALID_LANGUAGES, normalize_language, tr
 from macker.models import (
@@ -405,8 +409,8 @@ class SettingsTab(QWidget):
         op_lay = QHBoxLayout(op_box)
         op_lay.setContentsMargins(0, 0, 0, 0)
         op_lay.setSpacing(8)
-        olbl = QLabel("Opacidade PiP")
-        olbl.setObjectName("mutedLabel")
+        self._pip_opacity_title_lbl = QLabel(tr("settings.pip_opacity_label"))
+        self._pip_opacity_title_lbl.setObjectName("mutedLabel")
         self._pip_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self._pip_opacity_slider.setRange(55, 100)
         self._pip_opacity_slider.setValue(85)
@@ -415,7 +419,7 @@ class SettingsTab(QWidget):
         self._pip_opacity_lbl = QLabel("85%")
         self._pip_opacity_lbl.setObjectName("mutedLabel")
         self._pip_opacity_lbl.setFixedWidth(36)
-        op_lay.addWidget(olbl)
+        op_lay.addWidget(self._pip_opacity_title_lbl)
         op_lay.addWidget(self._pip_opacity_slider)
         op_lay.addWidget(self._pip_opacity_lbl)
         theme_host.addWidget(op_box)
@@ -462,31 +466,34 @@ class SettingsTab(QWidget):
         hk_layout.setSpacing(10)
 
         hk_header = QHBoxLayout()
-        hk_title = QLabel("ATALHOS GLOBAIS")
-        hk_title.setObjectName("sectionTitle")
-        self._clear_all_btn = QPushButton("Limpar todos")
+        self._hk_title = QLabel(tr("settings.card_hotkeys"))
+        self._hk_title.setObjectName("sectionTitle")
+        self._clear_all_btn = QPushButton(tr("settings.clear_all"))
         self._clear_all_btn.setObjectName("ghostBtn")
         self._clear_all_btn.clicked.connect(self._clear_all_hotkeys)
-        hk_header.addWidget(hk_title)
+        hk_header.addWidget(self._hk_title)
         hk_header.addStretch(1)
         hk_header.addWidget(self._clear_all_btn)
         hk_layout.addLayout(hk_header)
 
-        form = QFormLayout()
+        self._hk_form = QFormLayout()
+        form = self._hk_form
         form.setSpacing(8)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self._rows: list[tuple[str, _HotkeyCaptureButton, QPushButton]] = []
+        self._slot_labels: dict[str, QLabel] = {}
         self._conflict_labels: dict[str, QLabel] = {}
-        slots = tuple(SLOT_LABELS.items())
-        for field_name, label in slots:
+        for field_name in SLOT_LABEL_KEYS:
+            label_widget = QLabel(get_slot_label(field_name))
+            self._slot_labels[field_name] = label_widget
             btn = _HotkeyCaptureButton(
                 None,
                 hotkey_manager=hotkey_manager,
                 use_hook_capture=use_hook_capture,
                 on_before_start_capture=self.cancel_active_captures,
             )
-            btn.setToolTip("Clique e pressione uma tecla ou combinação (ex.: Ctrl+F1).")
+            btn.setToolTip(tr("settings.hotkey_tooltip"))
             btn.binding_captured.connect(
                 lambda b, fname=field_name, bt=btn: self._on_binding_captured(
                     fname, bt, b
@@ -502,7 +509,7 @@ class SettingsTab(QWidget):
             clear_btn.setObjectName("iconToolBtn")
             clear_btn.setIconSize(QSize(13, 13))
             clear_btn.setFixedWidth(30)
-            clear_btn.setToolTip("Limpar atalho")
+            clear_btn.setToolTip(tr("settings.hotkey_clear_tooltip"))
             clear_btn.clicked.connect(
                 lambda _=False, fname=field_name, bt=btn: self._clear_single(fname, bt)
             )
@@ -523,7 +530,7 @@ class SettingsTab(QWidget):
             cell_lay.addWidget(conflict_lbl)
             self._conflict_labels[field_name] = conflict_lbl
 
-            form.addRow(label, cell_lay)
+            form.addRow(label_widget, cell_lay)
             self._rows.append((field_name, btn, clear_btn))
 
         hk_layout.addLayout(form)
@@ -603,9 +610,9 @@ class SettingsTab(QWidget):
         sys_layout.setContentsMargins(14, 12, 14, 12)
         sys_layout.setSpacing(10)
 
-        sys_title = QLabel("SISTEMA")
-        sys_title.setObjectName("sectionTitle")
-        sys_layout.addWidget(sys_title)
+        self._sys_title = QLabel(tr("settings.card_system"))
+        self._sys_title.setObjectName("sectionTitle")
+        sys_layout.addWidget(self._sys_title)
 
         rec_host = FlowContainer(margin=0, h_spacing=14, v_spacing=8)
 
@@ -613,17 +620,17 @@ class SettingsTab(QWidget):
         cnt_lay = QHBoxLayout(cnt_box)
         cnt_lay.setContentsMargins(0, 0, 0, 0)
         cnt_lay.setSpacing(8)
-        clbl = QLabel("Contagem")
-        clbl.setObjectName("mutedLabel")
+        self._countdown_lbl = QLabel(tr("settings.countdown_label"))
+        self._countdown_lbl.setObjectName("mutedLabel")
         self._countdown_combo = StableComboBox()
-        self._countdown_combo.addItem("Desligada", 0)
+        self._countdown_combo.addItem(tr("settings.countdown_off"), 0)
         self._countdown_combo.addItem("3 s", 3)
         self._countdown_combo.addItem("5 s", 5)
         self._countdown_combo.currentIndexChanged.connect(self.options_changed.emit)
-        cnt_lay.addWidget(clbl)
+        cnt_lay.addWidget(self._countdown_lbl)
         cnt_lay.addWidget(self._countdown_combo)
 
-        self._cb_ignore_self = QCheckBox("Ignorar cliques no Macker ao gravar")
+        self._cb_ignore_self = QCheckBox(tr("settings.ignore_self"))
         self._cb_ignore_self.setChecked(True)
         self._cb_ignore_self.toggled.connect(self.options_changed.emit)
 
@@ -632,21 +639,19 @@ class SettingsTab(QWidget):
         sys_layout.addWidget(rec_host)
 
         guard_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
-        self._cb_stop_on_user_input = QCheckBox(
-            "Interromper ao mexer o mouse ou teclado"
-        )
+        self._cb_stop_on_user_input = QCheckBox(tr("settings.stop_on_user_input"))
         self._cb_stop_on_user_input.setToolTip(
-            "Para ou pausa automaticamente com Safety Release ao detectar movimento físico ou tecla durante reprodução/Auto Clicker."
+            tr("settings.stop_on_user_input_tooltip")
         )
         self._user_input_action_combo = StableComboBox()
-        self._user_input_action_combo.addItem("Parar", "stop")
-        self._user_input_action_combo.addItem("Pausar", "pause")
+        self._user_input_action_combo.addItem(tr("settings.user_action_stop"), "stop")
+        self._user_input_action_combo.addItem(tr("settings.user_action_pause"), "pause")
         self._user_move_threshold_spin = QSpinBox()
         self._user_move_threshold_spin.setRange(10, 500)
         self._user_move_threshold_spin.setValue(40)
         self._user_move_threshold_spin.setSuffix(" px")
         self._user_move_threshold_spin.setToolTip(
-            "Distância mínima (em pixels) para considerar movimento físico real do mouse."
+            tr("settings.user_threshold_tooltip")
         )
         self._user_input_action_combo.setEnabled(False)
         self._user_move_threshold_spin.setEnabled(False)
@@ -661,42 +666,45 @@ class SettingsTab(QWidget):
         sys_layout.addWidget(guard_host)
 
         uac_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
-        is_admin = is_running_as_admin()
-        uac_lbl = QLabel("Privilégio:")
-        uac_lbl.setObjectName("mutedLabel")
-        uac_val = QLabel("Administrador" if is_admin else "Usuário padrão")
-        uac_val.setToolTip(
-            "Necessário modo Administrador apenas para enviar inputs a janelas elevadas."
+        self._is_admin = is_running_as_admin()
+        self._uac_lbl = QLabel(tr("settings.privilege_label"))
+        self._uac_lbl.setObjectName("mutedLabel")
+        self._uac_val_lbl = QLabel(
+            tr("settings.privilege_admin")
+            if self._is_admin
+            else tr("settings.privilege_user")
         )
-        uac_host.addWidget(uac_lbl)
-        uac_host.addWidget(uac_val)
-        if not is_admin:
-            admin_btn = QPushButton("Reiniciar como Admin")
-            admin_btn.clicked.connect(self.restart_admin_requested.emit)
-            uac_host.addWidget(admin_btn)
+        self._uac_val_lbl.setToolTip(tr("settings.privilege_tooltip"))
+        uac_host.addWidget(self._uac_lbl)
+        uac_host.addWidget(self._uac_val_lbl)
+        self._restart_admin_btn: QPushButton | None = None
+        if not self._is_admin:
+            self._restart_admin_btn = QPushButton(tr("settings.restart_admin"))
+            self._restart_admin_btn.clicked.connect(self.restart_admin_requested.emit)
+            uac_host.addWidget(self._restart_admin_btn)
         sys_layout.addWidget(uac_host)
 
         env_info = get_runtime_summary()
         env_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
-        mode_title = QLabel("Modo:")
-        mode_title.setObjectName("mutedLabel")
+        self._mode_title_lbl = QLabel(tr("settings.mode_label"))
+        self._mode_title_lbl.setObjectName("mutedLabel")
         self._runtime_mode_lbl = QLabel(env_info["mode_label"])
-        macros_title = QLabel("Macros:")
-        macros_title.setObjectName("mutedLabel")
+        self._macros_title_lbl = QLabel(tr("settings.macros_label"))
+        self._macros_title_lbl.setObjectName("mutedLabel")
         self._macros_dir_lbl = QLabel(env_info["macros_dir"])
         self._macros_dir_lbl.setObjectName("mutedLabel")
         self._macros_dir_lbl.setToolTip(
-            f"Pasta de macros: {env_info['macros_dir']}\nDados/config: {env_info['config_dir']}"
+            f"{tr('settings.macros_label')} {env_info['macros_dir']}\n{env_info['config_dir']}"
         )
-        self._open_macros_btn = QPushButton("Abrir pasta")
+        self._open_macros_btn = QPushButton(tr("common.open_folder"))
         self._open_macros_btn.setObjectName("ghostBtn")
         self._open_macros_btn.clicked.connect(self.open_macros_folder_requested.emit)
-        self._guide_btn = QPushButton("Guia rápido")
+        self._guide_btn = QPushButton(tr("settings.quick_guide"))
         self._guide_btn.setObjectName("ghostBtn")
         self._guide_btn.clicked.connect(self.open_onboarding_requested.emit)
-        env_host.addWidget(mode_title)
+        env_host.addWidget(self._mode_title_lbl)
         env_host.addWidget(self._runtime_mode_lbl)
-        env_host.addWidget(macros_title)
+        env_host.addWidget(self._macros_title_lbl)
         env_host.addWidget(self._macros_dir_lbl)
         env_host.addWidget(self._open_macros_btn)
         env_host.addWidget(self._guide_btn)
@@ -875,6 +883,27 @@ class SettingsTab(QWidget):
         self._theme_lbl.setText(tr("settings.theme_label"))
         self._customize_theme_btn.setText(tr("settings.customize_theme"))
         self._language_lbl.setText(tr("settings.language_label"))
+        self._pip_opacity_title_lbl.setText(tr("settings.pip_opacity_label"))
+        self._hk_title.setText(tr("settings.card_hotkeys"))
+        self._sys_title.setText(tr("settings.card_system"))
+        self._countdown_lbl.setText(tr("settings.countdown_label"))
+        self._user_move_threshold_spin.setToolTip(
+            tr("settings.user_threshold_tooltip")
+        )
+        self._uac_lbl.setText(tr("settings.privilege_label"))
+        self._uac_val_lbl.setText(
+            tr("settings.privilege_admin")
+            if self._is_admin
+            else tr("settings.privilege_user")
+        )
+        self._uac_val_lbl.setToolTip(tr("settings.privilege_tooltip"))
+        if self._restart_admin_btn is not None:
+            self._restart_admin_btn.setText(tr("settings.restart_admin"))
+        self._mode_title_lbl.setText(tr("settings.mode_label"))
+        self._macros_title_lbl.setText(tr("settings.macros_label"))
+        for fname, lbl in self._slot_labels.items():
+            lbl.setText(get_slot_label(fname))
+        self._refresh_all_conflict_labels()
         self._cb_pip_fade.setText(tr("settings.pip_auto_fade"))
         self._cb_pip_fade.setToolTip(tr("settings.pip_auto_fade_tooltip"))
         self._cb_pip_focus.setText(tr("settings.pip_focus_target"))
@@ -998,7 +1027,7 @@ class SettingsTab(QWidget):
 
         if result.severity == "duplicate" and result.conflicting_slot is not None:
             other_name = result.conflicting_slot
-            other_label = SLOT_LABELS.get(other_name, other_name)
+            other_label = get_slot_label(other_name)
             ans = QMessageBox.question(
                 self,
                 "Atalho já em uso",

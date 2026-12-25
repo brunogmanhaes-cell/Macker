@@ -17,6 +17,18 @@ _FALLBACK_PT_BR: dict[str, str] = {
     "clicker.summary_hold": "{prefix} • Segurar",
     "clicker.summary_clamped": "{prefix} • {ms} ms (mín.)",
     "clicker.summary_normal": "{prefix} • {ms} ms",
+    "mouse.move": "Mover ({x}, {y})",
+    "mouse.down": "{button} Down ({x}, {y})",
+    "mouse.up": "{button} Up ({x}, {y})",
+    "mouse.scroll_zero": "Scroll (0)",
+    "mouse.scroll_dir": "Scroll {direction} ({delta})",
+    "mouse.dir_up": "Cima",
+    "mouse.dir_down": "Baixo",
+    "humanize.off": "Desligada",
+    "humanize.speed": "±{pct:.0f}% vel",
+    "humanize.key_jitter": "±{ms} ms",
+    "humanize.delay_jitter": "±{ms} ms pausa",
+    "humanize.curves": "Curvas",
 }
 
 _FALLBACK_EN_US: dict[str, str] = {
@@ -26,6 +38,18 @@ _FALLBACK_EN_US: dict[str, str] = {
     "clicker.summary_hold": "{prefix} • Hold",
     "clicker.summary_clamped": "{prefix} • {ms} ms (min.)",
     "clicker.summary_normal": "{prefix} • {ms} ms",
+    "mouse.move": "Move ({x}, {y})",
+    "mouse.down": "{button} Down ({x}, {y})",
+    "mouse.up": "{button} Up ({x}, {y})",
+    "mouse.scroll_zero": "Scroll (0)",
+    "mouse.scroll_dir": "Scroll {direction} ({delta})",
+    "mouse.dir_up": "Up",
+    "mouse.dir_down": "Down",
+    "humanize.off": "Off",
+    "humanize.speed": "±{pct:.0f}% speed",
+    "humanize.key_jitter": "±{ms} ms",
+    "humanize.delay_jitter": "±{ms} ms delay",
+    "humanize.curves": "Curves",
 }
 
 _FALLBACK_CATALOGS: dict[LanguageCode, dict[str, str]] = {
