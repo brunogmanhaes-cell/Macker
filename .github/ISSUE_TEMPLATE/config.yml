@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "Landing Page Oficial / Official Landing Page"
+    url: https://brunogmanhaes-cell.github.io/Macker/
+    about: "Documentação visual, demonstração interativa e links oficiais de download."
+  - name: "Política de Segurança / Security Policy"
+    url: https://github.com/brunogmanhaes-cell/Macker/blob/main/SECURITY.md
+    about: "Reporte vulnerabilidades de forma privada via GitHub Security Advisories (não abra issue pública)."
+  - name: "Falsos Positivos no Microsoft Defender / False Positives"
+    url: https://github.com/brunogmanhaes-cell/Macker/blob/main/docs/DEFENDER_SUBMISSION.md
+    about: "Guia técnico e ficha pré-preenchida para submissão ao Microsoft Security Intelligence."

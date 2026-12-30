@@ -1,0 +1,84 @@
+name: "Relatório de Bug / Bug Report"
+description: "Reporte um problema reproduzível no Macker / Report a reproducible issue in Macker"
+title: "[Bug] "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por ajudar a melhorar o **Macker**! Preencha os campos abaixo com o máximo de detalhes objetivos.
+        **Nunca anexe dados pessoais, senhas ou macros privadas sem sanitizar.**
+
+        *(Thank you for reporting an issue! Please fill in the fields below and never attach personal data or unsanitized private macros.)*
+
+  - type: input
+    id: version
+    attributes:
+      label: "Versão do Macker / Macker Version"
+      description: "Informe a versão exibida em Configurações → Sobre ou na barra de título."
+      placeholder: "v3.4.3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: "Modo de instalação / Installation Mode"
+      description: "Como o Macker está sendo executado?"
+      options:
+        - "Instalador Nativo (.exe)"
+        - "Portátil (.zip)"
+        - "Código-fonte"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: "Sistema Operacional / Operating System"
+      description: "Ex.: Windows 11 24H2 x64, Windows 10 22H2 x64."
+      placeholder: "Windows 11 24H2 x64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Passos para reproduzir / Steps to Reproduce"
+      description: "Descreva passo a passo como provocar o problema."
+      placeholder: |
+        1. Abrir o Macker e selecionar o modo...
+        2. Ativar/configurar...
+        3. Pressionar...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: "Comportamento esperado vs. obtido / Expected vs. Actual Behavior"
+      description: "O que deveria acontecer e o que aconteceu na prática?"
+      placeholder: |
+        Esperado: ...
+        Obtido: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Logs, capturas de tela ou macro sanitizada (opcional) / Logs & Attachments (optional)"
+      description: "Cole trechos relevantes de logs em `%APPDATA%\\Macker\\` (instalado) ou `data\\` (portátil), anexe prints ou descreva a macro sanitizada."
+      placeholder: "Cole logs ou observações adicionais aqui..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitization_check
+    attributes:
+      label: "Verificação de privacidade / Privacy Check"
+      options:
+        - label: "Confirmo que não incluí dados pessoais, senhas ou segredos nos logs/anexos."
+          required: false
+        - label: "Se anexei uma macro (.macker / .json), ela foi sanitizada."
+          required: false

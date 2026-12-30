@@ -160,6 +160,7 @@ jobs:
                   assert not low.endswith(".macker.json"), f"Macro pessoal vazou no ZIP: {n}"
                   assert low != "config.json", f"config.json vazou no ZIP: {n}"
                   assert low != "library_meta.json", f"library_meta.json vazou no ZIP: {n}"
+                  assert low != "stats.json", f"stats.json vazou no ZIP: {n}"
                   assert not low.endswith(".log"), f"Log vazou no ZIP: {n}"
                   assert low != ".macker_initialized", f"Flag pessoal vazou no ZIP: {n}"
           print("Portable ZIP audit OK")
@@ -180,8 +181,24 @@ jobs:
           .\.venv\Scripts\python.exe scripts\generate_winget_manifests.py `
             --version "$env:PKG_VER" `
             --sha256-file "dist\Macker-Setup-v$env:PKG_VER-win64.exe.sha256" `
-            --output-dir build\winget_check `
+            --output-dir "build\winget_check\manifests\m\Macker\Macker\$env:PKG_VER" `
             --validate
+
+      - name: Run official winget validate (when available)
+        if: steps.version_check.outputs.is_prerelease != 'true'
+        shell: pwsh
+        env:
+          PKG_VER: ${{ steps.version_check.outputs.version }}
+        run: |
+          $manifestDir = "build\winget_check\manifests\m\Macker\Macker\$env:PKG_VER"
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $manifestDir
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } else {
+            Write-Host "::notice::winget CLI not available on runner; skipped official winget validate."
+          }
 
       - name: Generate release notes from CHANGELOG and SHA-256
         id: release_meta
@@ -299,6 +316,14 @@ jobs:
             dist/Macker-Portable-v*-win64.zip
             dist/Macker-Portable-v*-win64.zip.sha256
 
+      - name: Upload WinGet manifests artifact
+        if: steps.version_check.outputs.is_prerelease != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macker-winget-manifests
+          if-no-files-found: error
+          path: build/winget_check/manifests/**
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -313,3 +338,26 @@ jobs:
             dist/Macker-Setup-v*-win64.exe.sha256
             dist/Macker-Portable-v*-win64.zip
             dist/Macker-Portable-v*-win64.zip.sha256
+
+      - name: Check optional WINGET_TOKEN
+        id: winget_token
+        if: startsWith(github.ref, 'refs/tags/v') && steps.version_check.outputs.is_prerelease != 'true'
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $hasToken = if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) { "false" } else { "true" }
+          "has_token=$hasToken" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($hasToken -eq "false") {
+            Write-Host "::notice::WINGET_TOKEN not configured; skipped automatic PR to microsoft/winget-pkgs."
+          }
+
+      - name: Submit WinGet package update (optional)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.version_check.outputs.is_prerelease != 'true' && steps.winget_token.outputs.has_token == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Macker.Macker
+          version: ${{ steps.version_check.outputs.version }}
+          installers-regex: '^Macker-Setup-v.*-win64\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
+          max-versions-to-keep: 0

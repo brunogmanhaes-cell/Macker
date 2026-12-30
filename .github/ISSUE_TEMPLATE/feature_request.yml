@@ -1,0 +1,47 @@
+name: "Sugestão de Recurso / Feature Request"
+description: "Proponha uma melhoria ou novo recurso para o Macker / Suggest an improvement or new feature"
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Sugestões bem escopadas ajudam a manter o **Macker** rápido, seguro e enxuto (**PySide6 + stdlib Python apenas**).
+
+        *(Well-scoped proposals help keep Macker fast, safe, and lean — PySide6 + Python stdlib only.)*
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Problema ou necessidade / Problem or Need"
+      description: "Qual dor ou cenário real esta mudança resolveria?"
+      placeholder: "Atualmente, quando preciso..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: "Solução proposta / Proposed Solution"
+      description: "Descreva como o recurso deveria funcionar (UI, atalhos, comportamento esperado)."
+      placeholder: "Seria útil ter..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternativas consideradas / Alternatives Considered"
+      description: "Você já tentou resolver usando perfis, presets, scripts ou outro fluxo?"
+      placeholder: "Tentei..., mas..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: "Impacto em retrocompatibilidade e dependências / Compatibility & Dependencies Impact"
+      description: "A proposta mantém compatibilidade com macros/configurações existentes e zero novas dependências de runtime?"
+      placeholder: "Ex.: Sem novas dependências; compatível com arquivos .macker atuais; exige tradução PT-BR e EN-US."
+    validations:
+      required: false
