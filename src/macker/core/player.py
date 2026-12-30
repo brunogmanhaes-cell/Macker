@@ -3,21 +3,39 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import random
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
-from macker.models import MacroDocument, TargetWindowConfig
+from macker.core.pixel_trigger import wait_for_pixel
+from macker.core.playlist_player import MAX_CALL_DEPTH, resolve_call_macro_path
+from macker.core.storage import load_macro
+from macker.models import (
+    MAX_COORD,
+    MIN_COORD,
+    CallMacroAction,
+    CoordMode,
+    HumanizationConfig,
+    MacroDocument,
+    PixelWaitAction,
+    TargetWindowConfig,
+    TextAction,
+)
 from macker.native.high_res_timer import HighResolutionTimer, wait_until
 from macker.native.win32_input import InputBackend
+from macker.native.win32_pixel import PixelBackend
 from macker.native.win32_window import (
     get_foreground_window_info,
     matches_target_window,
 )
+
+logger = logging.getLogger(__name__)
 
 ScheduledKind = Literal[
     "key_down",
@@ -26,6 +44,9 @@ ScheduledKind = Literal[
     "mouse_down",
     "mouse_up",
     "mouse_wheel",
+    "text_action",
+    "pixel_wait",
+    "call_macro",
 ]
 PlaybackState = Literal["idle", "running", "paused_focus", "paused_user"]
 WaitFn = Callable[[float, threading.Event | None], bool]
@@ -56,6 +77,12 @@ class ScheduledInput:
     y: int = 0
     button: str | None = None
     wheel_delta: int = 0
+    coord_mode: CoordMode = "absolute"
+    rel_x: int | None = None
+    rel_y: int | None = None
+    text_action: TextAction | None = None
+    pixel_wait: PixelWaitAction | None = None
+    call_macro: CallMacroAction | None = None
 
 
 def _build_cubic_bezier_points(
@@ -205,10 +232,49 @@ def build_schedule(
                 y=ev.y,
                 button=ev.button,
                 wheel_delta=ev.wheel_delta,
+                coord_mode=ev.coord_mode,
+                rel_x=ev.rel_x,
+                rel_y=ev.rel_y,
             )
         )
         seq += 1
         prev_mouse = (ev.timestamp_ms, ev.x, ev.y)
+
+    for tx in sorted(document.text_actions, key=lambda item: item.timestamp_ms):
+        items.append(
+            ScheduledInput(
+                time_ms=tx.timestamp_ms,
+                priority=1,
+                order=seq,
+                kind="text_action",
+                text_action=tx,
+            )
+        )
+        seq += 1
+
+    for pw in sorted(document.pixel_wait_actions, key=lambda item: item.timestamp_ms):
+        items.append(
+            ScheduledInput(
+                time_ms=pw.timestamp_ms,
+                priority=1,
+                order=seq,
+                kind="pixel_wait",
+                pixel_wait=pw,
+            )
+        )
+        seq += 1
+
+    for cm in sorted(document.call_macro_actions, key=lambda item: item.timestamp_ms):
+        items.append(
+            ScheduledInput(
+                time_ms=cm.timestamp_ms,
+                priority=1,
+                order=seq,
+                kind="call_macro",
+                call_macro=cm,
+            )
+        )
+        seq += 1
 
     items.sort(key=lambda entry: (entry.time_ms, entry.priority, entry.order))
     return items
@@ -227,6 +293,10 @@ class MacroPlayerService:
         on_state_changed: Callable[[PlaybackState], None] | None = None,
         on_app_mouse_move: Callable[[int, int], None] | None = None,
         rng: random.Random | None = None,
+        pixel_reader: PixelBackend | None = None,
+        client_origin_fn: Callable[[int], tuple[int, int] | None] | None = None,
+        macro_loader: Callable[[Path], MacroDocument] | None = None,
+        macros_dir: Path | None = None,
     ) -> None:
         self._input = input_backend
         self._clock = clock
@@ -240,6 +310,10 @@ class MacroPlayerService:
         self._on_state_changed = on_state_changed
         self._on_app_mouse_move = on_app_mouse_move
         self._rng = rng or random.Random()
+        self._pixel_reader = pixel_reader
+        self._client_origin_fn = client_origin_fn
+        self._macro_loader = macro_loader or load_macro
+        self._macros_dir = macros_dir
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -657,6 +731,386 @@ class MacroPlayerService:
 
         return False, total_paused
 
+    def _resolve_mouse_coords(
+        self,
+        item: ScheduledInput,
+        target_window: TargetWindowConfig,
+        hum: HumanizationConfig | None,
+    ) -> tuple[int, int]:
+        fx = item.x
+        fy = item.y
+        if (
+            item.coord_mode == "window_relative"
+            and item.rel_x is not None
+            and item.rel_y is not None
+            and target_window.hwnd > 0
+            and self._client_origin_fn is not None
+        ):
+            origin = self._client_origin_fn(target_window.hwnd)
+            if origin is not None:
+                fx = int(origin[0]) + int(item.rel_x)
+                fy = int(origin[1]) + int(item.rel_y)
+
+        if hum is not None and hum.mouse_position_jitter_px > 0:
+            jitter = hum.mouse_position_jitter_px
+            sigma = jitter / 3.0
+            dx = int(round(max(-jitter, min(jitter, self._rng.gauss(0.0, sigma)))))
+            dy = int(round(max(-jitter, min(jitter, self._rng.gauss(0.0, sigma)))))
+            fx = max(MIN_COORD, min(MAX_COORD, fx + dx))
+            fy = max(MIN_COORD, min(MAX_COORD, fy + dy))
+
+        return fx, fy
+
+    def _execute_text_action(
+        self,
+        tx: TextAction,
+        run_id: int,
+        stop_event: threading.Event,
+        target_window: TargetWindowConfig,
+        active_keys: list[tuple[int, int, bool]],
+        active_mouse_buttons: set[str],
+        last_mouse_pos: list[tuple[int, int] | None],
+    ) -> bool:
+        type_fn = getattr(self._input, "type_unicode_char", None)
+        text = tx.text
+        for idx, ch in enumerate(text):
+            ok, _ = self._wait_for_focus(
+                run_id,
+                stop_event,
+                target_window,
+                active_keys,
+                active_mouse_buttons,
+                last_mouse_pos,
+            )
+            if not ok or stop_event.is_set():
+                return False
+            if callable(type_fn):
+                type_fn(ch)
+            if idx + 1 < len(text):
+                delay_ms = tx.char_delay_ms
+                if tx.char_jitter_ms > 0:
+                    j = tx.char_jitter_ms
+                    delay_ms = max(0, delay_ms + self._rng.randint(-j, j))
+                if delay_ms > 0:
+                    ok, _ = self._wait_until_with_focus(
+                        run_id,
+                        stop_event,
+                        self._clock() + (delay_ms / 1000.0),
+                        target_window,
+                        active_keys,
+                        active_mouse_buttons,
+                        last_mouse_pos,
+                    )
+                    if not ok or stop_event.is_set():
+                        return False
+
+        if tx.press_enter_after:
+            ok, _ = self._wait_for_focus(
+                run_id,
+                stop_event,
+                target_window,
+                active_keys,
+                active_mouse_buttons,
+                last_mouse_pos,
+            )
+            if not ok or stop_event.is_set():
+                return False
+            enter_sig = (0x0D, 0x1C, False)
+            self._input.key_down(*enter_sig)
+            if enter_sig not in active_keys:
+                active_keys.append(enter_sig)
+            self._input.key_up(*enter_sig)
+            if enter_sig in active_keys:
+                active_keys.remove(enter_sig)
+        return True
+
+    def _execute_schedule_cycles(
+        self,
+        run_id: int,
+        stop_event: threading.Event,
+        schedule: list[ScheduledInput],
+        total_cycles: int,
+        speed: float,
+        cycle_delay_ms: int,
+        target_window: TargetWindowConfig,
+        document_snapshot: MacroDocument | None,
+        active_keys: list[tuple[int, int, bool]],
+        active_mouse_buttons: set[str],
+        last_mouse_pos: list[tuple[int, int] | None],
+        *,
+        is_root: bool,
+        base_dir: Path | None,
+        call_stack: set[Path],
+    ) -> bool:
+        hum = document_snapshot.humanization if document_snapshot is not None else None
+        use_hum = bool(hum is not None and hum.is_active)
+
+        cycle = 0
+        while not stop_event.is_set():
+            if total_cycles > 0 and cycle >= total_cycles:
+                break
+
+            ok, _ = self._wait_for_focus(
+                run_id,
+                stop_event,
+                target_window,
+                active_keys,
+                active_mouse_buttons,
+                last_mouse_pos,
+            )
+            if not ok:
+                return False
+
+            cycle += 1
+            if is_root:
+                with self._lock:
+                    self._current_cycle = cycle
+            cycle_start = self._clock()
+
+            if use_hum and document_snapshot is not None and hum is not None:
+                cycle_schedule = build_schedule(document_snapshot, rng=self._rng)
+                if hum.speed_variance_pct > 0.0:
+                    frac = hum.speed_variance_pct / 100.0
+                    eff_speed = _sanitize_speed(
+                        speed * (1.0 + self._rng.uniform(-frac, frac))
+                    )
+                else:
+                    eff_speed = speed
+            else:
+                cycle_schedule = schedule
+                eff_speed = speed
+
+            skip_next_action = False
+            for idx, item in enumerate(cycle_schedule):
+                if skip_next_action:
+                    skip_next_action = False
+                    continue
+
+                desired_time = cycle_start + ((item.time_ms / 1000.0) / eff_speed)
+                ok, paused_s = self._wait_until_with_focus(
+                    run_id,
+                    stop_event,
+                    desired_time,
+                    target_window,
+                    active_keys,
+                    active_mouse_buttons,
+                    last_mouse_pos,
+                )
+                cycle_start += paused_s
+                if not ok or stop_event.is_set():
+                    return False
+
+                # Revalida foco imediatamente antes de injetar o evento
+                ok, paused_s = self._wait_for_focus(
+                    run_id,
+                    stop_event,
+                    target_window,
+                    active_keys,
+                    active_mouse_buttons,
+                    last_mouse_pos,
+                )
+                cycle_start += paused_s
+                if not ok or stop_event.is_set():
+                    return False
+
+                if item.kind == "text_action" and item.text_action is not None:
+                    action_start = self._clock()
+                    ok = self._execute_text_action(
+                        item.text_action,
+                        run_id,
+                        stop_event,
+                        target_window,
+                        active_keys,
+                        active_mouse_buttons,
+                        last_mouse_pos,
+                    )
+                    cycle_start += max(0.0, self._clock() - action_start)
+                    if not ok or stop_event.is_set():
+                        return False
+                elif item.kind == "pixel_wait" and item.pixel_wait is not None:
+                    pw = item.pixel_wait
+                    wait_start = self._clock()
+                    if self._pixel_reader is None:
+                        result = "error"
+                    else:
+                        result = wait_for_pixel(
+                            pw.condition,
+                            timeout_ms=pw.timeout_ms,
+                            poll_interval_ms=pw.poll_interval_ms,
+                            pixel_reader=self._pixel_reader,
+                            target_window=target_window,
+                            client_origin_fn=self._client_origin_fn,
+                            stop_event=stop_event,
+                            clock=self._clock,
+                            wait_fn=self._wait_fn,
+                        )
+                    cycle_start += max(0.0, self._clock() - wait_start)
+                    if result == "stopped" or stop_event.is_set():
+                        return False
+                    if result in ("timeout", "error"):
+                        if pw.on_timeout == "stop":
+                            return False
+                        if pw.on_timeout == "skip":
+                            skip_next_action = True
+                elif item.kind == "call_macro" and item.call_macro is not None:
+                    cm = item.call_macro
+                    call_start = self._clock()
+                    ok = self._execute_call_macro(
+                        cm,
+                        run_id,
+                        stop_event,
+                        eff_speed,
+                        target_window,
+                        active_keys,
+                        active_mouse_buttons,
+                        last_mouse_pos,
+                        base_dir=base_dir,
+                        call_stack=call_stack,
+                    )
+                    cycle_start += max(0.0, self._clock() - call_start)
+                    if not ok or stop_event.is_set():
+                        return False
+                else:
+                    self._dispatch(
+                        item,
+                        active_keys,
+                        active_mouse_buttons,
+                        last_mouse_pos,
+                        target_window=target_window,
+                        hum=hum if use_hum else None,
+                    )
+
+                if (
+                    idx + 1 < len(cycle_schedule)
+                    and use_hum
+                    and hum is not None
+                    and hum.action_pause_max_ms > 0
+                ):
+                    pause_ms = self._rng.randint(
+                        hum.action_pause_min_ms, hum.action_pause_max_ms
+                    )
+                    if pause_ms > 0:
+                        pause_start = self._clock()
+                        ok, _ = self._wait_until_with_focus(
+                            run_id,
+                            stop_event,
+                            pause_start + (pause_ms / 1000.0),
+                            target_window,
+                            active_keys,
+                            active_mouse_buttons,
+                            last_mouse_pos,
+                        )
+                        elapsed = self._clock() - pause_start
+                        cycle_start += elapsed if elapsed > 0.0 else (pause_ms / 1000.0)
+                        if not ok or stop_event.is_set():
+                            return False
+
+            if is_root:
+                self._safety_release(active_keys, active_mouse_buttons)
+                last_mouse_pos[0] = None
+
+            has_more = total_cycles == 0 or cycle < total_cycles
+            if has_more:
+                eff_delay_ms = cycle_delay_ms
+                if use_hum and hum is not None and hum.cycle_delay_jitter_ms > 0:
+                    dj = hum.cycle_delay_jitter_ms
+                    eff_delay_ms = max(0, cycle_delay_ms + self._rng.randint(-dj, dj))
+                now = self._clock()
+                min_next_start = cycle_start + (MIN_PLAYBACK_CYCLE_MS / 1000.0)
+                delay_target = (
+                    now + (eff_delay_ms / 1000.0)
+                    if eff_delay_ms > 0
+                    else now
+                )
+                wait_target = max(delay_target, min_next_start)
+                if wait_target > now:
+                    ok, _ = self._wait_until_with_focus(
+                        run_id,
+                        stop_event,
+                        wait_target,
+                        target_window,
+                        active_keys,
+                        active_mouse_buttons,
+                        last_mouse_pos,
+                    )
+                    if not ok:
+                        return False
+        return True
+
+    def _execute_call_macro(
+        self,
+        action: CallMacroAction,
+        run_id: int,
+        stop_event: threading.Event,
+        parent_speed: float,
+        target_window: TargetWindowConfig,
+        active_keys: list[tuple[int, int, bool]],
+        active_mouse_buttons: set[str],
+        last_mouse_pos: list[tuple[int, int] | None],
+        *,
+        base_dir: Path | None,
+        call_stack: set[Path],
+    ) -> bool:
+        if len(call_stack) >= MAX_CALL_DEPTH:
+            logger.warning(
+                "Profundidade máxima (%d) atingida ao chamar '%s'; chamada ignorada.",
+                MAX_CALL_DEPTH,
+                action.macro_path,
+            )
+            return True
+        try:
+            resolved = resolve_call_macro_path(
+                action.macro_path,
+                base_dir=base_dir,
+                macros_dir=self._macros_dir,
+            )
+        except ValueError as exc:
+            logger.warning("Caminho inválido em call_macro '%s': %s", action.macro_path, exc)
+            return True
+
+        if resolved in call_stack:
+            logger.warning(
+                "Ciclo detectado em call_macro para '%s'; chamada ignorada.",
+                resolved,
+            )
+            return True
+
+        try:
+            sub_doc = self._macro_loader(resolved)
+        except Exception as exc:
+            logger.warning("Falha ao carregar call_macro '%s': %s", resolved, exc)
+            return True
+
+        if sub_doc.is_empty:
+            return True
+
+        sub_schedule = (
+            build_schedule(sub_doc)
+            if not sub_doc.humanization.is_active
+            else []
+        )
+        sub_speed = _sanitize_speed(parent_speed * action.speed)
+        call_stack.add(resolved)
+        try:
+            return self._execute_schedule_cycles(
+                run_id,
+                stop_event,
+                sub_schedule,
+                action.repeat,
+                sub_speed,
+                sub_doc.cycle_delay_ms,
+                target_window,
+                sub_doc,
+                active_keys,
+                active_mouse_buttons,
+                last_mouse_pos,
+                is_root=False,
+                base_dir=resolved.parent,
+                call_stack=call_stack,
+            )
+        finally:
+            call_stack.discard(resolved)
+
     def _run_worker(
         self,
         run_id: int,
@@ -671,8 +1125,6 @@ class MacroPlayerService:
         active_keys: list[tuple[int, int, bool]] = []
         active_mouse_buttons: set[str] = set()
         last_mouse_pos: list[tuple[int, int] | None] = [None]
-        hum = document_snapshot.humanization if document_snapshot is not None else None
-        use_hum = bool(hum is not None and hum.is_active)
         timer_ctx = (
             HighResolutionTimer()
             if self._use_high_res_timer
@@ -686,101 +1138,22 @@ class MacroPlayerService:
             if callable(refresh_metrics):
                 refresh_metrics()
             with timer_ctx:
-                cycle = 0
-                while not stop_event.is_set():
-                    if total_cycles > 0 and cycle >= total_cycles:
-                        break
-
-                    ok, _ = self._wait_for_focus(
-                        run_id,
-                        stop_event,
-                        target_window,
-                        active_keys,
-                        active_mouse_buttons,
-                        last_mouse_pos,
-                    )
-                    if not ok:
-                        return
-
-                    cycle += 1
-                    with self._lock:
-                        self._current_cycle = cycle
-                    cycle_start = self._clock()
-
-                    if use_hum and document_snapshot is not None and hum is not None:
-                        cycle_schedule = build_schedule(document_snapshot, rng=self._rng)
-                        if hum.speed_variance_pct > 0.0:
-                            frac = hum.speed_variance_pct / 100.0
-                            eff_speed = _sanitize_speed(
-                                speed * (1.0 + self._rng.uniform(-frac, frac))
-                            )
-                        else:
-                            eff_speed = speed
-                    else:
-                        cycle_schedule = schedule
-                        eff_speed = speed
-
-                    for item in cycle_schedule:
-                        desired_time = cycle_start + ((item.time_ms / 1000.0) / eff_speed)
-                        ok, paused_s = self._wait_until_with_focus(
-                            run_id,
-                            stop_event,
-                            desired_time,
-                            target_window,
-                            active_keys,
-                            active_mouse_buttons,
-                            last_mouse_pos,
-                        )
-                        cycle_start += paused_s
-                        if not ok or stop_event.is_set():
-                            return
-
-                        # Revalida foco imediatamente antes de injetar o evento
-                        ok, paused_s = self._wait_for_focus(
-                            run_id,
-                            stop_event,
-                            target_window,
-                            active_keys,
-                            active_mouse_buttons,
-                            last_mouse_pos,
-                        )
-                        cycle_start += paused_s
-                        if not ok or stop_event.is_set():
-                            return
-
-                        self._dispatch(
-                            item, active_keys, active_mouse_buttons, last_mouse_pos
-                        )
-
-                    self._safety_release(active_keys, active_mouse_buttons)
-                    last_mouse_pos[0] = None
-
-                    has_more = total_cycles == 0 or cycle < total_cycles
-                    if has_more:
-                        eff_delay_ms = cycle_delay_ms
-                        if use_hum and hum is not None and hum.cycle_delay_jitter_ms > 0:
-                            dj = hum.cycle_delay_jitter_ms
-                            eff_delay_ms = max(0, cycle_delay_ms + self._rng.randint(-dj, dj))
-                        now = self._clock()
-                        min_next_start = cycle_start + (MIN_PLAYBACK_CYCLE_MS / 1000.0)
-                        delay_target = (
-                            now + (eff_delay_ms / 1000.0)
-                            if eff_delay_ms > 0
-                            else now
-                        )
-                        wait_target = max(delay_target, min_next_start)
-                        if wait_target > now:
-                            ok, _ = self._wait_until_with_focus(
-                                run_id,
-                                stop_event,
-                                wait_target,
-                                target_window,
-                                active_keys,
-                                active_mouse_buttons,
-                                last_mouse_pos,
-                            )
-                            if not ok:
-                                return
+                self._execute_schedule_cycles(
+                    run_id,
+                    stop_event,
+                    schedule,
+                    total_cycles,
+                    speed,
+                    cycle_delay_ms,
+                    target_window,
+                    document_snapshot,
+                    active_keys,
+                    active_mouse_buttons,
+                    last_mouse_pos,
+                    is_root=True,
+                    base_dir=None,
+                    call_stack=set(),
+                )
         finally:
             self._safety_release(active_keys, active_mouse_buttons)
             self._emit_state(run_id, "idle")
@@ -791,6 +1164,9 @@ class MacroPlayerService:
         active_keys: list[tuple[int, int, bool]],
         active_mouse_buttons: set[str],
         last_mouse_pos: list[tuple[int, int] | None] | None = None,
+        *,
+        target_window: TargetWindowConfig | None = None,
+        hum: HumanizationConfig | None = None,
     ) -> None:
         if item.kind == "key_down":
             key_sig = (item.vk_code, item.scan_code, item.extended)
@@ -803,32 +1179,40 @@ class MacroPlayerService:
             if key_sig in active_keys:
                 active_keys.remove(key_sig)
         elif item.kind == "mouse_move":
-            if item.x is not None and item.y is not None:
-                if self._on_app_mouse_move is not None:
-                    self._on_app_mouse_move(item.x, item.y)
-                if last_mouse_pos is not None:
-                    last_mouse_pos[0] = (item.x, item.y)
-            self._input.mouse_move(item.x, item.y)
+            fx, fy = self._resolve_mouse_coords(
+                item, target_window or TargetWindowConfig(), hum
+            )
+            if self._on_app_mouse_move is not None:
+                self._on_app_mouse_move(fx, fy)
+            if last_mouse_pos is not None:
+                last_mouse_pos[0] = (fx, fy)
+            self._input.mouse_move(fx, fy)
         elif item.kind == "mouse_down" and item.button:
-            if item.x is not None and item.y is not None:
-                if self._on_app_mouse_move is not None:
-                    self._on_app_mouse_move(item.x, item.y)
-                if last_mouse_pos is not None:
-                    last_mouse_pos[0] = (item.x, item.y)
-            self._input.mouse_down(item.button, item.x, item.y)
+            fx, fy = self._resolve_mouse_coords(
+                item, target_window or TargetWindowConfig(), hum
+            )
+            if self._on_app_mouse_move is not None:
+                self._on_app_mouse_move(fx, fy)
+            if last_mouse_pos is not None:
+                last_mouse_pos[0] = (fx, fy)
+            self._input.mouse_down(item.button, fx, fy)
             active_mouse_buttons.add(item.button)
         elif item.kind == "mouse_up" and item.button:
-            if item.x is not None and item.y is not None:
-                if self._on_app_mouse_move is not None:
-                    self._on_app_mouse_move(item.x, item.y)
-                if last_mouse_pos is not None:
-                    last_mouse_pos[0] = (item.x, item.y)
-            self._input.mouse_up(item.button, item.x, item.y)
+            fx, fy = self._resolve_mouse_coords(
+                item, target_window or TargetWindowConfig(), hum
+            )
+            if self._on_app_mouse_move is not None:
+                self._on_app_mouse_move(fx, fy)
+            if last_mouse_pos is not None:
+                last_mouse_pos[0] = (fx, fy)
+            self._input.mouse_up(item.button, fx, fy)
             active_mouse_buttons.discard(item.button)
         elif item.kind == "mouse_wheel":
-            if item.x is not None and item.y is not None:
-                if self._on_app_mouse_move is not None:
-                    self._on_app_mouse_move(item.x, item.y)
-                if last_mouse_pos is not None:
-                    last_mouse_pos[0] = (item.x, item.y)
-            self._input.mouse_wheel(item.wheel_delta, item.x, item.y)
+            fx, fy = self._resolve_mouse_coords(
+                item, target_window or TargetWindowConfig(), hum
+            )
+            if self._on_app_mouse_move is not None:
+                self._on_app_mouse_move(fx, fy)
+            if last_mouse_pos is not None:
+                last_mouse_pos[0] = (fx, fy)
+            self._input.mouse_wheel(item.wheel_delta, fx, fy)

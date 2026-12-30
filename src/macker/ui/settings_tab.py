@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import re
 import uuid
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -39,6 +40,8 @@ from macker.core.hotkeys import GlobalHotkeyManager
 from macker.core.i18n import LANGUAGE_LABELS, VALID_LANGUAGES, normalize_language, tr
 from macker.models import (
     DEFAULT_PROFILE_ID,
+    AntiAfkConfig,
+    AntiAfkMode,
     AppConfig,
     AppProfile,
     DynamicHotkeyBinding,
@@ -46,6 +49,9 @@ from macker.models import (
     HotkeyBinding,
     HotkeyConfig,
     HotkeyTriggerKind,
+    SleepTimerAction,
+    SleepTimerConfig,
+    SleepTimerMode,
     TargetLostAction,
     TargetWindowConfig,
     ThemeMode,
@@ -53,9 +59,13 @@ from macker.models import (
 from macker.models.config import (
     DEFAULT_DOUBLE_TAP_WINDOW_MS,
     DEFAULT_TARGET_LOST_TIMEOUT_S,
+    VALID_ANTI_AFK_MODES,
+    VALID_SLEEP_TIMER_ACTIONS,
+    VALID_SLEEP_TIMER_MODES,
     VALID_TARGET_LOST_ACTIONS,
     TargetMode,
 )
+from macker.native.win32_startup import should_warn_portable_startup
 from macker.native.win32_types import is_modifier_vk, is_running_as_admin
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.stable_combo import StableComboBox
@@ -382,6 +392,10 @@ class SettingsTab(QWidget):
     profile_delete_requested = Signal(str)
     profiles_changed = Signal()
     options_changed = Signal()
+    automation_settings_changed = Signal(bool, int, object, object)
+    anti_afk_toggle_requested = Signal()
+    sleep_timer_toggle_requested = Signal()
+    startup_settings_changed = Signal(bool, bool)
     restart_admin_requested = Signal()
     open_macros_folder_requested = Signal()
     open_onboarding_requested = Signal()
@@ -408,6 +422,11 @@ class SettingsTab(QWidget):
         self._dyn_presets: list[str] = []
         self._dyn_slots: list[tuple[str, str]] = []
         self._dynamic_hk_rows: list[_DynamicHotkeyRow] = []
+        self._anti_afk_key_vk_code: int = 0x10
+        self._anti_afk_running: bool = False
+        self._sleep_timer_active: bool = False
+        self._sleep_status_custom_text: str | None = None
+        self._last_valid_sleep_clock: str = "02:00"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -734,6 +753,266 @@ class SettingsTab(QWidget):
         prof_layout.addWidget(prof_top)
         root.addWidget(prof_card)
 
+        # --- 2c. Card Automação e Inicialização (v3.6.0) ---
+        auto_card = QFrame()
+        auto_card.setObjectName("card")
+        auto_layout = QVBoxLayout(auto_card)
+        auto_layout.setContentsMargins(14, 12, 14, 12)
+        auto_layout.setSpacing(10)
+
+        self._auto_title = QLabel(tr("settings.card_automation"))
+        self._auto_title.setObjectName("sectionTitle")
+        auto_layout.addWidget(self._auto_title)
+
+        # 5.1 Auto-Switch Profiles
+        prof_watch_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._cb_auto_profile = QCheckBox(tr("profile_watch.auto_switch"))
+        self._cb_auto_profile.setToolTip(tr("profile_watch.auto_switch_tooltip"))
+        self._cb_auto_profile.toggled.connect(self._on_automation_control_changed)
+        prof_poll_box = QWidget()
+        pp_lay = QHBoxLayout(prof_poll_box)
+        pp_lay.setContentsMargins(0, 0, 0, 0)
+        pp_lay.setSpacing(6)
+        self._profile_poll_lbl = QLabel(tr("profile_watch.poll_label"))
+        self._profile_poll_lbl.setObjectName("mutedLabel")
+        self._profile_poll_spin = QSpinBox()
+        self._profile_poll_spin.setRange(150, 5000)
+        self._profile_poll_spin.setSingleStep(50)
+        self._profile_poll_spin.setValue(500)
+        self._profile_poll_spin.setSuffix(" ms")
+        self._profile_poll_spin.setFixedWidth(90)
+        self._profile_poll_spin.setToolTip(tr("profile_watch.poll_tooltip"))
+        self._profile_poll_spin.setEnabled(False)
+        self._profile_poll_spin.valueChanged.connect(self._on_automation_control_changed)
+        pp_lay.addWidget(self._profile_poll_lbl)
+        pp_lay.addWidget(self._profile_poll_spin)
+        prof_watch_host.addWidget(self._cb_auto_profile)
+        prof_watch_host.addWidget(prof_poll_box)
+        auto_layout.addWidget(prof_watch_host)
+
+        # 5.2 Anti-AFK
+        afk_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._cb_anti_afk = QCheckBox(tr("anti_afk.enable"))
+        self._cb_anti_afk.toggled.connect(self._on_automation_control_changed)
+
+        afk_mode_box = QWidget()
+        am_lay = QHBoxLayout(afk_mode_box)
+        am_lay.setContentsMargins(0, 0, 0, 0)
+        am_lay.setSpacing(6)
+        self._anti_afk_mode_lbl = QLabel(tr("anti_afk.mode_label"))
+        self._anti_afk_mode_lbl.setObjectName("mutedLabel")
+        self._anti_afk_mode_combo = StableComboBox()
+        self._anti_afk_mode_combo.addItem(tr("anti_afk.mode_jiggle"), "mouse_jiggle")
+        self._anti_afk_mode_combo.addItem(tr("anti_afk.mode_key"), "key_tap")
+        self._anti_afk_mode_combo.addItem(tr("anti_afk.mode_scroll"), "scroll")
+        self._anti_afk_mode_combo.currentIndexChanged.connect(
+            self._on_automation_control_changed
+        )
+        am_lay.addWidget(self._anti_afk_mode_lbl)
+        am_lay.addWidget(self._anti_afk_mode_combo)
+
+        afk_int_box = QWidget()
+        ai_lay = QHBoxLayout(afk_int_box)
+        ai_lay.setContentsMargins(0, 0, 0, 0)
+        ai_lay.setSpacing(6)
+        self._anti_afk_interval_lbl = QLabel(tr("anti_afk.interval_label"))
+        self._anti_afk_interval_lbl.setObjectName("mutedLabel")
+        self._anti_afk_interval_spin = QSpinBox()
+        self._anti_afk_interval_spin.setRange(10, 3600)
+        self._anti_afk_interval_spin.setValue(60)
+        self._anti_afk_interval_spin.setSuffix(" s")
+        self._anti_afk_interval_spin.setFixedWidth(78)
+        self._anti_afk_interval_spin.valueChanged.connect(
+            self._on_automation_control_changed
+        )
+        ai_lay.addWidget(self._anti_afk_interval_lbl)
+        ai_lay.addWidget(self._anti_afk_interval_spin)
+
+        afk_jit_box = QWidget()
+        aj_lay = QHBoxLayout(afk_jit_box)
+        aj_lay.setContentsMargins(0, 0, 0, 0)
+        aj_lay.setSpacing(6)
+        self._anti_afk_jitter_lbl = QLabel(tr("anti_afk.jitter_label"))
+        self._anti_afk_jitter_lbl.setObjectName("mutedLabel")
+        self._anti_afk_jitter_spin = QSpinBox()
+        self._anti_afk_jitter_spin.setRange(0, 300)
+        self._anti_afk_jitter_spin.setValue(10)
+        self._anti_afk_jitter_spin.setSuffix(" s")
+        self._anti_afk_jitter_spin.setFixedWidth(72)
+        self._anti_afk_jitter_spin.valueChanged.connect(
+            self._on_automation_control_changed
+        )
+        aj_lay.addWidget(self._anti_afk_jitter_lbl)
+        aj_lay.addWidget(self._anti_afk_jitter_spin)
+
+        afk_jig_box = QWidget()
+        ag_lay = QHBoxLayout(afk_jig_box)
+        ag_lay.setContentsMargins(0, 0, 0, 0)
+        ag_lay.setSpacing(6)
+        self._anti_afk_jiggle_lbl = QLabel(tr("anti_afk.jiggle_label"))
+        self._anti_afk_jiggle_lbl.setObjectName("mutedLabel")
+        self._anti_afk_jiggle_spin = QSpinBox()
+        self._anti_afk_jiggle_spin.setRange(1, 16)
+        self._anti_afk_jiggle_spin.setValue(2)
+        self._anti_afk_jiggle_spin.setSuffix(" px")
+        self._anti_afk_jiggle_spin.setFixedWidth(68)
+        self._anti_afk_jiggle_spin.valueChanged.connect(
+            self._on_automation_control_changed
+        )
+        ag_lay.addWidget(self._anti_afk_jiggle_lbl)
+        ag_lay.addWidget(self._anti_afk_jiggle_spin)
+
+        self._cb_anti_afk_focus_only = QCheckBox(tr("anti_afk.focus_only"))
+        self._cb_anti_afk_focus_only.setChecked(True)
+        self._cb_anti_afk_focus_only.toggled.connect(
+            self._on_automation_control_changed
+        )
+
+        self._anti_afk_btn = QPushButton(tr("anti_afk.start"))
+        self._anti_afk_btn.setObjectName("ghostBtn")
+        self._anti_afk_btn.clicked.connect(self.anti_afk_toggle_requested.emit)
+
+        self._anti_afk_status_lbl = QLabel(tr("anti_afk.status_stopped"))
+        self._anti_afk_status_lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+
+        afk_host.addWidget(self._cb_anti_afk)
+        afk_host.addWidget(afk_mode_box)
+        afk_host.addWidget(afk_int_box)
+        afk_host.addWidget(afk_jit_box)
+        afk_host.addWidget(afk_jig_box)
+        afk_host.addWidget(self._cb_anti_afk_focus_only)
+        afk_host.addWidget(self._anti_afk_btn)
+        afk_host.addWidget(self._anti_afk_status_lbl)
+        auto_layout.addWidget(afk_host)
+
+        # 5.3 Sleep Timer & Idle
+        sleep_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        sleep_mode_box = QWidget()
+        sm_lay = QHBoxLayout(sleep_mode_box)
+        sm_lay.setContentsMargins(0, 0, 0, 0)
+        sm_lay.setSpacing(6)
+        self._sleep_mode_lbl = QLabel(tr("sleep_timer.mode_label"))
+        self._sleep_mode_lbl.setObjectName("mutedLabel")
+        self._sleep_mode_combo = StableComboBox()
+        self._sleep_mode_combo.addItem(tr("sleep_timer.mode_off"), "off")
+        self._sleep_mode_combo.addItem(tr("sleep_timer.mode_duration"), "duration")
+        self._sleep_mode_combo.addItem(tr("sleep_timer.mode_clock"), "clock_time")
+        self._sleep_mode_combo.currentIndexChanged.connect(
+            self._on_automation_control_changed
+        )
+        sm_lay.addWidget(self._sleep_mode_lbl)
+        sm_lay.addWidget(self._sleep_mode_combo)
+
+        sleep_dur_box = QWidget()
+        sd_lay = QHBoxLayout(sleep_dur_box)
+        sd_lay.setContentsMargins(0, 0, 0, 0)
+        sd_lay.setSpacing(6)
+        self._sleep_duration_lbl = QLabel(tr("sleep_timer.duration_label"))
+        self._sleep_duration_lbl.setObjectName("mutedLabel")
+        self._sleep_duration_spin = QSpinBox()
+        self._sleep_duration_spin.setRange(1, 1440)
+        self._sleep_duration_spin.setValue(60)
+        self._sleep_duration_spin.setSuffix(" min")
+        self._sleep_duration_spin.setFixedWidth(86)
+        self._sleep_duration_spin.setEnabled(False)
+        self._sleep_duration_spin.valueChanged.connect(
+            self._on_automation_control_changed
+        )
+        sd_lay.addWidget(self._sleep_duration_lbl)
+        sd_lay.addWidget(self._sleep_duration_spin)
+
+        sleep_clk_box = QWidget()
+        sc_lay = QHBoxLayout(sleep_clk_box)
+        sc_lay.setContentsMargins(0, 0, 0, 0)
+        sc_lay.setSpacing(6)
+        self._sleep_clock_lbl = QLabel(tr("sleep_timer.clock_label"))
+        self._sleep_clock_lbl.setObjectName("mutedLabel")
+        self._sleep_clock_edit = QLineEdit("02:00")
+        self._sleep_clock_edit.setPlaceholderText("HH:MM")
+        self._sleep_clock_edit.setMaxLength(5)
+        self._sleep_clock_edit.setFixedWidth(68)
+        self._sleep_clock_edit.setToolTip(tr("sleep_timer.clock_tooltip"))
+        self._sleep_clock_edit.setEnabled(False)
+        self._sleep_clock_edit.textChanged.connect(self._on_sleep_clock_text_changed)
+        sc_lay.addWidget(self._sleep_clock_lbl)
+        sc_lay.addWidget(self._sleep_clock_edit)
+
+        self._cb_sleep_idle = QCheckBox(tr("sleep_timer.idle_enable"))
+        self._cb_sleep_idle.toggled.connect(self._on_automation_control_changed)
+
+        sleep_idle_box = QWidget()
+        si_lay = QHBoxLayout(sleep_idle_box)
+        si_lay.setContentsMargins(0, 0, 0, 0)
+        si_lay.setSpacing(6)
+        self._sleep_idle_s_lbl = QLabel(tr("sleep_timer.idle_seconds_label"))
+        self._sleep_idle_s_lbl.setObjectName("mutedLabel")
+        self._sleep_idle_s_spin = QSpinBox()
+        self._sleep_idle_s_spin.setRange(10, 86_400)
+        self._sleep_idle_s_spin.setValue(300)
+        self._sleep_idle_s_spin.setSuffix(" s")
+        self._sleep_idle_s_spin.setFixedWidth(92)
+        self._sleep_idle_s_spin.setEnabled(False)
+        self._sleep_idle_s_spin.valueChanged.connect(
+            self._on_automation_control_changed
+        )
+        si_lay.addWidget(self._sleep_idle_s_lbl)
+        si_lay.addWidget(self._sleep_idle_s_spin)
+
+        sleep_act_box = QWidget()
+        sa_lay = QHBoxLayout(sleep_act_box)
+        sa_lay.setContentsMargins(0, 0, 0, 0)
+        sa_lay.setSpacing(6)
+        self._sleep_action_lbl = QLabel(tr("sleep_timer.action_label"))
+        self._sleep_action_lbl.setObjectName("mutedLabel")
+        self._sleep_action_combo = StableComboBox()
+        self._sleep_action_combo.addItem(tr("sleep_timer.action_stop_all"), "stop_all")
+        self._sleep_action_combo.addItem(
+            tr("sleep_timer.action_pause_all"), "pause_all"
+        )
+        self._sleep_action_combo.currentIndexChanged.connect(
+            self._on_automation_control_changed
+        )
+        sa_lay.addWidget(self._sleep_action_lbl)
+        sa_lay.addWidget(self._sleep_action_combo)
+
+        self._sleep_timer_btn = QPushButton(tr("sleep_timer.start"))
+        self._sleep_timer_btn.setObjectName("ghostBtn")
+        self._sleep_timer_btn.clicked.connect(self.sleep_timer_toggle_requested.emit)
+
+        self._sleep_status_lbl = QLabel(tr("sleep_timer.status_inactive"))
+        self._sleep_status_lbl.setObjectName("mutedLabel")
+
+        sleep_host.addWidget(sleep_mode_box)
+        sleep_host.addWidget(sleep_dur_box)
+        sleep_host.addWidget(sleep_clk_box)
+        sleep_host.addWidget(self._cb_sleep_idle)
+        sleep_host.addWidget(sleep_idle_box)
+        sleep_host.addWidget(sleep_act_box)
+        sleep_host.addWidget(self._sleep_timer_btn)
+        sleep_host.addWidget(self._sleep_status_lbl)
+        auto_layout.addWidget(sleep_host)
+
+        # 6.1 Windows Startup
+        startup_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
+        self._cb_start_windows = QCheckBox(tr("startup.enable"))
+        self._cb_start_windows.setToolTip(tr("startup.enable_tooltip"))
+        self._cb_start_windows.toggled.connect(self._on_startup_control_changed)
+        self._cb_start_minimized = QCheckBox(tr("startup.minimized"))
+        self._cb_start_minimized.setToolTip(tr("startup.minimized_tooltip"))
+        self._cb_start_minimized.setEnabled(False)
+        self._cb_start_minimized.toggled.connect(self._on_startup_control_changed)
+        startup_host.addWidget(self._cb_start_windows)
+        startup_host.addWidget(self._cb_start_minimized)
+        auto_layout.addWidget(startup_host)
+
+        self._startup_portable_warn_lbl = QLabel(tr("startup.portable_warning"))
+        self._startup_portable_warn_lbl.setWordWrap(True)
+        self._startup_portable_warn_lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self._startup_portable_warn_lbl.setVisible(should_warn_portable_startup())
+        auto_layout.addWidget(self._startup_portable_warn_lbl)
+
+        root.addWidget(auto_card)
+
         # --- 3. Card Sistema ---
         sys_card = QFrame()
         sys_card.setObjectName("card")
@@ -957,6 +1236,7 @@ class SettingsTab(QWidget):
             )
             row.clear_btn.setIcon(make_icon("clear", t["text_muted"], 13))
             row.remove_btn.setIcon(make_icon("trash", t["danger"], 13))
+        self._apply_automation_status_styles()
         self._refresh_all_conflict_labels()
 
     def reload_themes(self, selected_theme_id: str) -> None:
@@ -1025,6 +1305,16 @@ class SettingsTab(QWidget):
         self.set_target_lost_config(
             config.target_window.on_target_lost_action,
             config.target_window.target_lost_timeout_s,
+        )
+        self.set_automation_config(
+            config.auto_switch_profile_on_focus,
+            config.profile_switch_poll_ms,
+            config.anti_afk,
+            config.sleep_timer,
+        )
+        self.set_startup_config(
+            config.start_with_windows,
+            config.start_minimized,
         )
         self.set_dynamic_hotkeys(config.dynamic_hotkeys)
         self._refresh_all_conflict_labels()
@@ -1106,6 +1396,204 @@ class SettingsTab(QWidget):
     def set_diagnostics_status(self, *, hook_text: str, uipi_text: str) -> None:
         self._diag_hook_val_lbl.setText(hook_text)
         self._diag_uipi_val_lbl.setText(uipi_text)
+
+    def _apply_automation_status_styles(self) -> None:
+        t = get_tokens(self._theme)
+        afk_color = t["success"] if self._anti_afk_running else t["text_muted"]
+        self._anti_afk_status_lbl.setStyleSheet(
+            f"color: {afk_color}; font-size: 11px; font-weight: 600;"
+        )
+        sleep_color = t["warning"] if self._sleep_timer_active else t["text_muted"]
+        self._sleep_status_lbl.setStyleSheet(
+            f"color: {sleep_color}; font-size: 11px;"
+        )
+        self._startup_portable_warn_lbl.setStyleSheet(
+            f"color: {t['warning']}; font-size: 11px; font-weight: 600;"
+        )
+
+    def _sync_automation_enabled_states(self) -> None:
+        editable = not self._busy
+        self._cb_auto_profile.setEnabled(editable)
+        self._profile_poll_spin.setEnabled(
+            editable and self._cb_auto_profile.isChecked()
+        )
+        self._cb_anti_afk.setEnabled(editable)
+        self._anti_afk_mode_combo.setEnabled(editable)
+        self._anti_afk_interval_spin.setEnabled(editable)
+        self._anti_afk_jitter_spin.setEnabled(editable)
+        afk_mode = str(self._anti_afk_mode_combo.currentData() or "mouse_jiggle")
+        self._anti_afk_jiggle_spin.setEnabled(editable and afk_mode == "mouse_jiggle")
+        self._cb_anti_afk_focus_only.setEnabled(editable)
+        # Keep quick toggle buttons enabled even when busy so users can stop them.
+        self._anti_afk_btn.setEnabled(True)
+
+        self._sleep_mode_combo.setEnabled(editable)
+        sleep_mode = str(self._sleep_mode_combo.currentData() or "off")
+        self._sleep_duration_spin.setEnabled(editable and sleep_mode == "duration")
+        self._sleep_clock_edit.setEnabled(editable and sleep_mode == "clock_time")
+        self._cb_sleep_idle.setEnabled(editable)
+        self._sleep_idle_s_spin.setEnabled(editable and self._cb_sleep_idle.isChecked())
+        self._sleep_action_combo.setEnabled(editable)
+        self._sleep_timer_btn.setEnabled(True)
+
+        self._cb_start_windows.setEnabled(editable)
+        self._cb_start_minimized.setEnabled(
+            editable and self._cb_start_windows.isChecked()
+        )
+
+    def _build_anti_afk_config(self) -> AntiAfkConfig:
+        raw_mode = str(self._anti_afk_mode_combo.currentData() or "mouse_jiggle")
+        mode: AntiAfkMode = (
+            raw_mode if raw_mode in VALID_ANTI_AFK_MODES else "mouse_jiggle"  # type: ignore[assignment]
+        )
+        return AntiAfkConfig(
+            enabled=self._cb_anti_afk.isChecked(),
+            mode=mode,
+            interval_s=int(self._anti_afk_interval_spin.value()),
+            jitter_s=int(self._anti_afk_jitter_spin.value()),
+            jiggle_px=int(self._anti_afk_jiggle_spin.value()),
+            key_vk_code=self._anti_afk_key_vk_code,
+            only_when_target_focused=self._cb_anti_afk_focus_only.isChecked(),
+        )
+
+    def _build_sleep_timer_config(self) -> SleepTimerConfig:
+        raw_mode = str(self._sleep_mode_combo.currentData() or "off")
+        mode: SleepTimerMode = (
+            raw_mode if raw_mode in VALID_SLEEP_TIMER_MODES else "off"  # type: ignore[assignment]
+        )
+        raw_action = str(self._sleep_action_combo.currentData() or "stop_all")
+        action: SleepTimerAction = (
+            raw_action if raw_action in VALID_SLEEP_TIMER_ACTIONS else "stop_all"  # type: ignore[assignment]
+        )
+        raw_clock = self._sleep_clock_edit.text().strip()
+        stop_at = (
+            raw_clock
+            if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", raw_clock)
+            else self._last_valid_sleep_clock
+        )
+        return SleepTimerConfig(
+            mode=mode,
+            duration_min=int(self._sleep_duration_spin.value()),
+            stop_at_hhmm=stop_at,
+            idle_trigger_enabled=self._cb_sleep_idle.isChecked(),
+            idle_trigger_s=int(self._sleep_idle_s_spin.value()),
+            action=action,
+        )
+
+    def _emit_automation_settings(self) -> None:
+        self.automation_settings_changed.emit(
+            self._cb_auto_profile.isChecked(),
+            int(self._profile_poll_spin.value()),
+            self._build_anti_afk_config(),
+            self._build_sleep_timer_config(),
+        )
+
+    def _on_automation_control_changed(self) -> None:
+        self._sync_automation_enabled_states()
+        self._emit_automation_settings()
+
+    def _on_sleep_clock_text_changed(self, text: str) -> None:
+        cleaned = text.strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", cleaned):
+            self._last_valid_sleep_clock = cleaned
+            self._emit_automation_settings()
+
+    def _on_startup_control_changed(self) -> None:
+        self._sync_automation_enabled_states()
+        self.startup_settings_changed.emit(
+            self._cb_start_windows.isChecked(),
+            self._cb_start_minimized.isChecked(),
+        )
+
+    def set_automation_config(
+        self,
+        auto_switch: bool,
+        poll_ms: int,
+        anti_afk: AntiAfkConfig,
+        sleep_timer: SleepTimerConfig,
+    ) -> None:
+        widgets = (
+            self._cb_auto_profile,
+            self._profile_poll_spin,
+            self._cb_anti_afk,
+            self._anti_afk_mode_combo,
+            self._anti_afk_interval_spin,
+            self._anti_afk_jitter_spin,
+            self._anti_afk_jiggle_spin,
+            self._cb_anti_afk_focus_only,
+            self._sleep_mode_combo,
+            self._sleep_duration_spin,
+            self._sleep_clock_edit,
+            self._cb_sleep_idle,
+            self._sleep_idle_s_spin,
+            self._sleep_action_combo,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+
+        self._cb_auto_profile.setChecked(bool(auto_switch))
+        self._profile_poll_spin.setValue(max(150, min(5000, int(poll_ms))))
+
+        self._anti_afk_key_vk_code = int(anti_afk.key_vk_code)
+        self._cb_anti_afk.setChecked(bool(anti_afk.enabled))
+        am_idx = self._anti_afk_mode_combo.findData(anti_afk.mode)
+        self._anti_afk_mode_combo.setCurrentIndex(am_idx if am_idx >= 0 else 0)
+        self._anti_afk_interval_spin.setValue(
+            max(10, min(3600, int(anti_afk.interval_s)))
+        )
+        self._anti_afk_jitter_spin.setValue(max(0, min(300, int(anti_afk.jitter_s))))
+        self._anti_afk_jiggle_spin.setValue(max(1, min(16, int(anti_afk.jiggle_px))))
+        self._cb_anti_afk_focus_only.setChecked(bool(anti_afk.only_when_target_focused))
+
+        sm_idx = self._sleep_mode_combo.findData(sleep_timer.mode)
+        self._sleep_mode_combo.setCurrentIndex(sm_idx if sm_idx >= 0 else 0)
+        self._sleep_duration_spin.setValue(
+            max(1, min(1440, int(sleep_timer.duration_min)))
+        )
+        self._last_valid_sleep_clock = sleep_timer.stop_at_hhmm
+        self._sleep_clock_edit.setText(sleep_timer.stop_at_hhmm)
+        self._cb_sleep_idle.setChecked(bool(sleep_timer.idle_trigger_enabled))
+        self._sleep_idle_s_spin.setValue(
+            max(10, min(86_400, int(sleep_timer.idle_trigger_s)))
+        )
+        sa_idx = self._sleep_action_combo.findData(sleep_timer.action)
+        self._sleep_action_combo.setCurrentIndex(sa_idx if sa_idx >= 0 else 0)
+
+        for w in widgets:
+            w.blockSignals(False)
+        self._sync_automation_enabled_states()
+
+    def set_startup_config(
+        self, start_with_windows: bool, start_minimized: bool
+    ) -> None:
+        self._cb_start_windows.blockSignals(True)
+        self._cb_start_minimized.blockSignals(True)
+        self._cb_start_windows.setChecked(bool(start_with_windows))
+        self._cb_start_minimized.setChecked(bool(start_minimized))
+        self._cb_start_windows.blockSignals(False)
+        self._cb_start_minimized.blockSignals(False)
+        self._sync_automation_enabled_states()
+
+    def set_anti_afk_running(self, running: bool) -> None:
+        self._anti_afk_running = bool(running)
+        if self._anti_afk_running:
+            self._anti_afk_btn.setText(tr("anti_afk.stop"))
+            self._anti_afk_status_lbl.setText(tr("anti_afk.status_running"))
+        else:
+            self._anti_afk_btn.setText(tr("anti_afk.start"))
+            self._anti_afk_status_lbl.setText(tr("anti_afk.status_stopped"))
+        self._apply_automation_status_styles()
+
+    def set_sleep_timer_status(self, text: str, *, active: bool = False) -> None:
+        self._sleep_timer_active = bool(active)
+        self._sleep_status_custom_text = text if text else None
+        self._sleep_timer_btn.setText(
+            tr("sleep_timer.cancel") if self._sleep_timer_active else tr("sleep_timer.start")
+        )
+        self._sleep_status_lbl.setText(
+            text if text else tr("sleep_timer.status_inactive")
+        )
+        self._apply_automation_status_styles()
 
     def set_dynamic_hotkey_targets(
         self,
@@ -1658,6 +2146,70 @@ class SettingsTab(QWidget):
         self._profile_dup_btn.setText(tr("profiles.duplicate_btn"))
         self._profile_rename_btn.setText(tr("profiles.rename_btn"))
         self._profile_del_btn.setText(tr("profiles.delete_btn"))
+
+        self._auto_title.setText(tr("settings.card_automation"))
+        self._cb_auto_profile.setText(tr("profile_watch.auto_switch"))
+        self._cb_auto_profile.setToolTip(tr("profile_watch.auto_switch_tooltip"))
+        self._profile_poll_lbl.setText(tr("profile_watch.poll_label"))
+        self._profile_poll_spin.setToolTip(tr("profile_watch.poll_tooltip"))
+
+        self._cb_anti_afk.setText(tr("anti_afk.enable"))
+        self._anti_afk_mode_lbl.setText(tr("anti_afk.mode_label"))
+        cur_am = self._anti_afk_mode_combo.currentData()
+        self._anti_afk_mode_combo.blockSignals(True)
+        self._anti_afk_mode_combo.clear()
+        self._anti_afk_mode_combo.addItem(tr("anti_afk.mode_jiggle"), "mouse_jiggle")
+        self._anti_afk_mode_combo.addItem(tr("anti_afk.mode_key"), "key_tap")
+        self._anti_afk_mode_combo.addItem(tr("anti_afk.mode_scroll"), "scroll")
+        am_idx = self._anti_afk_mode_combo.findData(cur_am)
+        self._anti_afk_mode_combo.setCurrentIndex(am_idx if am_idx >= 0 else 0)
+        self._anti_afk_mode_combo.blockSignals(False)
+        self._anti_afk_interval_lbl.setText(tr("anti_afk.interval_label"))
+        self._anti_afk_jitter_lbl.setText(tr("anti_afk.jitter_label"))
+        self._anti_afk_jiggle_lbl.setText(tr("anti_afk.jiggle_label"))
+        self._cb_anti_afk_focus_only.setText(tr("anti_afk.focus_only"))
+        self.set_anti_afk_running(self._anti_afk_running)
+
+        self._sleep_mode_lbl.setText(tr("sleep_timer.mode_label"))
+        cur_sm = self._sleep_mode_combo.currentData()
+        self._sleep_mode_combo.blockSignals(True)
+        self._sleep_mode_combo.clear()
+        self._sleep_mode_combo.addItem(tr("sleep_timer.mode_off"), "off")
+        self._sleep_mode_combo.addItem(tr("sleep_timer.mode_duration"), "duration")
+        self._sleep_mode_combo.addItem(tr("sleep_timer.mode_clock"), "clock_time")
+        sm_idx = self._sleep_mode_combo.findData(cur_sm)
+        self._sleep_mode_combo.setCurrentIndex(sm_idx if sm_idx >= 0 else 0)
+        self._sleep_mode_combo.blockSignals(False)
+        self._sleep_duration_lbl.setText(tr("sleep_timer.duration_label"))
+        self._sleep_clock_lbl.setText(tr("sleep_timer.clock_label"))
+        self._sleep_clock_edit.setToolTip(tr("sleep_timer.clock_tooltip"))
+        self._cb_sleep_idle.setText(tr("sleep_timer.idle_enable"))
+        self._sleep_idle_s_lbl.setText(tr("sleep_timer.idle_seconds_label"))
+        self._sleep_action_lbl.setText(tr("sleep_timer.action_label"))
+        cur_sa = self._sleep_action_combo.currentData()
+        self._sleep_action_combo.blockSignals(True)
+        self._sleep_action_combo.clear()
+        self._sleep_action_combo.addItem(tr("sleep_timer.action_stop_all"), "stop_all")
+        self._sleep_action_combo.addItem(
+            tr("sleep_timer.action_pause_all"), "pause_all"
+        )
+        sa_idx = self._sleep_action_combo.findData(cur_sa)
+        self._sleep_action_combo.setCurrentIndex(sa_idx if sa_idx >= 0 else 0)
+        self._sleep_action_combo.blockSignals(False)
+        self._sleep_timer_btn.setText(
+            tr("sleep_timer.cancel") if self._sleep_timer_active else tr("sleep_timer.start")
+        )
+        if self._sleep_status_custom_text is None:
+            self._sleep_status_lbl.setText(tr("sleep_timer.status_inactive"))
+        self._apply_automation_status_styles()
+
+        self._cb_start_windows.setText(tr("startup.enable"))
+        self._cb_start_windows.setToolTip(tr("startup.enable_tooltip"))
+        self._cb_start_minimized.setText(tr("startup.minimized"))
+        self._cb_start_minimized.setToolTip(tr("startup.minimized_tooltip"))
+        self._startup_portable_warn_lbl.setText(tr("startup.portable_warning"))
+        self._startup_portable_warn_lbl.setVisible(should_warn_portable_startup())
+
         self._cb_check_updates.setText(tr("settings.check_updates_startup"))
         self._check_updates_btn.setText(tr("settings.check_updates_btn"))
         self._update_status_lbl.setText(
@@ -1705,6 +2257,7 @@ class SettingsTab(QWidget):
             not self._busy and tl_action == "pause"
         )
         self._reinstall_hooks_btn.setEnabled(not self._busy)
+        self._sync_automation_enabled_states()
         self._sync_profile_action_buttons(self._current_profile_id())
 
     def hideEvent(self, event: QHideEvent) -> None:

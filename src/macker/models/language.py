@@ -29,6 +29,8 @@ _FALLBACK_PT_BR: dict[str, str] = {
     "humanize.key_jitter": "±{ms} ms",
     "humanize.delay_jitter": "±{ms} ms pausa",
     "humanize.curves": "Curvas",
+    "humanize.pos_jitter": "±{px} px pos",
+    "humanize.action_pause": "{min_ms}–{max_ms} ms/ação",
 }
 
 _FALLBACK_EN_US: dict[str, str] = {
@@ -50,6 +52,8 @@ _FALLBACK_EN_US: dict[str, str] = {
     "humanize.key_jitter": "±{ms} ms",
     "humanize.delay_jitter": "±{ms} ms delay",
     "humanize.curves": "Curves",
+    "humanize.pos_jitter": "±{px} px pos",
+    "humanize.action_pause": "{min_ms}–{max_ms} ms/action",
 }
 
 _FALLBACK_CATALOGS: dict[LanguageCode, dict[str, str]] = {

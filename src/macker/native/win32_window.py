@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
+import threading
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -12,7 +14,9 @@ from typing import Literal
 
 from macker.models import TargetWindowConfig
 
-from .win32_types import kernel32, shell32, user32
+from .win32_types import PM_NOREMOVE, WM_QUIT, kernel32, shell32, user32
+
+logger = logging.getLogger(__name__)
 
 TargetWindowStatus = Literal["any", "focused", "unfocused", "minimized", "closed"]
 
@@ -23,7 +27,30 @@ DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
 GW_OWNER = 4
 SW_RESTORE = 9
 
+EVENT_SYSTEM_FOREGROUND = 0x0003
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
+)
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    """Estrutura Win32 retornada por ``GetLastInputInfo``."""
+
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("dwTime", wintypes.DWORD),
+    ]
 
 user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
 user32.EnumWindows.restype = wintypes.BOOL
@@ -74,6 +101,29 @@ user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.WindowFromPoint.argtypes = [wintypes.POINT]
 user32.WindowFromPoint.restype = wintypes.HWND
 
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClientRect.restype = wintypes.BOOL
+
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
+
+user32.SetWinEventHook.argtypes = [
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HMODULE,
+    WINEVENTPROC,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+]
+user32.SetWinEventHook.restype = wintypes.HANDLE
+
+user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+user32.UnhookWinEvent.restype = wintypes.BOOL
+
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wintypes.BOOL
+
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 
@@ -90,6 +140,9 @@ kernel32.CloseHandle.restype = wintypes.BOOL
 
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+kernel32.GetTickCount.argtypes = []
+kernel32.GetTickCount.restype = wintypes.DWORD
 
 dwmapi: ctypes.WinDLL | None = None
 try:
@@ -479,6 +532,200 @@ def apply_titlebar_theme(hwnd: int, *, dark: bool) -> None:
                 return
         except OSError:
             continue
+
+
+def get_client_origin_and_size(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Retorna ``(origin_x, origin_y, width, height)`` da área cliente da janela em tela."""
+    handle = int(hwnd or 0)
+    if handle <= 0:
+        return None
+    try:
+        if not is_window_valid(handle) or is_window_minimized(handle):
+            return None
+        rect = wintypes.RECT()
+        if not user32.GetClientRect(handle, ctypes.byref(rect)):
+            return None
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+        if width <= 0 or height <= 0:
+            return None
+        origin = wintypes.POINT(0, 0)
+        if not user32.ClientToScreen(handle, ctypes.byref(origin)):
+            return None
+        return (int(origin.x), int(origin.y), width, height)
+    except OSError:
+        return None
+
+
+def screen_to_client_rel(
+    x: int,
+    y: int,
+    hwnd: int,
+    *,
+    origin_fn: Callable[[int], tuple[int, int, int, int] | None] | None = None,
+) -> tuple[int, int] | None:
+    """Converte coordenadas absolutas de tela para coordenadas relativas à área cliente."""
+    resolver = origin_fn if origin_fn is not None else get_client_origin_and_size
+    info = resolver(int(hwnd or 0))
+    if info is None:
+        return None
+    origin_x, origin_y, _w, _h = info
+    return (int(x) - int(origin_x), int(y) - int(origin_y))
+
+
+def client_rel_to_screen(
+    rel_x: int,
+    rel_y: int,
+    hwnd: int,
+    *,
+    origin_fn: Callable[[int], tuple[int, int, int, int] | None] | None = None,
+) -> tuple[int, int] | None:
+    """Converte coordenadas relativas à área cliente para coordenadas absolutas de tela."""
+    resolver = origin_fn if origin_fn is not None else get_client_origin_and_size
+    info = resolver(int(hwnd or 0))
+    if info is None:
+        return None
+    origin_x, origin_y, _w, _h = info
+    return (int(origin_x) + int(rel_x), int(origin_y) + int(rel_y))
+
+
+class ForegroundWinEventHook:
+    """Monitora trocas de janela em foco via ``SetWinEventHook(EVENT_SYSTEM_FOREGROUND)``."""
+
+    def __init__(self, on_foreground_changed: Callable[[int], None]) -> None:
+        self._on_foreground_changed = on_foreground_changed
+        self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._thread_id: int = 0
+        self._started_ok = False
+        self._proc: object | None = None
+
+    @property
+    def is_running(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def start(self) -> bool:
+        with self._state_lock:
+            if self.is_running:
+                return True
+            self._stop_event.clear()
+            self._ready_event.clear()
+            self._started_ok = False
+            self._thread_id = 0
+            thread = threading.Thread(
+                target=self._run_loop,
+                name="MackerForegroundHook",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+        self._ready_event.wait(timeout=1.5)
+        return self._started_ok
+
+    def stop(self) -> None:
+        with self._state_lock:
+            self._stop_event.set()
+            tid = self._thread_id
+            thread = self._thread
+        if tid > 0:
+            try:
+                user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except OSError:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        with self._state_lock:
+            if self._thread is thread:
+                self._thread = None
+                self._thread_id = 0
+
+    def _run_loop(self) -> None:
+        msg = wintypes.MSG()
+        # Garante criação da fila de mensagens da thread antes de aceitar WM_QUIT
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+        tid = int(kernel32.GetCurrentThreadId())
+        with self._state_lock:
+            self._thread_id = tid
+
+        def _callback(
+            _hook: int,
+            event: int,
+            hwnd: int,
+            _id_object: int,
+            _id_child: int,
+            _event_thread: int,
+            _event_time: int,
+        ) -> None:
+            if self._stop_event.is_set() or int(event) != EVENT_SYSTEM_FOREGROUND:
+                return
+            if not hwnd:
+                return
+            try:
+                self._on_foreground_changed(int(hwnd))
+            except Exception:
+                logger.exception("Erro no callback de ForegroundWinEventHook")
+
+        win_proc = WINEVENTPROC(_callback)
+        self._proc = win_proc
+        hook = 0
+        try:
+            hook = int(
+                user32.SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    win_proc,
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+                or 0
+            )
+            if hook <= 0:
+                self._started_ok = False
+                self._ready_event.set()
+                return
+
+            self._started_ok = True
+            self._ready_event.set()
+
+            if self._stop_event.is_set():
+                return
+
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if hook > 0:
+                try:
+                    user32.UnhookWinEvent(wintypes.HANDLE(hook))
+                except OSError:
+                    pass
+            with self._state_lock:
+                self._thread_id = 0
+                self._proc = None
+
+
+def compute_idle_seconds(now_tick: int, last_input_tick: int) -> float:
+    """Calcula tempo ocioso em segundos com proteção contra wrap-around de 32 bits."""
+    elapsed_ms = (int(now_tick) - int(last_input_tick)) & 0xFFFFFFFF
+    return elapsed_ms / 1000.0
+
+
+def get_system_idle_seconds() -> float:
+    """Retorna segundos desde o último evento físico de teclado/mouse no Windows."""
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    try:
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        now_tick = int(kernel32.GetTickCount())
+        return compute_idle_seconds(now_tick, int(lii.dwTime))
+    except (AttributeError, OSError):
+        return 0.0
 
 
 def set_app_user_model_id(app_id: str = "Macker.App.2.0") -> None:

@@ -2,6 +2,18 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.6.0] — 2026-12-30
+
+### Adicionado
+- **Pixel Trigger / Esperar por Pixel (`2.1`):** leitor GDI seguro `Win32PixelReader` (limpeza garantida em `finally`), distância Chebyshev, tolerância RGB `0..255`, modos `equal`/`not_equal`, timeout cooperativo (`stop`/`continue`/`skip`) e diálogo com conta-gotas na aba **Macro**.
+- **Coordenadas Relativas à Janela (`2.2`):** suporte a `coord_mode="window_relative"` (`GetClientRect` + `ClientToScreen`) em `MouseEvent`, `PixelCondition` e `AutoClickerConfig`, com fallback absoluto automático quando não há janela alvo.
+- **Playlists e Chamada de Macros (`2.3`):** novo formato `.mackerlist.json`, `CallMacroAction`, `MacroPlaylistPlayer` e detector DFS de ciclos (`MAX_CALL_DEPTH = 16`), além do editor visual `MacroPlaylistDialog`.
+- **Digitação Unicode Direta (`2.4`):** `TextAction` e `type_unicode_char`/`type_unicode_text` via `KEYEVENTF_UNICODE` (acentos PT-BR e pares substitutos UTF-16/emojis) com `MACKER_EXTRA_INFO`, atraso/jitter por caractere e Enter opcional.
+- **Humanização Espacial e Pausas Aleatórias (`2.6`):** `mouse_position_jitter_px` (gaussiano truncado) e `action_pause_min_ms`/`action_pause_max_ms` (padrão `0`, determinismo absoluto preservado).
+- **Troca Automática de Perfil por Foco (`5.1`):** `ProfileWatcherService` com `ForegroundWinEventHook` (`SetWinEventHook`), debounce anti-flap `>= 250 ms`, fallback automático para polling e guarda contra troca durante operações ativas.
+- **Anti-AFK Inteligente (`5.2`) e Sleep Timer / Gatilho por Ociosidade (`5.3`):** `AntiAfkService` (`mouse_jiggle`, `key_tap`, `scroll` com Safety Release em `finally`) e `SleepTimerService` (`duration`, `clock_time` `HH:MM` e `GetLastInputInfo` seguro contra wrap-around de 32 bits).
+- **Inicialização com o Windows (`6.1`) e Controle Headless/CLI/IPC (`6.2`):** `StartupManager` (`HKCU\...\Run` com `RegistryBackend` injetável e aviso portátil não-bloqueante), expansão do Named Pipe IPC (`play_macro`, `stop_all`, `switch_profile`, `clicker_control`, `status` em JSON mantendo `activate`/`open_file` legados) e flags CLI `--minimized`, `--headless`, `--play`, `--stop`, `--profile`, `--clicker`.
+
 ## [3.5.0] — 2026-12-30
 
 ### Adicionado

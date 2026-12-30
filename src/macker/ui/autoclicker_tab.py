@@ -35,12 +35,15 @@ from macker.models import (
     MIN_AUTOCLICKER_INTERVAL_MS,
     AutoClickerConfig,
     AutoClickerPreset,
+    CoordMode,
     HotkeyConfig,
     KeySequenceStep,
+    TargetWindowConfig,
     format_static_key_name,
 )
 from macker.native.win32_hooks import RawKeyboardEvent
 from macker.native.win32_types import get_key_name, is_extended_vk, vk_to_scan_code
+from macker.native.win32_window import screen_to_client_rel
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.stable_combo import StableComboBox
 from macker.ui.theme import ThemeName, get_tokens, make_icon
@@ -116,6 +119,10 @@ class AutoClickerTab(QWidget):
         self._presets: list[AutoClickerPreset] = []
         self._pending_presets: tuple[list[AutoClickerPreset], str] | None = None
         self._compact_grid: bool | None = None
+        self._target_window: TargetWindowConfig = TargetWindowConfig()
+        self._client_origin_fn: Callable[[int], tuple[int, int, int, int] | None] | None = (
+            None
+        )
         self._hook_key_captured.connect(self._on_hook_key_captured)
 
         outer = QVBoxLayout(self)
@@ -504,6 +511,34 @@ class AutoClickerTab(QWidget):
             fixed_host.addWidget(w)
         pos_layout.addWidget(fixed_host)
 
+        self._coord_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
+        self._coord_mode_lbl = QLabel(tr("coord.mode_label"))
+        self._coord_mode_lbl.setObjectName("mutedLabel")
+        self._coord_mode_combo = StableComboBox()
+        self._coord_mode_combo.addItem(tr("coord.absolute"), "absolute")
+        self._coord_mode_combo.addItem(tr("coord.window_relative"), "window_relative")
+        self._coord_mode_combo.setToolTip(tr("coord.toggle_tooltip"))
+
+        self._rel_x_spin = QSpinBox()
+        self._rel_x_spin.setRange(-32_768, 32_767)
+        self._rel_x_spin.setPrefix("relX ")
+        self._rel_x_spin.setToolTip(tr("clicker.rel_coord_tooltip"))
+        self._rel_x_spin.setEnabled(False)
+
+        self._rel_y_spin = QSpinBox()
+        self._rel_y_spin.setRange(-32_768, 32_767)
+        self._rel_y_spin.setPrefix("relY ")
+        self._rel_y_spin.setToolTip(tr("clicker.rel_coord_tooltip"))
+        self._rel_y_spin.setEnabled(False)
+
+        self._coord_host.addWidget(
+            _inline_pair(self._coord_mode_lbl, self._coord_mode_combo)
+        )
+        self._coord_host.addWidget(self._rel_x_spin)
+        self._coord_host.addWidget(self._rel_y_spin)
+        self._coord_host.setVisible(False)
+        pos_layout.addWidget(self._coord_host)
+
         self._cursor_lock_cb = QCheckBox(tr("clicker.cursor_lock"))
         self._cursor_lock_cb.setToolTip(tr("clicker.cursor_lock_tooltip"))
         pos_layout.addWidget(self._cursor_lock_cb)
@@ -542,6 +577,8 @@ class AutoClickerTab(QWidget):
             self._x_spin,
             self._y_spin,
             self._pos_jitter_spin,
+            self._rel_x_spin,
+            self._rel_y_spin,
         ):
             spin.valueChanged.connect(self._on_any_value_changed)
 
@@ -549,6 +586,7 @@ class AutoClickerTab(QWidget):
         self._button_combo.currentIndexChanged.connect(self._on_any_value_changed)
         self._type_combo.currentIndexChanged.connect(self._on_any_value_changed)
         self._activation_combo.currentIndexChanged.connect(self._on_any_value_changed)
+        self._coord_mode_combo.currentIndexChanged.connect(self._on_any_value_changed)
         self._rb_infinite.toggled.connect(self._on_any_value_changed)
         self._rb_count.toggled.connect(self._on_any_value_changed)
         self._burst_enabled_cb.toggled.connect(self._on_any_value_changed)
@@ -796,6 +834,15 @@ class AutoClickerTab(QWidget):
         self._activation_combo.setItemText(0, tr("clicker.activation_toggle"))
         self._activation_combo.setItemText(1, tr("clicker.activation_hold"))
         self._activation_combo.blockSignals(False)
+
+        self._coord_mode_lbl.setText(tr("coord.mode_label"))
+        self._coord_mode_combo.blockSignals(True)
+        self._coord_mode_combo.setItemText(0, tr("coord.absolute"))
+        self._coord_mode_combo.setItemText(1, tr("coord.window_relative"))
+        self._coord_mode_combo.blockSignals(False)
+        self._coord_mode_combo.setToolTip(tr("coord.toggle_tooltip"))
+        self._rel_x_spin.setToolTip(tr("clicker.rel_coord_tooltip"))
+        self._rel_y_spin.setToolTip(tr("clicker.rel_coord_tooltip"))
 
         self.set_click_count(self._last_click_count)
         self._refresh_toggle_button()
@@ -1101,6 +1148,13 @@ class AutoClickerTab(QWidget):
                 for step in self._key_sequence
             ],
             cursor_lock_enabled=self._cursor_lock_cb.isChecked(),
+            coord_mode=(
+                "window_relative"
+                if self._coord_mode_combo.currentData() == "window_relative"
+                else "absolute"
+            ),
+            rel_x=int(self._rel_x_spin.value()),
+            rel_y=int(self._rel_y_spin.value()),
         )
 
     def set_config(self, config: AutoClickerConfig) -> None:
@@ -1128,6 +1182,9 @@ class AutoClickerTab(QWidget):
             self._y_spin,
             self._pos_jitter_spin,
             self._cursor_lock_cb,
+            self._coord_mode_combo,
+            self._rel_x_spin,
+            self._rel_y_spin,
         )
         for w in widgets:
             w.blockSignals(True)
@@ -1189,6 +1246,10 @@ class AutoClickerTab(QWidget):
         self._y_spin.setValue(config.fixed_y)
         self._pos_jitter_spin.setValue(config.position_jitter_px)
         self._cursor_lock_cb.setChecked(config.cursor_lock_enabled)
+        coord_idx = self._coord_mode_combo.findData(config.coord_mode)
+        self._coord_mode_combo.setCurrentIndex(coord_idx if coord_idx >= 0 else 0)
+        self._rel_x_spin.setValue(config.rel_x)
+        self._rel_y_spin.setValue(config.rel_y)
 
         for w in widgets:
             w.blockSignals(False)
@@ -1199,11 +1260,54 @@ class AutoClickerTab(QWidget):
     def set_operations_busy(self, busy: bool) -> None:
         self.set_runtime_state(self._state, other_busy=bool(busy))
 
+    def set_target_window(self, target: TargetWindowConfig) -> None:
+        self._target_window = TargetWindowConfig.from_dict(target.to_dict())
+
+    def set_client_origin_fn(
+        self,
+        origin_fn: Callable[[int], tuple[int, int, int, int] | None] | None,
+    ) -> None:
+        self._client_origin_fn = origin_fn
+
     def set_picked_position(self, x: int, y: int) -> None:
+        px = int(x)
+        py = int(y)
+        coord_mode: CoordMode = (
+            "window_relative"
+            if self._coord_mode_combo.currentData() == "window_relative"
+            else "absolute"
+        )
+        self._rb_fixed_pos.blockSignals(True)
+        self._x_spin.blockSignals(True)
+        self._y_spin.blockSignals(True)
+        self._rel_x_spin.blockSignals(True)
+        self._rel_y_spin.blockSignals(True)
+
         self._rb_fixed_pos.setChecked(True)
-        self._x_spin.setValue(int(x))
-        self._y_spin.setValue(int(y))
-        self._update_dynamic_controls()
+        self._x_spin.setValue(px)
+        self._y_spin.setValue(py)
+        if (
+            coord_mode == "window_relative"
+            and self._target_window.is_window_targeted
+            and self._target_window.hwnd > 0
+        ):
+            rel = screen_to_client_rel(
+                px,
+                py,
+                self._target_window.hwnd,
+                origin_fn=self._client_origin_fn,
+            )
+            if rel is not None:
+                rx, ry = rel
+                self._rel_x_spin.setValue(max(-32_768, min(32_767, int(rx))))
+                self._rel_y_spin.setValue(max(-32_768, min(32_767, int(ry))))
+
+        self._rb_fixed_pos.blockSignals(False)
+        self._x_spin.blockSignals(False)
+        self._y_spin.blockSignals(False)
+        self._rel_x_spin.blockSignals(False)
+        self._rel_y_spin.blockSignals(False)
+        self._on_any_value_changed()
 
     def set_runtime_state(
         self, state: ClickerState, *, other_busy: bool = False
@@ -1253,6 +1357,9 @@ class AutoClickerTab(QWidget):
             self._y_spin,
             self._pos_jitter_spin,
             self._cursor_lock_cb,
+            self._coord_mode_combo,
+            self._rel_x_spin,
+            self._rel_y_spin,
         ):
             w.setEnabled(not active)
 
@@ -1319,9 +1426,13 @@ class AutoClickerTab(QWidget):
             self._burst_count_spin.setEnabled(burst_on)
             self._burst_pause_spin.setEnabled(burst_on)
             fixed = self._rb_fixed_pos.isChecked() and not is_kb
+            is_rel = self._coord_mode_combo.currentData() == "window_relative"
             self._x_spin.setEnabled(fixed)
             self._y_spin.setEnabled(fixed)
             self._pos_jitter_spin.setEnabled(fixed)
+            self._coord_mode_combo.setEnabled(fixed)
+            self._rel_x_spin.setEnabled(fixed and is_rel)
+            self._rel_y_spin.setEnabled(fixed and is_rel)
             self._cursor_lock_cb.setEnabled(not is_kb)
 
             seq_row = self._seq_list.currentRow()
@@ -1353,6 +1464,8 @@ class AutoClickerTab(QWidget):
 
         self._extras_host.sync_height()
         self._fixed_host.sync_height()
+        self._coord_host.setVisible(self._rb_fixed_pos.isChecked() and not is_kb)
+        self._coord_host.sync_height()
         self._activation_host.sync_height()
         self._burst_host.sync_height()
         self._seq_controls_host.sync_height()

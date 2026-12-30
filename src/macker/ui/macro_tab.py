@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -47,6 +49,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -62,13 +66,30 @@ from macker.core.i18n import tr
 from macker.core.library import LibraryMacroEntry, is_supported_macro_file
 from macker.core.mouse_simplify import preview_simplify_mouse_movement
 from macker.core.player import PlaybackState
+from macker.core.playlist_player import detect_macro_cycles, resolve_call_macro_path
 from macker.core.recorder import LiveRecordingSnapshot
+from macker.core.storage import load_macro, load_playlist, save_playlist
 from macker.models import (
+    MAX_COORD,
+    MAX_EVENT_TIME_MS,
+    MAX_TEXT_ACTION_CHARS,
+    MIN_COORD,
+    CallMacroAction,
     CaptureFilters,
+    CoordMode,
     HotkeyConfig,
     HumanizationConfig,
     MacroDocument,
+    MacroPlaylist,
+    PixelCondition,
+    PixelWaitAction,
+    PlaylistStep,
+    TextAction,
+    hex_to_rgb,
+    rgb_to_hex,
 )
+from macker.models.events import MAX_CALL_REPEAT
+from macker.native.win32_pixel import PixelBackend, Win32PixelReader
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
 from macker.ui.stable_combo import StableComboBox
@@ -139,11 +160,36 @@ class HumanizationDialog(QDialog):
         self._curve_steps_spin.setEnabled(config.smooth_mouse_curves)
         self._cb_smooth.toggled.connect(self._curve_steps_spin.setEnabled)
 
+        self._pos_jitter_spin = QSpinBox()
+        self._pos_jitter_spin.setRange(0, 50)
+        self._pos_jitter_spin.setPrefix("± ")
+        self._pos_jitter_spin.setSuffix(" px")
+        self._pos_jitter_spin.setValue(config.mouse_position_jitter_px)
+
+        self._pause_min_spin = QSpinBox()
+        self._pause_min_spin.setRange(0, 5000)
+        self._pause_min_spin.setSingleStep(10)
+        self._pause_min_spin.setSuffix(" ms")
+        self._pause_min_spin.setValue(config.action_pause_min_ms)
+
+        self._pause_max_spin = QSpinBox()
+        self._pause_max_spin.setRange(0, 5000)
+        self._pause_max_spin.setSingleStep(10)
+        self._pause_max_spin.setSuffix(" ms")
+        self._pause_max_spin.setValue(
+            max(config.action_pause_min_ms, config.action_pause_max_ms)
+        )
+        self._pause_min_spin.valueChanged.connect(self._on_pause_min_changed)
+        self._pause_max_spin.valueChanged.connect(self._on_pause_max_changed)
+
         form.addRow(tr("macro.humanize_speed"), self._speed_var_spin)
         form.addRow(tr("macro.humanize_key_jitter"), self._key_jitter_spin)
         form.addRow(tr("macro.humanize_delay_jitter"), self._delay_jitter_spin)
         form.addRow("", self._cb_smooth)
         form.addRow(tr("macro.humanize_steps"), self._curve_steps_spin)
+        form.addRow(tr("hum.pos_jitter"), self._pos_jitter_spin)
+        form.addRow(tr("hum.pause_min"), self._pause_min_spin)
+        form.addRow(tr("hum.pause_max"), self._pause_max_spin)
         layout.addLayout(form)
 
         reset_btn = QPushButton(tr("macro.humanize_reset"))
@@ -162,12 +208,31 @@ class HumanizationDialog(QDialog):
         bottom.addWidget(buttons)
         layout.addLayout(bottom)
 
+    def _on_pause_min_changed(self, value: int) -> None:
+        if self._pause_max_spin.value() < value:
+            self._pause_max_spin.blockSignals(True)
+            self._pause_max_spin.setValue(value)
+            self._pause_max_spin.blockSignals(False)
+
+    def _on_pause_max_changed(self, value: int) -> None:
+        if self._pause_min_spin.value() > value:
+            self._pause_min_spin.blockSignals(True)
+            self._pause_min_spin.setValue(value)
+            self._pause_min_spin.blockSignals(False)
+
     def _reset_defaults(self) -> None:
         self._speed_var_spin.setValue(0.0)
         self._key_jitter_spin.setValue(0)
         self._delay_jitter_spin.setValue(0)
         self._cb_smooth.setChecked(False)
         self._curve_steps_spin.setValue(12)
+        self._pause_min_spin.blockSignals(True)
+        self._pause_max_spin.blockSignals(True)
+        self._pos_jitter_spin.setValue(0)
+        self._pause_min_spin.setValue(0)
+        self._pause_max_spin.setValue(0)
+        self._pause_min_spin.blockSignals(False)
+        self._pause_max_spin.blockSignals(False)
 
     def get_config(self) -> HumanizationConfig:
         return HumanizationConfig(
@@ -176,6 +241,9 @@ class HumanizationDialog(QDialog):
             cycle_delay_jitter_ms=int(self._delay_jitter_spin.value()),
             smooth_mouse_curves=self._cb_smooth.isChecked(),
             curve_steps=int(self._curve_steps_spin.value()),
+            mouse_position_jitter_px=int(self._pos_jitter_spin.value()),
+            action_pause_min_ms=int(self._pause_min_spin.value()),
+            action_pause_max_ms=int(self._pause_max_spin.value()),
         )
 
 
@@ -262,6 +330,814 @@ class SimplifyMouseDialog(QDialog):
         return float(self._spin.value())
 
 
+class PixelWaitDialog(QDialog):
+    """Diálogo para inserir uma ação condicional Esperar por Pixel (2.1)."""
+
+    def __init__(
+        self,
+        *,
+        pixel_reader: PixelBackend | None = None,
+        default_coord_mode: CoordMode = "absolute",
+        default_timestamp_ms: int = 0,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._pixel_reader: PixelBackend = pixel_reader or Win32PixelReader()
+        self.setWindowTitle(tr("pixel.dialog_title"))
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(tr("pixel.dialog_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(6)
+        self._x_spin = QSpinBox()
+        self._x_spin.setRange(MIN_COORD, MAX_COORD)
+        self._x_spin.setPrefix("X ")
+        self._y_spin = QSpinBox()
+        self._y_spin.setRange(MIN_COORD, MAX_COORD)
+        self._y_spin.setPrefix("Y ")
+        pos_row.addWidget(self._x_spin)
+        pos_row.addWidget(self._y_spin)
+        form.addRow(tr("pixel.position_label"), pos_row)
+
+        color_row = QHBoxLayout()
+        color_row.setSpacing(6)
+        self._color_edit = QLineEdit("#FFFFFF")
+        self._color_edit.setPlaceholderText("#RRGGBB")
+        self._color_edit.setMaxLength(7)
+        self._color_swatch = QLabel()
+        self._color_swatch.setFixedSize(22, 22)
+        self._eyedropper_btn = QPushButton(tr("pixel.eyedropper_btn"))
+        self._eyedropper_btn.setObjectName("ghostBtn")
+        self._eyedropper_btn.setToolTip(tr("pixel.eyedropper_tooltip"))
+        self._eyedropper_btn.clicked.connect(self._on_eyedropper)
+        color_row.addWidget(self._color_edit, 1)
+        color_row.addWidget(self._color_swatch)
+        color_row.addWidget(self._eyedropper_btn)
+        form.addRow(tr("pixel.color_label"), color_row)
+
+        self._tolerance_spin = QSpinBox()
+        self._tolerance_spin.setRange(0, 255)
+        self._tolerance_spin.setValue(0)
+        form.addRow(tr("pixel.tolerance_label"), self._tolerance_spin)
+
+        self._match_combo = StableComboBox()
+        self._match_combo.addItem(tr("pixel.match_equal"), "equal")
+        self._match_combo.addItem(tr("pixel.match_not_equal"), "not_equal")
+        form.addRow(tr("pixel.match_mode_label"), self._match_combo)
+
+        self._coord_mode_combo = StableComboBox()
+        self._coord_mode_combo.addItem(tr("coord.absolute"), "absolute")
+        self._coord_mode_combo.addItem(tr("coord.window_relative"), "window_relative")
+        cm_idx = self._coord_mode_combo.findData(default_coord_mode)
+        self._coord_mode_combo.setCurrentIndex(cm_idx if cm_idx >= 0 else 0)
+        form.addRow(tr("coord.mode_label"), self._coord_mode_combo)
+
+        rel_row = QHBoxLayout()
+        rel_row.setSpacing(6)
+        self._rel_x_spin = QSpinBox()
+        self._rel_x_spin.setRange(MIN_COORD, MAX_COORD)
+        self._rel_x_spin.setPrefix("relX ")
+        self._rel_y_spin = QSpinBox()
+        self._rel_y_spin.setRange(MIN_COORD, MAX_COORD)
+        self._rel_y_spin.setPrefix("relY ")
+        rel_row.addWidget(self._rel_x_spin)
+        rel_row.addWidget(self._rel_y_spin)
+        form.addRow(tr("pixel.rel_position_label"), rel_row)
+
+        self._timeout_spin = QSpinBox()
+        self._timeout_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._timeout_spin.setSingleStep(250)
+        self._timeout_spin.setSuffix(" ms")
+        self._timeout_spin.setValue(5000)
+        form.addRow(tr("pixel.timeout_label"), self._timeout_spin)
+
+        self._poll_spin = QSpinBox()
+        self._poll_spin.setRange(10, 5000)
+        self._poll_spin.setSingleStep(10)
+        self._poll_spin.setSuffix(" ms")
+        self._poll_spin.setValue(50)
+        form.addRow(tr("pixel.poll_interval_label"), self._poll_spin)
+
+        self._on_timeout_combo = StableComboBox()
+        self._on_timeout_combo.addItem(tr("pixel.on_timeout_stop"), "stop")
+        self._on_timeout_combo.addItem(tr("pixel.on_timeout_continue"), "continue")
+        self._on_timeout_combo.addItem(tr("pixel.on_timeout_skip"), "skip")
+        form.addRow(tr("pixel.on_timeout_label"), self._on_timeout_combo)
+
+        self._timestamp_spin = QSpinBox()
+        self._timestamp_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._timestamp_spin.setSingleStep(50)
+        self._timestamp_spin.setSuffix(" ms")
+        self._timestamp_spin.setValue(max(0, min(MAX_EVENT_TIME_MS, int(default_timestamp_ms))))
+        form.addRow(tr("pixel.timestamp_label"), self._timestamp_spin)
+
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._color_edit.textChanged.connect(self._update_swatch)
+        self._coord_mode_combo.currentIndexChanged.connect(self._update_rel_enabled)
+        self._update_swatch()
+        self._update_rel_enabled()
+
+    def _update_rel_enabled(self) -> None:
+        is_rel = self._coord_mode_combo.currentData() == "window_relative"
+        self._rel_x_spin.setEnabled(is_rel)
+        self._rel_y_spin.setEnabled(is_rel)
+
+    def _update_swatch(self) -> None:
+        raw = self._color_edit.text().strip()
+        try:
+            r, g, b = hex_to_rgb(raw)
+            norm = rgb_to_hex(r, g, b)
+            self._color_swatch.setStyleSheet(
+                f"background-color: {norm}; border: 1px solid #888888; border-radius: 4px;"
+            )
+        except ValueError:
+            self._color_swatch.setStyleSheet(
+                "background-color: transparent; border: 1px dashed #888888; border-radius: 4px;"
+            )
+
+    def _on_eyedropper(self) -> None:
+        try:
+            rgb = self._pixel_reader.get_pixel_rgb(
+                int(self._x_spin.value()), int(self._y_spin.value())
+            )
+        except Exception:
+            return
+        if rgb is None:
+            return
+        r, g, b = rgb
+        self._color_edit.blockSignals(True)
+        self._color_edit.setText(rgb_to_hex(r, g, b))
+        self._color_edit.blockSignals(False)
+        self._update_swatch()
+
+    def _on_accept(self) -> None:
+        try:
+            hex_to_rgb(self._color_edit.text().strip())
+        except ValueError:
+            QMessageBox.warning(
+                self,
+                tr("pixel.dialog_title"),
+                tr("pixel.invalid_color"),
+            )
+            return
+        self.accept()
+
+    def get_action(self) -> PixelWaitAction:
+        r, g, b = hex_to_rgb(self._color_edit.text().strip())
+        coord_mode: CoordMode = (
+            "window_relative"
+            if self._coord_mode_combo.currentData() == "window_relative"
+            else "absolute"
+        )
+        rel_x = int(self._rel_x_spin.value()) if coord_mode == "window_relative" else None
+        rel_y = int(self._rel_y_spin.value()) if coord_mode == "window_relative" else None
+        match_mode = (
+            "not_equal" if self._match_combo.currentData() == "not_equal" else "equal"
+        )
+        on_timeout_raw = str(self._on_timeout_combo.currentData() or "stop")
+        on_timeout = (
+            on_timeout_raw if on_timeout_raw in ("stop", "continue", "skip") else "stop"
+        )
+        cond = PixelCondition(
+            x=int(self._x_spin.value()),
+            y=int(self._y_spin.value()),
+            color_hex=rgb_to_hex(r, g, b),
+            tolerance=int(self._tolerance_spin.value()),
+            match_mode=match_mode,  # type: ignore[arg-type]
+            coord_mode=coord_mode,
+            rel_x=rel_x,
+            rel_y=rel_y,
+        )
+        return PixelWaitAction(
+            condition=cond,
+            timestamp_ms=int(self._timestamp_spin.value()),
+            timeout_ms=int(self._timeout_spin.value()),
+            poll_interval_ms=int(self._poll_spin.value()),
+            on_timeout=on_timeout,  # type: ignore[arg-type]
+        )
+
+
+class TextActionDialog(QDialog):
+    """Diálogo para inserir uma ação de digitação direta Unicode (2.4)."""
+
+    def __init__(
+        self,
+        *,
+        default_timestamp_ms: int = 0,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("text_action.dialog_title"))
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(tr("text_action.dialog_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(hint)
+
+        self._text_edit = QPlainTextEdit()
+        self._text_edit.setPlaceholderText(tr("text_action.placeholder"))
+        self._text_edit.setMinimumHeight(96)
+        layout.addWidget(self._text_edit)
+
+        self._char_count_lbl = QLabel(
+            tr("text_action.char_count", count=0, max=MAX_TEXT_ACTION_CHARS)
+        )
+        self._char_count_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(self._char_count_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self._timestamp_spin = QSpinBox()
+        self._timestamp_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._timestamp_spin.setSingleStep(50)
+        self._timestamp_spin.setSuffix(" ms")
+        self._timestamp_spin.setValue(max(0, min(MAX_EVENT_TIME_MS, int(default_timestamp_ms))))
+        form.addRow(tr("text_action.timestamp_label"), self._timestamp_spin)
+
+        self._char_delay_spin = QSpinBox()
+        self._char_delay_spin.setRange(0, 5000)
+        self._char_delay_spin.setSuffix(" ms")
+        self._char_delay_spin.setValue(15)
+        form.addRow(tr("text_action.char_delay_label"), self._char_delay_spin)
+
+        self._char_jitter_spin = QSpinBox()
+        self._char_jitter_spin.setRange(0, 1000)
+        self._char_jitter_spin.setPrefix("± ")
+        self._char_jitter_spin.setSuffix(" ms")
+        self._char_jitter_spin.setValue(0)
+        form.addRow(tr("text_action.char_jitter_label"), self._char_jitter_spin)
+
+        self._press_enter_cb = QCheckBox(tr("text_action.press_enter"))
+        form.addRow("", self._press_enter_cb)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._text_edit.textChanged.connect(self._on_text_changed)
+
+    def _on_text_changed(self) -> None:
+        count = len(self._text_edit.toPlainText())
+        self._char_count_lbl.setText(
+            tr("text_action.char_count", count=count, max=MAX_TEXT_ACTION_CHARS)
+        )
+
+    def _on_accept(self) -> None:
+        text = self._text_edit.toPlainText()
+        if not text:
+            QMessageBox.warning(
+                self,
+                tr("text_action.dialog_title"),
+                tr("text_action.empty_warning"),
+            )
+            return
+        if len(text) > MAX_TEXT_ACTION_CHARS:
+            QMessageBox.warning(
+                self,
+                tr("text_action.dialog_title"),
+                tr("text_action.too_long_warning", max=MAX_TEXT_ACTION_CHARS),
+            )
+            return
+        self.accept()
+
+    def get_action(self) -> TextAction:
+        return TextAction(
+            text=self._text_edit.toPlainText(),
+            timestamp_ms=int(self._timestamp_spin.value()),
+            char_delay_ms=int(self._char_delay_spin.value()),
+            char_jitter_ms=int(self._char_jitter_spin.value()),
+            press_enter_after=self._press_enter_cb.isChecked(),
+        )
+
+
+class CallMacroDialog(QDialog):
+    """Diálogo para encadear uma chamada a outra macro com detecção de ciclo (2.3)."""
+
+    def __init__(
+        self,
+        *,
+        macros_dir: Path | None = None,
+        current_macro_path: Path | None = None,
+        default_timestamp_ms: int = 0,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._macros_dir = macros_dir
+        self._current_macro_path = current_macro_path
+        self._resolved_path = ""
+        self.setWindowTitle(tr("playlist.call_dialog_title"))
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(tr("playlist.call_dialog_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        self._path_edit = QLineEdit()
+        self._path_edit.setPlaceholderText(tr("playlist.call_path_placeholder"))
+        self._browse_btn = QPushButton(tr("playlist.browse_btn"))
+        self._browse_btn.setObjectName("ghostBtn")
+        self._browse_btn.clicked.connect(self._on_browse)
+        path_row.addWidget(self._path_edit, 1)
+        path_row.addWidget(self._browse_btn)
+        form.addRow(tr("playlist.call_path_label"), path_row)
+
+        self._timestamp_spin = QSpinBox()
+        self._timestamp_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._timestamp_spin.setSingleStep(50)
+        self._timestamp_spin.setSuffix(" ms")
+        self._timestamp_spin.setValue(max(0, min(MAX_EVENT_TIME_MS, int(default_timestamp_ms))))
+        form.addRow(tr("playlist.call_timestamp_label"), self._timestamp_spin)
+
+        self._repeat_spin = QSpinBox()
+        self._repeat_spin.setRange(1, MAX_CALL_REPEAT)
+        self._repeat_spin.setValue(1)
+        form.addRow(tr("playlist.call_repeat_label"), self._repeat_spin)
+
+        self._speed_spin = QDoubleSpinBox()
+        self._speed_spin.setRange(0.1, 10.0)
+        self._speed_spin.setSingleStep(0.25)
+        self._speed_spin.setDecimals(2)
+        self._speed_spin.setSuffix("x")
+        self._speed_spin.setValue(1.0)
+        form.addRow(tr("playlist.call_speed_label"), self._speed_spin)
+        layout.addLayout(form)
+
+        self._cycle_warning_lbl = QLabel("")
+        self._cycle_warning_lbl.setWordWrap(True)
+        self._cycle_warning_lbl.setStyleSheet(
+            f"color: {t['danger']}; font-size: 11px; font-weight: 600;"
+        )
+        self._cycle_warning_lbl.setVisible(False)
+        layout.addWidget(self._cycle_warning_lbl)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _on_browse(self) -> None:
+        start_dir = str(self._macros_dir) if self._macros_dir is not None else ""
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("playlist.call_dialog_title"),
+            start_dir,
+            "Macros (*.macker *.macker.json *.json)",
+        )
+        if selected:
+            self._path_edit.setText(selected)
+            self._cycle_warning_lbl.setVisible(False)
+
+    def _has_cycle_with_current(self, target_path: Path) -> str | None:
+        base_dir = (
+            self._current_macro_path.parent
+            if self._current_macro_path is not None
+            else self._macros_dir
+        )
+        cycles = detect_macro_cycles(
+            target_path,
+            load_macro,
+            macros_dir=self._macros_dir,
+        )
+        if cycles:
+            return " -> ".join(Path(p).name for p in cycles[0])
+        if self._current_macro_path is not None:
+            cur_resolved = self._current_macro_path.resolve()
+            if target_path.resolve() == cur_resolved:
+                return f"{cur_resolved.name} -> {cur_resolved.name}"
+            # Verifica se o alvo alcança a macro atual
+            seen: set[Path] = set()
+            stack: list[tuple[Path, list[str]]] = [
+                (target_path.resolve(), [cur_resolved.name, target_path.name])
+            ]
+            while stack:
+                node, trail = stack.pop()
+                if node in seen:
+                    continue
+                seen.add(node)
+                try:
+                    doc = load_macro(node)
+                except Exception:
+                    continue
+                for cm in doc.call_macro_actions:
+                    try:
+                        nxt = resolve_call_macro_path(
+                            cm.macro_path,
+                            base_dir=node.parent if base_dir is not None else None,
+                            macros_dir=self._macros_dir,
+                        )
+                    except ValueError:
+                        continue
+                    if nxt.resolve() == cur_resolved:
+                        return " -> ".join([*trail, cur_resolved.name])
+                    stack.append((nxt.resolve(), [*trail, nxt.name]))
+        return None
+
+    def _on_accept(self) -> None:
+        raw = self._path_edit.text().strip()
+        base_dir = (
+            self._current_macro_path.parent
+            if self._current_macro_path is not None
+            else self._macros_dir
+        )
+        try:
+            resolved = resolve_call_macro_path(
+                raw,
+                base_dir=base_dir,
+                macros_dir=self._macros_dir,
+            )
+        except ValueError as exc:
+            self._cycle_warning_lbl.setText(str(exc))
+            self._cycle_warning_lbl.setVisible(True)
+            QMessageBox.warning(self, tr("playlist.call_dialog_title"), str(exc))
+            return
+
+        cycle_desc = self._has_cycle_with_current(resolved)
+        if cycle_desc:
+            msg = tr("playlist.cycle_warning", cycle=cycle_desc)
+            self._cycle_warning_lbl.setText(msg)
+            self._cycle_warning_lbl.setVisible(True)
+            QMessageBox.warning(self, tr("playlist.call_dialog_title"), msg)
+            return
+
+        self._resolved_path = str(resolved)
+        self.accept()
+
+    def get_action(self) -> CallMacroAction:
+        return CallMacroAction(
+            macro_path=self._resolved_path or self._path_edit.text().strip(),
+            timestamp_ms=int(self._timestamp_spin.value()),
+            repeat=int(self._repeat_spin.value()),
+            speed=float(self._speed_spin.value()),
+        )
+
+
+class MacroPlaylistDialog(QDialog):
+    """Editor e disparador de fila sequencial de macros (.mackerlist.json) (2.3)."""
+
+    play_requested = Signal(object)
+
+    def __init__(
+        self,
+        playlist: MacroPlaylist | None = None,
+        *,
+        macros_dir: Path | None = None,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._macros_dir = macros_dir
+        self._theme: ThemeName = theme
+        initial = (
+            MacroPlaylist.from_dict(playlist.to_dict())
+            if playlist is not None
+            else MacroPlaylist(name=tr("playlist.default_name"))
+        )
+        self._steps: list[PlaylistStep] = list(initial.steps)
+
+        self.setWindowTitle(tr("playlist.dialog_title"))
+        self.setModal(True)
+        self.setMinimumSize(560, 420)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        name_lbl = QLabel(tr("playlist.name_label"))
+        self._name_edit = QLineEdit(initial.name)
+        top_row.addWidget(name_lbl)
+        top_row.addWidget(self._name_edit, 1)
+        layout.addLayout(top_row)
+
+        self._table = QTableWidget(0, 5)
+        self._table.setHorizontalHeaderLabels(
+            [
+                tr("playlist.col_enabled"),
+                tr("playlist.col_macro"),
+                tr("playlist.col_repeat"),
+                tr("playlist.col_speed"),
+                tr("playlist.col_delay"),
+            ]
+        )
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.verticalHeader().setVisible(False)
+        hdr = self._table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.currentCellChanged.connect(self._on_selected_row_changed)
+        layout.addWidget(self._table, 1)
+
+        step_btns = QHBoxLayout()
+        step_btns.setSpacing(6)
+        self._add_step_btn = QPushButton(tr("playlist.add_step"))
+        self._add_step_btn.setObjectName("ghostBtn")
+        self._add_step_btn.clicked.connect(self._on_add_step)
+        self._remove_step_btn = QPushButton(tr("playlist.remove_step"))
+        self._remove_step_btn.setObjectName("ghostBtn")
+        self._remove_step_btn.clicked.connect(self._on_remove_step)
+        self._up_step_btn = QPushButton(tr("playlist.move_up"))
+        self._up_step_btn.setObjectName("ghostBtn")
+        self._up_step_btn.clicked.connect(lambda: self._move_step(-1))
+        self._down_step_btn = QPushButton(tr("playlist.move_down"))
+        self._down_step_btn.setObjectName("ghostBtn")
+        self._down_step_btn.clicked.connect(lambda: self._move_step(1))
+        self._toggle_step_btn = QPushButton(tr("playlist.toggle_step"))
+        self._toggle_step_btn.setObjectName("ghostBtn")
+        self._toggle_step_btn.clicked.connect(self._on_toggle_step)
+        for btn in (
+            self._add_step_btn,
+            self._remove_step_btn,
+            self._up_step_btn,
+            self._down_step_btn,
+            self._toggle_step_btn,
+        ):
+            step_btns.addWidget(btn)
+        step_btns.addStretch(1)
+        layout.addLayout(step_btns)
+
+        edit_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._step_enabled_cb = QCheckBox(tr("playlist.step_enabled"))
+        self._step_repeat_spin = QSpinBox()
+        self._step_repeat_spin.setRange(1, MAX_CALL_REPEAT)
+        self._step_speed_spin = QDoubleSpinBox()
+        self._step_speed_spin.setRange(0.1, 10.0)
+        self._step_speed_spin.setSingleStep(0.25)
+        self._step_speed_spin.setDecimals(2)
+        self._step_speed_spin.setSuffix("x")
+        self._step_delay_spin = QSpinBox()
+        self._step_delay_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._step_delay_spin.setSingleStep(50)
+        self._step_delay_spin.setSuffix(" ms")
+        edit_host.addWidget(self._step_enabled_cb)
+        edit_host.addWidget(
+            _inline_pair(QLabel(tr("playlist.col_repeat")), self._step_repeat_spin)
+        )
+        edit_host.addWidget(
+            _inline_pair(QLabel(tr("playlist.col_speed")), self._step_speed_spin)
+        )
+        edit_host.addWidget(
+            _inline_pair(QLabel(tr("playlist.col_delay")), self._step_delay_spin)
+        )
+        layout.addWidget(edit_host)
+
+        self._step_enabled_cb.toggled.connect(self._on_step_editor_changed)
+        self._step_repeat_spin.valueChanged.connect(self._on_step_editor_changed)
+        self._step_speed_spin.valueChanged.connect(self._on_step_editor_changed)
+        self._step_delay_spin.valueChanged.connect(self._on_step_editor_changed)
+
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(12)
+        self._loop_cb = QCheckBox(tr("playlist.loop"))
+        self._loop_cb.setChecked(initial.loop)
+        self._stop_on_error_cb = QCheckBox(tr("playlist.stop_on_error"))
+        self._stop_on_error_cb.setChecked(initial.stop_on_error)
+        opts_row.addWidget(self._loop_cb)
+        opts_row.addWidget(self._stop_on_error_cb)
+        opts_row.addStretch(1)
+        layout.addLayout(opts_row)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        self._open_btn = QPushButton(tr("playlist.load_btn"))
+        self._open_btn.setObjectName("ghostBtn")
+        self._open_btn.clicked.connect(self._on_load_playlist)
+        self._save_btn = QPushButton(tr("playlist.save_btn"))
+        self._save_btn.setObjectName("ghostBtn")
+        self._save_btn.clicked.connect(self._on_save_playlist)
+        self._play_btn = QPushButton(tr("playlist.play_btn"))
+        self._play_btn.setObjectName("playBtn")
+        self._play_btn.clicked.connect(self._on_play_playlist)
+        self._close_btn = QPushButton(tr("playlist.close_btn"))
+        self._close_btn.setObjectName("ghostBtn")
+        self._close_btn.clicked.connect(self.reject)
+        bottom.addWidget(self._open_btn)
+        bottom.addWidget(self._save_btn)
+        bottom.addStretch(1)
+        bottom.addWidget(self._play_btn)
+        bottom.addWidget(self._close_btn)
+        layout.addLayout(bottom)
+
+        self._rebuild_table(select_row=0 if self._steps else -1)
+
+    def _rebuild_table(self, *, select_row: int = -1) -> None:
+        self._table.blockSignals(True)
+        self._table.setRowCount(len(self._steps))
+        for row, step in enumerate(self._steps):
+            en_item = QTableWidgetItem("✓" if step.enabled else "—")
+            en_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            name_item = QTableWidgetItem(Path(step.macro_path).name)
+            name_item.setToolTip(step.macro_path)
+            rep_item = QTableWidgetItem(f"{step.repeat}×")
+            rep_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            spd_item = QTableWidgetItem(f"{step.speed:.2f}x")
+            spd_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            del_item = QTableWidgetItem(f"{step.delay_after_ms} ms")
+            del_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._table.setItem(row, 0, en_item)
+            self._table.setItem(row, 1, name_item)
+            self._table.setItem(row, 2, rep_item)
+            self._table.setItem(row, 3, spd_item)
+            self._table.setItem(row, 4, del_item)
+        if 0 <= select_row < len(self._steps):
+            self._table.selectRow(select_row)
+            self._table.setCurrentCell(select_row, 1)
+        elif self._steps:
+            self._table.selectRow(0)
+            self._table.setCurrentCell(0, 1)
+        self._table.blockSignals(False)
+        self._sync_step_editor()
+
+    def _sync_step_editor(self) -> None:
+        row = self._table.currentRow()
+        has_sel = 0 <= row < len(self._steps)
+        widgets = (
+            self._step_enabled_cb,
+            self._step_repeat_spin,
+            self._step_speed_spin,
+            self._step_delay_spin,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+            w.setEnabled(has_sel)
+        if has_sel:
+            step = self._steps[row]
+            self._step_enabled_cb.setChecked(step.enabled)
+            self._step_repeat_spin.setValue(step.repeat)
+            self._step_speed_spin.setValue(step.speed)
+            self._step_delay_spin.setValue(step.delay_after_ms)
+        for w in widgets:
+            w.blockSignals(False)
+        self._remove_step_btn.setEnabled(has_sel)
+        self._toggle_step_btn.setEnabled(has_sel)
+        self._up_step_btn.setEnabled(has_sel and row > 0)
+        self._down_step_btn.setEnabled(has_sel and row < len(self._steps) - 1)
+        self._play_btn.setEnabled(any(s.enabled for s in self._steps))
+
+    def _on_selected_row_changed(self, *_args) -> None:
+        self._sync_step_editor()
+
+    def _on_step_editor_changed(self) -> None:
+        row = self._table.currentRow()
+        if not (0 <= row < len(self._steps)):
+            return
+        step = self._steps[row]
+        step.enabled = self._step_enabled_cb.isChecked()
+        step.repeat = int(self._step_repeat_spin.value())
+        step.speed = float(self._step_speed_spin.value())
+        step.delay_after_ms = int(self._step_delay_spin.value())
+        self._rebuild_table(select_row=row)
+
+    def _on_add_step(self) -> None:
+        start_dir = str(self._macros_dir) if self._macros_dir is not None else ""
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("playlist.add_step"),
+            start_dir,
+            "Macros (*.macker *.macker.json *.json)",
+        )
+        if not selected:
+            return
+        try:
+            resolved = resolve_call_macro_path(selected, macros_dir=self._macros_dir)
+        except ValueError as exc:
+            QMessageBox.warning(self, tr("playlist.dialog_title"), str(exc))
+            return
+        self._steps.append(PlaylistStep(macro_path=str(resolved)))
+        self._rebuild_table(select_row=len(self._steps) - 1)
+
+    def _on_remove_step(self) -> None:
+        row = self._table.currentRow()
+        if not (0 <= row < len(self._steps)):
+            return
+        self._steps.pop(row)
+        self._rebuild_table(select_row=min(row, len(self._steps) - 1))
+
+    def _move_step(self, delta: int) -> None:
+        row = self._table.currentRow()
+        target = row + delta
+        if not (0 <= row < len(self._steps) and 0 <= target < len(self._steps)):
+            return
+        self._steps[row], self._steps[target] = self._steps[target], self._steps[row]
+        self._rebuild_table(select_row=target)
+
+    def _on_toggle_step(self) -> None:
+        row = self._table.currentRow()
+        if not (0 <= row < len(self._steps)):
+            return
+        self._steps[row].enabled = not self._steps[row].enabled
+        self._rebuild_table(select_row=row)
+
+    def get_playlist(self) -> MacroPlaylist:
+        return MacroPlaylist(
+            name=self._name_edit.text().strip() or tr("playlist.default_name"),
+            steps=[PlaylistStep.from_dict(s.to_dict()) for s in self._steps],
+            loop=self._loop_cb.isChecked(),
+            stop_on_error=self._stop_on_error_cb.isChecked(),
+        )
+
+    def _on_save_playlist(self) -> None:
+        start_dir = str(self._macros_dir) if self._macros_dir is not None else ""
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("playlist.save_btn"),
+            start_dir,
+            "Playlists (*.mackerlist.json);;JSON (*.json)",
+        )
+        if not selected:
+            return
+        target = Path(selected)
+        if not target.name.lower().endswith((".mackerlist.json", ".json")):
+            target = target.with_name(f"{target.name}.mackerlist.json")
+        try:
+            save_playlist(self.get_playlist(), target)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("playlist.dialog_title"), str(exc))
+
+    def _on_load_playlist(self) -> None:
+        start_dir = str(self._macros_dir) if self._macros_dir is not None else ""
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("playlist.load_btn"),
+            start_dir,
+            "Playlists (*.mackerlist.json *.json)",
+        )
+        if not selected:
+            return
+        try:
+            loaded = load_playlist(selected)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("playlist.dialog_title"), str(exc))
+            return
+        self._name_edit.setText(loaded.name)
+        self._loop_cb.setChecked(loaded.loop)
+        self._stop_on_error_cb.setChecked(loaded.stop_on_error)
+        self._steps = list(loaded.steps)
+        self._rebuild_table(select_row=0 if self._steps else -1)
+
+    def _on_play_playlist(self) -> None:
+        pl = self.get_playlist()
+        if not any(s.enabled for s in pl.steps):
+            return
+        self.play_requested.emit(pl)
+        self.accept()
+
+
 def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
     """Agrupa rótulo + controle para quebrarem juntos no FlowLayout."""
     box = QWidget()
@@ -296,6 +1172,8 @@ class MacroTab(QWidget):
     cards_collapsed_changed = Signal(bool)
     timeline_view_mode_changed = Signal(str)
     timeline_snap_changed = Signal(int)
+    coord_mode_changed = Signal(str)
+    playlist_play_requested = Signal(object)
     filters_changed = Signal()
     document_changed = Signal()
     status_hint = Signal(str)
@@ -331,6 +1209,10 @@ class MacroTab(QWidget):
         self._compact_buttons = False
         self._pending_library_update: tuple[list[LibraryMacroEntry], str | None] | None = None
         self._library_entry_map: dict[str, LibraryMacroEntry] = {}
+        self._coord_mode: CoordMode = "absolute"
+        self._macros_dir: Path | None = None
+        self._current_macro_path: Path | None = None
+        self._last_playlist: MacroPlaylist | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -711,6 +1593,33 @@ class MacroTab(QWidget):
         self._add_key_btn.setToolTip(tr("macro.add_key_tooltip"))
         self._add_key_btn.clicked.connect(self._on_add_key)
 
+        self._add_action_btn = QPushButton(tr("macro.add_action"))
+        self._add_action_btn.setObjectName("iconToolBtn")
+        self._add_action_btn.setToolTip(tr("macro.add_action_tooltip"))
+        self._add_action_menu = QMenu(self)
+        self._act_add_pixel_wait = self._add_action_menu.addAction(
+            tr("pixel.menu_add"), self._on_add_pixel_wait
+        )
+        self._act_add_text_action = self._add_action_menu.addAction(
+            tr("text_action.menu_add"), self._on_add_text_action
+        )
+        self._act_add_call_macro = self._add_action_menu.addAction(
+            tr("playlist.menu_call_macro"), self._on_add_call_macro
+        )
+        self._add_action_btn.setMenu(self._add_action_menu)
+
+        self._playlist_btn = QPushButton(tr("playlist.open_btn"))
+        self._playlist_btn.setObjectName("iconToolBtn")
+        self._playlist_btn.setToolTip(tr("playlist.open_tooltip"))
+        self._playlist_btn.clicked.connect(self.open_playlist_dialog)
+
+        self._coord_mode_btn = QPushButton(tr("coord.badge_absolute"))
+        self._coord_mode_btn.setObjectName("iconToolBtn")
+        self._coord_mode_btn.setCheckable(True)
+        self._coord_mode_btn.setChecked(False)
+        self._coord_mode_btn.setToolTip(tr("coord.toggle_tooltip"))
+        self._coord_mode_btn.clicked.connect(self._on_coord_mode_toggled)
+
         self._edit_key_btn = QPushButton(tr("macro.edit_key"))
         self._edit_key_btn.setObjectName("iconToolBtn")
         self._edit_key_btn.setToolTip(tr("macro.edit_key_tooltip"))
@@ -803,6 +1712,9 @@ class MacroTab(QWidget):
 
         for btn in (
             self._add_key_btn,
+            self._add_action_btn,
+            self._playlist_btn,
+            self._coord_mode_btn,
             self._edit_key_btn,
             self._up_btn,
             self._down_btn,
@@ -1022,6 +1934,9 @@ class MacroTab(QWidget):
         self._open_btn.setIcon(make_icon("folder", fg, 15))
         self._save_btn.setIcon(make_icon("save", fg, 15))
         self._add_key_btn.setIcon(make_icon("plus", fg, 14))
+        self._add_action_btn.setIcon(make_icon("plus", fg, 14))
+        self._playlist_btn.setIcon(make_icon("library", fg, 14))
+        self._coord_mode_btn.setIcon(make_icon("target", fg, 14))
         self._edit_key_btn.setIcon(make_icon("edit", fg, 14))
         self._up_btn.setIcon(make_icon("up", fg, 14))
         self._down_btn.setIcon(make_icon("down", fg, 14))
@@ -1346,6 +2261,14 @@ class MacroTab(QWidget):
         self._throttle_spin.setToolTip(tr("macro.filter_throttle_tooltip"))
         self._add_key_btn.setText(tr("macro.add_key"))
         self._add_key_btn.setToolTip(tr("macro.add_key_tooltip"))
+        self._add_action_btn.setText(tr("macro.add_action"))
+        self._add_action_btn.setToolTip(tr("macro.add_action_tooltip"))
+        self._act_add_pixel_wait.setText(tr("pixel.menu_add"))
+        self._act_add_text_action.setText(tr("text_action.menu_add"))
+        self._act_add_call_macro.setText(tr("playlist.menu_call_macro"))
+        self._playlist_btn.setText(tr("playlist.open_btn"))
+        self._playlist_btn.setToolTip(tr("playlist.open_tooltip"))
+        self._refresh_coord_mode_badge()
         self._edit_key_btn.setText(tr("macro.edit_key"))
         self._edit_key_btn.setToolTip(tr("macro.edit_key_tooltip"))
         self._up_btn.setToolTip(tr("macro.up_tooltip"))
@@ -1568,10 +2491,17 @@ class MacroTab(QWidget):
             self._activation_combo,
             self._humanize_btn,
             self._add_key_btn,
+            self._add_action_btn,
+            self._playlist_btn,
+            self._coord_mode_btn,
             self._trim_btn,
             self._search_edit,
         ):
             widget.setEnabled(not busy)
+
+        self._act_add_pixel_wait.setEnabled(not busy)
+        self._act_add_text_action.setEnabled(not busy)
+        self._act_add_call_macro.setEnabled(not busy)
 
         self._update_library_action_buttons()
         self._sync_favorite_button_state()
@@ -1719,6 +2649,14 @@ class MacroTab(QWidget):
             if self._search_edit.text().strip()
             else ""
         )
+        extra_count = (
+            len(doc.text_actions)
+            + len(doc.pixel_wait_actions)
+            + len(doc.call_macro_actions)
+        )
+        if extra_count > 0:
+            extra_suffix = tr("macro.summary_extras", count=extra_count)
+            filter_suffix = f"{extra_suffix}{filter_suffix}"
         self._summary_label.setText(
             tr(
                 "macro.summary_idle",
@@ -1868,6 +2806,107 @@ class MacroTab(QWidget):
             )
             self.refresh_timeline(select_item_id=action.id)
             self.document_changed.emit()
+
+    def set_macros_dir(self, macros_dir: Path | None) -> None:
+        self._macros_dir = Path(macros_dir) if macros_dir is not None else None
+
+    def set_current_macro_path(self, path: Path | None) -> None:
+        self._current_macro_path = Path(path) if path is not None else None
+
+    def get_coord_mode(self) -> CoordMode:
+        return self._coord_mode
+
+    def set_coord_mode(self, mode: CoordMode, *, emit: bool = False) -> None:
+        resolved: CoordMode = (
+            "window_relative" if mode == "window_relative" else "absolute"
+        )
+        self._coord_mode = resolved
+        self._coord_mode_btn.blockSignals(True)
+        self._coord_mode_btn.setChecked(resolved == "window_relative")
+        self._coord_mode_btn.blockSignals(False)
+        self._refresh_coord_mode_badge()
+        self._sync_flow_containers()
+        if emit:
+            self.coord_mode_changed.emit(resolved)
+
+    def _refresh_coord_mode_badge(self) -> None:
+        is_rel = self._coord_mode == "window_relative"
+        self._coord_mode_btn.setText(
+            tr("coord.badge_relative") if is_rel else tr("coord.badge_absolute")
+        )
+        self._coord_mode_btn.setToolTip(tr("coord.toggle_tooltip"))
+
+    def _on_coord_mode_toggled(self, checked: bool) -> None:
+        if self._is_busy:
+            self._coord_mode_btn.blockSignals(True)
+            self._coord_mode_btn.setChecked(self._coord_mode == "window_relative")
+            self._coord_mode_btn.blockSignals(False)
+            return
+        self.set_coord_mode("window_relative" if checked else "absolute", emit=True)
+
+    def _on_add_pixel_wait(self) -> None:
+        if self._is_busy:
+            return
+        dlg = PixelWaitDialog(
+            default_coord_mode=self._coord_mode,
+            default_timestamp_ms=self._editor.document.total_duration_ms,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            action = self._editor.add_pixel_wait_action(dlg.get_action())
+            self.refresh_timeline()
+            self.document_changed.emit()
+            self.status_hint.emit(
+                tr("pixel.added_hint", color=action.condition.color_hex)
+            )
+
+    def _on_add_text_action(self) -> None:
+        if self._is_busy:
+            return
+        dlg = TextActionDialog(
+            default_timestamp_ms=self._editor.document.total_duration_ms,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            action = self._editor.add_text_action(dlg.get_action())
+            self.refresh_timeline()
+            self.document_changed.emit()
+            self.status_hint.emit(
+                tr("text_action.added_hint", count=len(action.text))
+            )
+
+    def _on_add_call_macro(self) -> None:
+        if self._is_busy:
+            return
+        dlg = CallMacroDialog(
+            macros_dir=self._macros_dir,
+            current_macro_path=self._current_macro_path,
+            default_timestamp_ms=self._editor.document.total_duration_ms,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            action = self._editor.add_call_macro_action(dlg.get_action())
+            self.refresh_timeline()
+            self.document_changed.emit()
+            self.status_hint.emit(
+                tr("playlist.call_added_hint", name=Path(action.macro_path).name)
+            )
+
+    def open_playlist_dialog(self) -> None:
+        if self._is_busy:
+            return
+        dlg = MacroPlaylistDialog(
+            self._last_playlist,
+            macros_dir=self._macros_dir,
+            theme=self._theme,
+            parent=self,
+        )
+        dlg.play_requested.connect(self.playlist_play_requested.emit)
+        dlg.exec()
+        self._last_playlist = dlg.get_playlist()
 
     def _on_edit_selected(self) -> None:
         selected = self._selected_items()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
@@ -12,14 +13,71 @@ from macker.models.language import translate_model_text
 MouseEventType = Literal["move", "down", "up", "wheel"]
 MouseButton = Literal["left", "middle", "right", "x1", "x2"]
 ActivationMode = Literal["toggle", "hold"]
+CoordMode = Literal["absolute", "window_relative"]
+VALID_COORD_MODES: tuple[CoordMode, ...] = ("absolute", "window_relative")
+PixelMatchMode = Literal["equal", "not_equal"]
+VALID_PIXEL_MATCH_MODES: tuple[PixelMatchMode, ...] = ("equal", "not_equal")
+PixelTimeoutAction = Literal["stop", "continue", "skip"]
+VALID_PIXEL_TIMEOUT_ACTIONS: tuple[PixelTimeoutAction, ...] = ("stop", "continue", "skip")
 _VALID_MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "middle", "right", "x1", "x2"})
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
 MAX_EVENT_TIME_MS = 86_400_000
 MAX_PLAYBACK_REPEAT = 10_000_000
+MAX_CALL_REPEAT = 10_000
+MAX_TEXT_ACTION_CHARS = 10_000
+MAX_PLAYLIST_STEPS = 500
 MIN_COORD = -32_768
 MAX_COORD = 32_767
 MIN_WHEEL_DELTA = -32_768
 MAX_WHEEL_DELTA = 32_767
+
+
+def rgb_to_hex(r: int, g: int, b: int) -> str:
+    """Converte RGB (0..255 inteiros estritos) para '#RRGGBB' em maiúsculas."""
+    for name, channel in (("r", r), ("g", g), ("b", b)):
+        if isinstance(channel, bool) or not isinstance(channel, int):
+            raise ValueError(f"Canal {name} deve ser inteiro [0..255]: {channel!r}")
+        if not (0 <= channel <= 255):
+            raise ValueError(f"Canal {name} fora do intervalo [0..255]: {channel}")
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def hex_to_rgb(color_hex: str) -> tuple[int, int, int]:
+    """Converte '#RRGGBB' ou 'RRGGBB' para tupla (r, g, b)."""
+    if not isinstance(color_hex, str):
+        raise ValueError(f"Cor hexadecimal inválida: {color_hex!r}")
+    match = _HEX_COLOR_RE.fullmatch(color_hex.strip())
+    if match is None:
+        raise ValueError(f"Cor hexadecimal inválida (esperado #RRGGBB): {color_hex!r}")
+    hex_digits = match.group(1)
+    return (
+        int(hex_digits[0:2], 16),
+        int(hex_digits[2:4], 16),
+        int(hex_digits[4:6], 16),
+    )
+
+
+def _is_unc_path(raw: str) -> bool:
+    """Retorna True para caminhos UNC (\\\\, // ou \\\\?\\UNC\\ case-insensitive)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        return True
+    normalized = cleaned.replace("/", "\\").lower()
+    return normalized.startswith("\\\\?\\unc\\")
+
+
+def _validate_macro_path(value: Any, field_name: str = "macro_path") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} deve ser uma string.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} não pode ser vazio.")
+    if _is_unc_path(cleaned):
+        raise ValueError(f"{field_name} não pode usar caminho UNC: {cleaned!r}")
+    return cleaned
 
 
 def _new_id(prefix: str) -> str:
@@ -224,6 +282,9 @@ class MouseEvent:
     wheel_delta: int = 0
     id: str = field(default_factory=lambda: _new_id("ms"))
     editable: bool = False
+    coord_mode: CoordMode = "absolute"
+    rel_x: int | None = None
+    rel_y: int | None = None
 
     def __post_init__(self) -> None:
         if self.event_type not in ("move", "down", "up", "wheel"):
@@ -241,6 +302,20 @@ class MouseEvent:
             raise ValueError(f"x fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.x}")
         if not (MIN_COORD <= self.y <= MAX_COORD):
             raise ValueError(f"y fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.y}")
+        if self.coord_mode not in VALID_COORD_MODES:
+            raise ValueError(f"coord_mode inválido: {self.coord_mode!r}")
+        if self.rel_x is not None:
+            self.rel_x = _require_int(self.rel_x, "rel_x")
+            if not (MIN_COORD <= self.rel_x <= MAX_COORD):
+                raise ValueError(
+                    f"rel_x fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.rel_x}"
+                )
+        if self.rel_y is not None:
+            self.rel_y = _require_int(self.rel_y, "rel_y")
+            if not (MIN_COORD <= self.rel_y <= MAX_COORD):
+                raise ValueError(
+                    f"rel_y fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.rel_y}"
+                )
         self.wheel_delta = _require_int(self.wheel_delta, "wheel_delta")
         if not (MIN_WHEEL_DELTA <= self.wheel_delta <= MAX_WHEEL_DELTA):
             raise ValueError(
@@ -283,7 +358,7 @@ class MouseEvent:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "event_type": self.event_type,
             "timestamp_ms": self.timestamp_ms,
@@ -293,6 +368,13 @@ class MouseEvent:
             "wheel_delta": self.wheel_delta,
             "editable": False,
         }
+        if self.coord_mode != "absolute" or self.rel_x is not None or self.rel_y is not None:
+            payload["coord_mode"] = self.coord_mode
+            if self.rel_x is not None:
+                payload["rel_x"] = self.rel_x
+            if self.rel_y is not None:
+                payload["rel_y"] = self.rel_y
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MouseEvent:
@@ -301,6 +383,12 @@ class MouseEvent:
         try:
             raw_wheel = data.get("wheel_delta", 0)
             wheel_delta = _require_int(0 if raw_wheel is None else raw_wheel, "wheel_delta")
+            raw_coord_mode = data.get("coord_mode")
+            coord_mode: Any = "absolute" if raw_coord_mode is None else raw_coord_mode
+            raw_rel_x = data.get("rel_x")
+            rel_x = None if raw_rel_x is None else _require_int(raw_rel_x, "rel_x")
+            raw_rel_y = data.get("rel_y")
+            rel_y = None if raw_rel_y is None else _require_int(raw_rel_y, "rel_y")
             return cls(
                 id=str(data.get("id") or _new_id("ms")),
                 event_type=data["event_type"],
@@ -310,9 +398,431 @@ class MouseEvent:
                 button=data.get("button"),
                 wheel_delta=wheel_delta,
                 editable=False,
+                coord_mode=coord_mode,
+                rel_x=rel_x,
+                rel_y=rel_y,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"MouseEvent inválido: {exc}") from exc
+
+
+@dataclass
+class PixelCondition:
+    """Condição de comparação de cor RGB de um pixel na tela ou relativo à janela."""
+
+    x: int
+    y: int
+    color_hex: str
+    tolerance: int = 0
+    match_mode: PixelMatchMode = "equal"
+    coord_mode: CoordMode = "absolute"
+    rel_x: int | None = None
+    rel_y: int | None = None
+
+    def __post_init__(self) -> None:
+        self.x = _require_int(self.x, "x")
+        self.y = _require_int(self.y, "y")
+        if not (MIN_COORD <= self.x <= MAX_COORD):
+            raise ValueError(f"x fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.x}")
+        if not (MIN_COORD <= self.y <= MAX_COORD):
+            raise ValueError(f"y fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.y}")
+
+        r, g, b = hex_to_rgb(self.color_hex)
+        self.color_hex = rgb_to_hex(r, g, b)
+
+        tol = _require_int(self.tolerance, "tolerance")
+        self.tolerance = max(0, min(255, tol))
+
+        if self.match_mode not in VALID_PIXEL_MATCH_MODES:
+            raise ValueError(f"match_mode inválido: {self.match_mode!r}")
+        if self.coord_mode not in VALID_COORD_MODES:
+            raise ValueError(f"coord_mode inválido: {self.coord_mode!r}")
+
+        if self.rel_x is not None:
+            self.rel_x = _require_int(self.rel_x, "rel_x")
+            if not (MIN_COORD <= self.rel_x <= MAX_COORD):
+                raise ValueError(
+                    f"rel_x fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.rel_x}"
+                )
+        if self.rel_y is not None:
+            self.rel_y = _require_int(self.rel_y, "rel_y")
+            if not (MIN_COORD <= self.rel_y <= MAX_COORD):
+                raise ValueError(
+                    f"rel_y fora do intervalo [{MIN_COORD}..{MAX_COORD}]: {self.rel_y}"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "color_hex": self.color_hex,
+            "tolerance": self.tolerance,
+            "match_mode": self.match_mode,
+            "coord_mode": self.coord_mode,
+            "rel_x": self.rel_x,
+            "rel_y": self.rel_y,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PixelCondition:
+        if not isinstance(data, dict):
+            raise ValueError("PixelCondition deve ser um objeto JSON.")
+        try:
+            raw_tol = data.get("tolerance", 0)
+            tolerance = _require_int(0 if raw_tol is None else raw_tol, "tolerance")
+            raw_match = data.get("match_mode")
+            match_mode: Any = "equal" if raw_match is None else raw_match
+            raw_coord = data.get("coord_mode")
+            coord_mode: Any = "absolute" if raw_coord is None else raw_coord
+            raw_rel_x = data.get("rel_x")
+            rel_x = None if raw_rel_x is None else _require_int(raw_rel_x, "rel_x")
+            raw_rel_y = data.get("rel_y")
+            rel_y = None if raw_rel_y is None else _require_int(raw_rel_y, "rel_y")
+            return cls(
+                x=_require_int(data["x"], "x"),
+                y=_require_int(data["y"], "y"),
+                color_hex=data["color_hex"],
+                tolerance=tolerance,
+                match_mode=match_mode,
+                coord_mode=coord_mode,
+                rel_x=rel_x,
+                rel_y=rel_y,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"PixelCondition inválida: {exc}") from exc
+
+
+@dataclass
+class PixelWaitAction:
+    """Ação condicional que aguarda um pixel satisfazer uma condição RGB."""
+
+    condition: PixelCondition
+    timestamp_ms: int
+    timeout_ms: int = 5000
+    poll_interval_ms: int = 50
+    on_timeout: PixelTimeoutAction = "stop"
+    id: str = field(default_factory=lambda: _new_id("px"))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.condition, PixelCondition):
+            raise ValueError("condition deve ser uma instância de PixelCondition.")
+        self.timestamp_ms = _require_int(self.timestamp_ms, "timestamp_ms")
+        if not (0 <= self.timestamp_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"timestamp_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.timestamp_ms}"
+            )
+        self.timeout_ms = _require_int(self.timeout_ms, "timeout_ms")
+        if not (0 <= self.timeout_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"timeout_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.timeout_ms}"
+            )
+        self.poll_interval_ms = _require_int(self.poll_interval_ms, "poll_interval_ms")
+        if not (10 <= self.poll_interval_ms <= 5000):
+            raise ValueError(
+                f"poll_interval_ms fora do intervalo [10..5000]: {self.poll_interval_ms}"
+            )
+        if self.on_timeout not in VALID_PIXEL_TIMEOUT_ACTIONS:
+            raise ValueError(f"on_timeout inválido: {self.on_timeout!r}")
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("px")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "condition": self.condition.to_dict(),
+            "timestamp_ms": self.timestamp_ms,
+            "timeout_ms": self.timeout_ms,
+            "poll_interval_ms": self.poll_interval_ms,
+            "on_timeout": self.on_timeout,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PixelWaitAction:
+        if not isinstance(data, dict):
+            raise ValueError("PixelWaitAction deve ser um objeto JSON.")
+        try:
+            condition = PixelCondition.from_dict(data["condition"])
+            raw_timeout = data.get("timeout_ms", 5000)
+            timeout_ms = _require_int(
+                5000 if raw_timeout is None else raw_timeout, "timeout_ms"
+            )
+            raw_poll = data.get("poll_interval_ms", 50)
+            poll_interval_ms = _require_int(
+                50 if raw_poll is None else raw_poll, "poll_interval_ms"
+            )
+            raw_on_timeout = data.get("on_timeout")
+            on_timeout: Any = "stop" if raw_on_timeout is None else raw_on_timeout
+            return cls(
+                id=str(data.get("id") or _new_id("px")),
+                condition=condition,
+                timestamp_ms=_require_int(data["timestamp_ms"], "timestamp_ms"),
+                timeout_ms=timeout_ms,
+                poll_interval_ms=poll_interval_ms,
+                on_timeout=on_timeout,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"PixelWaitAction inválida: {exc}") from exc
+
+
+@dataclass
+class CallMacroAction:
+    """Ação que encadeia a execução de outra macro dentro da timeline."""
+
+    macro_path: str
+    timestamp_ms: int
+    repeat: int = 1
+    speed: float = 1.0
+    id: str = field(default_factory=lambda: _new_id("cm"))
+
+    def __post_init__(self) -> None:
+        self.macro_path = _validate_macro_path(self.macro_path, "macro_path")
+        self.timestamp_ms = _require_int(self.timestamp_ms, "timestamp_ms")
+        if not (0 <= self.timestamp_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"timestamp_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.timestamp_ms}"
+            )
+        self.repeat = _require_int(self.repeat, "repeat")
+        if not (1 <= self.repeat <= MAX_CALL_REPEAT):
+            raise ValueError(
+                f"repeat fora do intervalo [1..{MAX_CALL_REPEAT}]: {self.repeat}"
+            )
+        self.speed = _require_finite_float(self.speed, "speed")
+        if not (0.1 <= self.speed <= 10.0):
+            raise ValueError(f"speed fora do intervalo [0.1..10.0]: {self.speed}")
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("cm")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "macro_path": self.macro_path,
+            "timestamp_ms": self.timestamp_ms,
+            "repeat": self.repeat,
+            "speed": self.speed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CallMacroAction:
+        if not isinstance(data, dict):
+            raise ValueError("CallMacroAction deve ser um objeto JSON.")
+        try:
+            raw_repeat = data.get("repeat", 1)
+            repeat = _require_int(1 if raw_repeat is None else raw_repeat, "repeat")
+            raw_speed = data.get("speed", 1.0)
+            speed = _require_finite_float(1.0 if raw_speed is None else raw_speed, "speed")
+            return cls(
+                id=str(data.get("id") or _new_id("cm")),
+                macro_path=data["macro_path"],
+                timestamp_ms=_require_int(data["timestamp_ms"], "timestamp_ms"),
+                repeat=repeat,
+                speed=speed,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"CallMacroAction inválida: {exc}") from exc
+
+
+@dataclass
+class PlaylistStep:
+    """Etapa individual de uma playlist sequencial de macros."""
+
+    macro_path: str
+    repeat: int = 1
+    delay_after_ms: int = 0
+    speed: float = 1.0
+    enabled: bool = True
+    id: str = field(default_factory=lambda: _new_id("ps"))
+
+    def __post_init__(self) -> None:
+        self.macro_path = _validate_macro_path(self.macro_path, "macro_path")
+        self.repeat = _require_int(self.repeat, "repeat")
+        if not (1 <= self.repeat <= MAX_CALL_REPEAT):
+            raise ValueError(
+                f"repeat fora do intervalo [1..{MAX_CALL_REPEAT}]: {self.repeat}"
+            )
+        self.delay_after_ms = _require_int(self.delay_after_ms, "delay_after_ms")
+        if not (0 <= self.delay_after_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"delay_after_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.delay_after_ms}"
+            )
+        self.speed = _require_finite_float(self.speed, "speed")
+        if not (0.1 <= self.speed <= 10.0):
+            raise ValueError(f"speed fora do intervalo [0.1..10.0]: {self.speed}")
+        self.enabled = bool(self.enabled)
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("ps")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "macro_path": self.macro_path,
+            "repeat": self.repeat,
+            "delay_after_ms": self.delay_after_ms,
+            "speed": self.speed,
+            "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PlaylistStep:
+        if not isinstance(data, dict):
+            raise ValueError("PlaylistStep deve ser um objeto JSON.")
+        try:
+            raw_repeat = data.get("repeat", 1)
+            repeat = _require_int(1 if raw_repeat is None else raw_repeat, "repeat")
+            raw_delay = data.get("delay_after_ms", 0)
+            delay_after_ms = _require_int(
+                0 if raw_delay is None else raw_delay, "delay_after_ms"
+            )
+            raw_speed = data.get("speed", 1.0)
+            speed = _require_finite_float(1.0 if raw_speed is None else raw_speed, "speed")
+            raw_enabled = data.get("enabled", True)
+            enabled = True if raw_enabled is None else bool(raw_enabled)
+            return cls(
+                id=str(data.get("id") or _new_id("ps")),
+                macro_path=data["macro_path"],
+                repeat=repeat,
+                delay_after_ms=delay_after_ms,
+                speed=speed,
+                enabled=enabled,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"PlaylistStep inválido: {exc}") from exc
+
+
+@dataclass
+class MacroPlaylist:
+    """Lista ordenada de macros para execução sequencial ou em loop."""
+
+    name: str
+    version: str = "1.0"
+    steps: list[PlaylistStep] = field(default_factory=list)
+    loop: bool = False
+    stop_on_error: bool = True
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name or "").strip() or "Nova Playlist"
+        self.version = str(self.version or "1.0")
+        if not isinstance(self.steps, list):
+            raise ValueError("steps deve ser uma lista de PlaylistStep.")
+        if len(self.steps) > MAX_PLAYLIST_STEPS:
+            raise ValueError(
+                f"steps excede o limite máximo de {MAX_PLAYLIST_STEPS} itens: {len(self.steps)}"
+            )
+        seen_ids: set[str] = set()
+        for step in self.steps:
+            if not isinstance(step, PlaylistStep):
+                raise ValueError(f"Item inválido em steps: {step!r}")
+            if not step.id or step.id in seen_ids:
+                step.id = _new_id("ps")
+                while step.id in seen_ids:
+                    step.id = _new_id("ps")
+            seen_ids.add(step.id)
+        self.loop = bool(self.loop)
+        self.stop_on_error = bool(self.stop_on_error)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "name": self.name,
+            "loop": self.loop,
+            "stop_on_error": self.stop_on_error,
+            "steps": [s.to_dict() for s in self.steps],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MacroPlaylist:
+        if not isinstance(data, dict):
+            raise ValueError("MacroPlaylist deve ser um objeto JSON.")
+        raw_steps = data.get("steps")
+        if raw_steps is None:
+            steps_list: list[Any] = []
+        elif isinstance(raw_steps, list):
+            steps_list = raw_steps
+        else:
+            raise ValueError("steps inválido: esperado lista JSON ou null.")
+        raw_stop_on_error = data.get("stop_on_error", True)
+        return cls(
+            name=str(data.get("name") or "Nova Playlist"),
+            version=str(data.get("version") or "1.0"),
+            steps=[PlaylistStep.from_dict(item) for item in steps_list],
+            loop=bool(data.get("loop", False)),
+            stop_on_error=True if raw_stop_on_error is None else bool(raw_stop_on_error),
+        )
+
+
+@dataclass
+class TextAction:
+    """Ação de digitação direta de texto Unicode via KEYEVENTF_UNICODE."""
+
+    text: str
+    timestamp_ms: int
+    char_delay_ms: int = 15
+    char_jitter_ms: int = 0
+    press_enter_after: bool = False
+    id: str = field(default_factory=lambda: _new_id("tx"))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise ValueError(f"text deve ser uma string: {self.text!r}")
+        if len(self.text) > MAX_TEXT_ACTION_CHARS:
+            raise ValueError(
+                f"text excede o limite máximo de {MAX_TEXT_ACTION_CHARS} caracteres."
+            )
+        self.timestamp_ms = _require_int(self.timestamp_ms, "timestamp_ms")
+        if not (0 <= self.timestamp_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"timestamp_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.timestamp_ms}"
+            )
+        self.char_delay_ms = _require_int(self.char_delay_ms, "char_delay_ms")
+        if not (0 <= self.char_delay_ms <= 5000):
+            raise ValueError(
+                f"char_delay_ms fora do intervalo [0..5000]: {self.char_delay_ms}"
+            )
+        self.char_jitter_ms = _require_int(self.char_jitter_ms, "char_jitter_ms")
+        if not (0 <= self.char_jitter_ms <= 1000):
+            raise ValueError(
+                f"char_jitter_ms fora do intervalo [0..1000]: {self.char_jitter_ms}"
+            )
+        self.press_enter_after = bool(self.press_enter_after)
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("tx")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "text": self.text,
+            "timestamp_ms": self.timestamp_ms,
+            "char_delay_ms": self.char_delay_ms,
+            "char_jitter_ms": self.char_jitter_ms,
+            "press_enter_after": self.press_enter_after,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TextAction:
+        if not isinstance(data, dict):
+            raise ValueError("TextAction deve ser um objeto JSON.")
+        try:
+            raw_delay = data.get("char_delay_ms", 15)
+            char_delay_ms = _require_int(
+                15 if raw_delay is None else raw_delay, "char_delay_ms"
+            )
+            raw_jitter = data.get("char_jitter_ms", 0)
+            char_jitter_ms = _require_int(
+                0 if raw_jitter is None else raw_jitter, "char_jitter_ms"
+            )
+            return cls(
+                id=str(data.get("id") or _new_id("tx")),
+                text=data["text"],
+                timestamp_ms=_require_int(data["timestamp_ms"], "timestamp_ms"),
+                char_delay_ms=char_delay_ms,
+                char_jitter_ms=char_jitter_ms,
+                press_enter_after=bool(data.get("press_enter_after", False)),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"TextAction inválida: {exc}") from exc
 
 
 @dataclass
@@ -324,6 +834,9 @@ class HumanizationConfig:
     cycle_delay_jitter_ms: int = 0
     smooth_mouse_curves: bool = False
     curve_steps: int = 12
+    mouse_position_jitter_px: int = 0
+    action_pause_min_ms: int = 0
+    action_pause_max_ms: int = 0
 
     def __post_init__(self) -> None:
         sv = _require_finite_float(self.speed_variance_pct, "speed_variance_pct")
@@ -342,6 +855,17 @@ class HumanizationConfig:
         steps = _require_int(self.curve_steps, "curve_steps")
         self.curve_steps = max(2, min(30, steps))
 
+        mpj = _require_int(self.mouse_position_jitter_px, "mouse_position_jitter_px")
+        self.mouse_position_jitter_px = max(0, min(50, mpj))
+
+        ap_min = _require_int(self.action_pause_min_ms, "action_pause_min_ms")
+        self.action_pause_min_ms = max(0, min(5000, ap_min))
+
+        ap_max = _require_int(self.action_pause_max_ms, "action_pause_max_ms")
+        self.action_pause_max_ms = max(0, min(5000, ap_max))
+        if self.action_pause_max_ms < self.action_pause_min_ms:
+            self.action_pause_max_ms = self.action_pause_min_ms
+
     @property
     def is_active(self) -> bool:
         return (
@@ -349,6 +873,8 @@ class HumanizationConfig:
             or self.key_duration_jitter_ms > 0
             or self.cycle_delay_jitter_ms > 0
             or self.smooth_mouse_curves
+            or self.mouse_position_jitter_px > 0
+            or self.action_pause_max_ms > 0
         )
 
     def summary_label(self) -> str:
@@ -373,6 +899,20 @@ class HumanizationConfig:
             )
         if self.smooth_mouse_curves:
             parts.append(translate_model_text("humanize.curves"))
+        if self.mouse_position_jitter_px > 0:
+            parts.append(
+                translate_model_text(
+                    "humanize.pos_jitter", px=self.mouse_position_jitter_px
+                )
+            )
+        if self.action_pause_max_ms > 0:
+            parts.append(
+                translate_model_text(
+                    "humanize.action_pause",
+                    min_ms=self.action_pause_min_ms,
+                    max_ms=self.action_pause_max_ms,
+                )
+            )
         return " • ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
@@ -382,6 +922,9 @@ class HumanizationConfig:
             "cycle_delay_jitter_ms": self.cycle_delay_jitter_ms,
             "smooth_mouse_curves": self.smooth_mouse_curves,
             "curve_steps": self.curve_steps,
+            "mouse_position_jitter_px": self.mouse_position_jitter_px,
+            "action_pause_min_ms": self.action_pause_min_ms,
+            "action_pause_max_ms": self.action_pause_max_ms,
         }
 
     @classmethod
@@ -395,12 +938,18 @@ class HumanizationConfig:
         if not isinstance(raw_smooth, bool):
             raw_smooth = False
         raw_steps = data.get("curve_steps", 12)
+        raw_mpj = data.get("mouse_position_jitter_px", 0)
+        raw_ap_min = data.get("action_pause_min_ms", 0)
+        raw_ap_max = data.get("action_pause_max_ms", 0)
         return cls(
             speed_variance_pct=0.0 if raw_sv is None else raw_sv,
             key_duration_jitter_ms=0 if raw_kdj is None else raw_kdj,
             cycle_delay_jitter_ms=0 if raw_cdj is None else raw_cdj,
             smooth_mouse_curves=raw_smooth,
             curve_steps=12 if raw_steps is None else raw_steps,
+            mouse_position_jitter_px=0 if raw_mpj is None else raw_mpj,
+            action_pause_min_ms=0 if raw_ap_min is None else raw_ap_min,
+            action_pause_max_ms=0 if raw_ap_max is None else raw_ap_max,
         )
 
 
@@ -420,6 +969,9 @@ class MacroDocument:
     playback_activation_mode: ActivationMode = "toggle"
     humanization: HumanizationConfig = field(default_factory=HumanizationConfig)
     tags: list[str] = field(default_factory=list)
+    text_actions: list[TextAction] = field(default_factory=list)
+    pixel_wait_actions: list[PixelWaitAction] = field(default_factory=list)
+    call_macro_actions: list[CallMacroAction] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.name = str(self.name or "Nova Macro")
@@ -471,6 +1023,24 @@ class MacroDocument:
                 while ev.id in seen_ids:
                     ev.id = _new_id("ms")
             seen_ids.add(ev.id)
+        for tx in self.text_actions:
+            if not tx.id or tx.id in seen_ids:
+                tx.id = _new_id("tx")
+                while tx.id in seen_ids:
+                    tx.id = _new_id("tx")
+            seen_ids.add(tx.id)
+        for px in self.pixel_wait_actions:
+            if not px.id or px.id in seen_ids:
+                px.id = _new_id("px")
+                while px.id in seen_ids:
+                    px.id = _new_id("px")
+            seen_ids.add(px.id)
+        for cm in self.call_macro_actions:
+            if not cm.id or cm.id in seen_ids:
+                cm.id = _new_id("cm")
+                while cm.id in seen_ids:
+                    cm.id = _new_id("cm")
+            seen_ids.add(cm.id)
 
     @property
     def effective_cycles(self) -> int:
@@ -481,11 +1051,23 @@ class MacroDocument:
     def total_duration_ms(self) -> int:
         max_kb = max((a.end_ms for a in self.keyboard_actions), default=0)
         max_ms = max((e.timestamp_ms for e in self.mouse_events), default=0)
-        return max(max_kb, max_ms)
+        max_tx = max(
+            (t.timestamp_ms + len(t.text) * t.char_delay_ms for t in self.text_actions),
+            default=0,
+        )
+        max_px = max((p.timestamp_ms for p in self.pixel_wait_actions), default=0)
+        max_cm = max((c.timestamp_ms for c in self.call_macro_actions), default=0)
+        return max(max_kb, max_ms, max_tx, max_px, max_cm)
 
     @property
     def is_empty(self) -> bool:
-        return not self.keyboard_actions and not self.mouse_events
+        return (
+            not self.keyboard_actions
+            and not self.mouse_events
+            and not self.text_actions
+            and not self.pixel_wait_actions
+            and not self.call_macro_actions
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -503,6 +1085,12 @@ class MacroDocument:
         }
         if self.tags:
             payload["tags"] = list(self.tags)
+        if self.text_actions:
+            payload["text_actions"] = [t.to_dict() for t in self.text_actions]
+        if self.pixel_wait_actions:
+            payload["pixel_wait_actions"] = [p.to_dict() for p in self.pixel_wait_actions]
+        if self.call_macro_actions:
+            payload["call_macro_actions"] = [c.to_dict() for c in self.call_macro_actions]
         return payload
 
     @classmethod
@@ -533,6 +1121,30 @@ class MacroDocument:
             ms_list = raw_ms
         else:
             raise ValueError("mouse_events inválido: esperado lista JSON ou null.")
+
+        raw_tx = data.get("text_actions")
+        if raw_tx is None:
+            tx_list: list[Any] = []
+        elif isinstance(raw_tx, list):
+            tx_list = raw_tx
+        else:
+            raise ValueError("text_actions inválido: esperado lista JSON ou null.")
+
+        raw_px = data.get("pixel_wait_actions")
+        if raw_px is None:
+            px_list: list[Any] = []
+        elif isinstance(raw_px, list):
+            px_list = raw_px
+        else:
+            raise ValueError("pixel_wait_actions inválido: esperado lista JSON ou null.")
+
+        raw_cm = data.get("call_macro_actions")
+        if raw_cm is None:
+            cm_list: list[Any] = []
+        elif isinstance(raw_cm, list):
+            cm_list = raw_cm
+        else:
+            raise ValueError("call_macro_actions inválido: esperado lista JSON ou null.")
 
         raw_repeat_val = data.get("playback_repeat", 1)
         raw_repeat = _require_int(
@@ -577,4 +1189,7 @@ class MacroDocument:
             tags=tags,
             keyboard_actions=[KeyboardAction.from_dict(item) for item in kb_list],
             mouse_events=[MouseEvent.from_dict(item) for item in ms_list],
+            text_actions=[TextAction.from_dict(item) for item in tx_list],
+            pixel_wait_actions=[PixelWaitAction.from_dict(item) for item in px_list],
+            call_macro_actions=[CallMacroAction.from_dict(item) for item in cm_list],
         )

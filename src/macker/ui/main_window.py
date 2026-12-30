@@ -8,6 +8,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import (
     QFileSystemWatcher,
@@ -16,6 +17,7 @@ from PySide6.QtCore import (
     QPoint,
     QSize,
     Qt,
+    QThread,
     QTimer,
     QUrl,
     Signal,
@@ -56,6 +58,7 @@ from PySide6.QtWidgets import (
 
 from macker import __version__
 from macker.core import (
+    AntiAfkService,
     AutoClickerService,
     ClickerState,
     GlobalHotkeyManager,
@@ -64,8 +67,11 @@ from macker.core import (
     LibraryMacroEntry,
     MacroEditorService,
     MacroPlayerService,
+    MacroPlaylistPlayer,
     MacroRecorderService,
     PlaybackState,
+    ProfileWatcherService,
+    SleepTimerService,
     UpdateCheckResult,
     UpdateService,
     UserInputGuard,
@@ -104,6 +110,7 @@ from macker.core.library import (
 from macker.core.storage import get_default_library_meta_path, save_macro
 from macker.models import (
     DEFAULT_PROFILE_ID,
+    AntiAfkConfig,
     AppConfig,
     AppProfile,
     AutoClickerConfig,
@@ -113,18 +120,23 @@ from macker.models import (
     HumanizationConfig,
     KeyHolderConfig,
     MacroDocument,
+    MacroPlaylist,
     PipMode,
+    SleepTimerConfig,
     TargetLostAction,
     TargetWindowConfig,
 )
 from macker.native import (
     CursorLockManager,
+    StartupManager,
     TargetWindowStatus,
     Win32HookManager,
     Win32InputSimulator,
+    Win32PixelReader,
     WindowInfo,
     apply_titlebar_theme,
     focus_target_window,
+    get_client_origin_and_size,
     get_foreground_window_info,
     inspect_target_window_status,
     is_running_as_admin,
@@ -194,6 +206,12 @@ class _SignalBridge(QObject):
     keyholder_snapshot_changed = Signal(object)
     target_lost_occurred = Signal(str, str)
     hook_error_occurred = Signal(str)
+    playlist_state_changed = Signal(str)
+    playlist_step_changed = Signal(int, str, str)
+    profile_watch_matched = Signal(str)
+    anti_afk_state_changed = Signal(str)
+    sleep_timer_triggered = Signal(str)
+    ipc_request_queued = Signal(object)
 
 
 class MainWindow(QMainWindow):
@@ -210,9 +228,18 @@ class MainWindow(QMainWindow):
         is_restarting: bool = False,
         on_release_single_instance: Callable[[], None] | None = None,
         on_reacquire_single_instance: Callable[[], None] | None = None,
+        start_minimized: bool = False,
+        headless: bool = False,
+        startup_manager: StartupManager | None = None,
     ) -> None:
         super().__init__()
         self._enable_hooks = enable_hooks
+        self._start_minimized = bool(start_minimized)
+        self._headless = bool(headless)
+        self._startup_manager: StartupManager | None = startup_manager
+        self._shutting_down_event = threading.Event()
+        self._ipc_req_lock = threading.Lock()
+        self._pending_ipc_requests: list[tuple[dict[str, Any], threading.Event, dict[str, Any]]] = []
         self._initial_macro_file = Path(initial_macro_file) if initial_macro_file else None
         self._had_initial_macro_file = self._initial_macro_file is not None
         self._is_restarting = bool(is_restarting)
@@ -271,14 +298,34 @@ class MainWindow(QMainWindow):
             hook_manager=self._hook_manager,
             on_trigger=self._on_user_input_guard_triggered,
         )
+        safe_real_input = (
+            self._enable_hooks
+            and QApplication.platformName().lower() != "offscreen"
+        )
+        self._pixel_reader: Win32PixelReader | None = (
+            Win32PixelReader() if safe_real_input else None
+        )
+        self._raw_client_origin_fn: Callable[[int], tuple[int, int, int, int] | None] | None = (
+            get_client_origin_and_size if safe_real_input else None
+        )
+        self._client_origin_fn: Callable[[int], tuple[int, int] | None] | None = (
+            (lambda hwnd: (res[0], res[1]) if (res := get_client_origin_and_size(hwnd)) is not None else None)
+            if safe_real_input
+            else None
+        )
         self._player = MacroPlayerService(
             input_backend=self._input_simulator,
             on_state_changed=self._bridge.player_state_changed.emit,
             on_app_mouse_move=self._user_input_guard.notify_app_mouse_move,
+            pixel_reader=self._pixel_reader,
+            client_origin_fn=self._client_origin_fn,
+            macros_dir=self._macros_dir,
         )
-        safe_real_input = (
-            self._enable_hooks
-            and QApplication.platformName().lower() != "offscreen"
+        self._playlist_player = MacroPlaylistPlayer(
+            self._player,
+            macros_dir=self._macros_dir,
+            on_step_changed=self._bridge.playlist_step_changed.emit,
+            on_state_changed=self._bridge.playlist_state_changed.emit,
         )
         self._cursor_lock = CursorLockManager(
             clip_fn=(None if safe_real_input else (lambda _rect: True)),
@@ -296,6 +343,22 @@ class MainWindow(QMainWindow):
                 self._inspect_target_status if self._enable_hooks else None
             ),
             on_target_lost=self._bridge.target_lost_occurred.emit,
+            client_origin_fn=self._client_origin_fn,
+        )
+        self._profile_watcher = ProfileWatcherService(
+            profiles_provider=lambda: list(self._config.profiles),
+            active_profile_provider=lambda: self._config.active_profile_id,
+            can_switch_fn=lambda: not self._is_any_operation_active(),
+            on_profile_match=self._bridge.profile_watch_matched.emit,
+            poll_interval_ms=self._config.profile_switch_poll_ms,
+        )
+        self._anti_afk = AntiAfkService(
+            self._input_simulator,
+            is_busy_fn=self._is_any_operation_active,
+            on_state_changed=self._bridge.anti_afk_state_changed.emit,
+        )
+        self._sleep_timer = SleepTimerService(
+            on_trigger=self._bridge.sleep_timer_triggered.emit,
         )
         self._keyholder = KeyHolderService(
             self._input_simulator,
@@ -361,6 +424,10 @@ class MainWindow(QMainWindow):
         self._watchdog_timer.setInterval(5000)
         self._watchdog_timer.timeout.connect(self._on_watchdog_tick)
 
+        self._sleep_ui_timer = QTimer(self)
+        self._sleep_ui_timer.setInterval(1000)
+        self._sleep_ui_timer.timeout.connect(self._refresh_sleep_timer_ui)
+
         # Overlays e PiP contextual
         self._hud = LiveHudOverlay(theme=self._theme)
         self._pip = MiniPipWindow(theme=self._theme)
@@ -404,10 +471,25 @@ class MainWindow(QMainWindow):
             self._watchdog_timer.start()
         self._refresh_diagnostics_panel()
         self._refresh_dynamic_hotkey_targets()
+        self._clicker_tab.set_client_origin_fn(self._raw_client_origin_fn)
+        self._clicker_tab.set_target_window(self._config.target_window)
+        self._macro_tab.set_macros_dir(self._macros_dir)
+        self._macro_tab.set_current_macro_path(self._current_macro_path)
+        self._settings_tab.set_anti_afk_running(self._anti_afk.is_running)
+        self._refresh_sleep_timer_ui()
+
+        if self._enable_hooks and self._config.auto_switch_profile_on_focus:
+            self._profile_watcher.start()
+        if self._enable_hooks and self._config.anti_afk.enabled:
+            self._anti_afk.start(
+                self._config.anti_afk, target_window=self._config.target_window
+            )
 
         if (
             self._enable_hooks
             and QApplication.platformName().lower() != "offscreen"
+            and not self._headless
+            and not self._start_minimized
             and self._config.check_updates_on_startup
         ):
             QTimer.singleShot(1500, lambda: self._start_update_check(manual=False))
@@ -440,6 +522,7 @@ class MainWindow(QMainWindow):
         return (
             self._recorder.is_recording
             or self._player.is_playing
+            or self._playlist_player.is_running
             or self._autoclicker.is_running
             or self._keyholder.is_running
             or self._countdown_kind is not None
@@ -465,6 +548,7 @@ class MainWindow(QMainWindow):
         macro_busy = (
             self._recorder.is_recording
             or self._player.is_playing
+            or self._playlist_player.is_running
             or (self._countdown_kind is not None)
         )
         clicker_busy = self._autoclicker.is_running
@@ -502,12 +586,22 @@ class MainWindow(QMainWindow):
             self._countdown_left = 0
         if self._recorder.is_recording:
             self._stop_recording()
+        if self._playlist_player.is_running:
+            self._playlist_player.stop(wait=True)
         if self._player.is_playing:
             self._player.stop(wait=True)
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=True)
         if self._keyholder.is_running:
             self._keyholder.stop_all(wait=True)
+        if self._anti_afk.is_running:
+            self._anti_afk.stop(wait=True)
+        if self._sleep_timer.is_active:
+            self._sleep_timer.stop(wait=True)
+            self._sleep_ui_timer.stop()
+            self._refresh_sleep_timer_ui()
+        if self._profile_watcher.is_running:
+            self._profile_watcher.stop(wait=True)
         self._cursor_lock.unlock()
         self._hud.hide()
         self._set_status_pill("PRONTO", "idle")
@@ -769,6 +863,12 @@ class MainWindow(QMainWindow):
         )
         self._bridge.target_lost_occurred.connect(self._on_target_lost_occurred)
         self._bridge.hook_error_occurred.connect(self._on_hook_error)
+        self._bridge.playlist_state_changed.connect(self._on_playlist_state_changed)
+        self._bridge.playlist_step_changed.connect(self._on_playlist_step_changed)
+        self._bridge.profile_watch_matched.connect(self._on_profile_watch_matched)
+        self._bridge.anti_afk_state_changed.connect(self._on_anti_afk_state_changed)
+        self._bridge.sleep_timer_triggered.connect(self._on_sleep_timer_triggered)
+        self._bridge.ipc_request_queued.connect(self._on_ipc_request_queued)
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
@@ -798,6 +898,7 @@ class MainWindow(QMainWindow):
             self._on_timeline_view_mode_changed
         )
         self._macro_tab.timeline_snap_changed.connect(self._on_timeline_snap_changed)
+        self._macro_tab.playlist_play_requested.connect(self._on_playlist_play_requested)
         self._macro_tab.filters_changed.connect(self._schedule_config_save)
         self._macro_tab.document_changed.connect(self._on_document_changed)
         self._macro_tab.status_hint.connect(
@@ -846,6 +947,18 @@ class MainWindow(QMainWindow):
         self._settings_tab.profile_rename_requested.connect(self._on_rename_profile)
         self._settings_tab.profile_delete_requested.connect(self._on_delete_profile)
         self._settings_tab.options_changed.connect(self._on_settings_options_changed)
+        self._settings_tab.automation_settings_changed.connect(
+            self._on_automation_settings_changed
+        )
+        self._settings_tab.anti_afk_toggle_requested.connect(
+            self._on_anti_afk_toggle_requested
+        )
+        self._settings_tab.sleep_timer_toggle_requested.connect(
+            self._on_sleep_timer_toggle_requested
+        )
+        self._settings_tab.startup_settings_changed.connect(
+            self._on_startup_settings_changed
+        )
         self._settings_tab.restart_admin_requested.connect(self._on_restart_as_admin)
         self._settings_tab.open_macros_folder_requested.connect(
             self._on_open_macros_folder
@@ -1188,6 +1301,8 @@ class MainWindow(QMainWindow):
         self._hotkeys.set_playback_activation_mode(
             self._editor.document.playback_activation_mode
         )
+        if hasattr(self, "_macro_tab"):
+            self._macro_tab.set_current_macro_path(self._current_macro_path)
 
     def _on_document_changed(self) -> None:
         self._update_window_title()
@@ -1224,6 +1339,10 @@ class MainWindow(QMainWindow):
 
     def _init_macros_folder_and_watcher(self) -> None:
         self._macros_dir = ensure_macros_dir()
+        self._player._macros_dir = self._macros_dir
+        self._playlist_player._macros_dir = self._macros_dir
+        if hasattr(self, "_macro_tab"):
+            self._macro_tab.set_macros_dir(self._macros_dir)
         self._library_meta = load_library_meta()
         migrated: list[Path] = []
         if not self._config.legacy_macros_migrated:
@@ -1348,6 +1467,8 @@ class MainWindow(QMainWindow):
             self._library_entries, current_path=cur_path
         )
         self._refresh_dynamic_hotkey_targets()
+        if hasattr(self, "_macro_tab"):
+            self._macro_tab.set_current_macro_path(self._current_macro_path)
         self._sync_pip_view()
 
     def _on_toggle_favorite_macro(self, path_str: str, favorite: bool) -> None:
@@ -1681,6 +1802,8 @@ class MainWindow(QMainWindow):
         self._target_combo.setCurrentIndex(selected_idx)
         self._target_combo.setToolTip(self._target_combo.currentText())
         self._target_combo.blockSignals(False)
+        if hasattr(self, "_clicker_tab"):
+            self._clicker_tab.set_target_window(self._config.target_window)
 
     def _on_target_window_changed(self) -> None:
         data = self._target_combo.currentData()
@@ -1691,6 +1814,7 @@ class MainWindow(QMainWindow):
                 self._config.key_holder,
                 target_window=self._config.target_window,
             )
+            self._clicker_tab.set_target_window(self._config.target_window)
             self._schedule_config_save()
             self._sync_pip_view()
 
@@ -2342,12 +2466,20 @@ class MainWindow(QMainWindow):
             self._cancel_countdown()
         if self._recorder.is_recording:
             self._stop_recording()
+        if self._playlist_player.is_running:
+            self._playlist_player.stop(wait=False)
         if self._player.is_playing:
             self._player.stop(wait=False)
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=False)
         if self._keyholder.is_running:
             self._keyholder.stop_all(wait=False)
+        if self._anti_afk.is_running:
+            self._anti_afk.stop(wait=False)
+        if self._sleep_timer.is_active:
+            self._sleep_timer.stop(wait=False)
+            self._sleep_ui_timer.stop()
+            self._refresh_sleep_timer_ui()
         if self._is_real_input_allowed():
             panic_unstick_all(
                 input_backend=self._input_simulator,
@@ -3309,6 +3441,46 @@ class MainWindow(QMainWindow):
                 action=lambda: self.open_onboarding_dialog(mark_completed=True),
             ),
             CommandItem(
+                id="action.anti_afk_toggle",
+                title=tr("palette.cmd_anti_afk_toggle"),
+                category=act_lbl,
+                keywords=("anti", "afk", "antiafk", "idle", "jiggle"),
+                icon_name="refresh",
+                enabled=True,
+                priority=5,
+                action=self._on_anti_afk_toggle_requested,
+            ),
+            CommandItem(
+                id="action.sleep_timer_toggle",
+                title=tr("palette.cmd_sleep_timer_toggle"),
+                category=act_lbl,
+                keywords=("sleep", "timer", "desligar", "agendar", "inatividade"),
+                icon_name="stop",
+                enabled=True,
+                priority=5,
+                action=self._on_sleep_timer_toggle_requested,
+            ),
+            CommandItem(
+                id="action.open_playlist",
+                title=tr("palette.cmd_open_playlist"),
+                category=act_lbl,
+                keywords=("playlist", "fila", "queue", "sequencia", "macros"),
+                icon_name="macro",
+                enabled=not busy,
+                priority=5,
+                action=self._open_playlist_from_palette,
+            ),
+            CommandItem(
+                id="action.auto_profile_toggle",
+                title=tr("palette.cmd_auto_profile_toggle"),
+                category=act_lbl,
+                keywords=("profile", "perfil", "auto", "focus", "foco", "switch"),
+                icon_name="profile",
+                enabled=True,
+                priority=4,
+                action=self._toggle_auto_profile_from_palette,
+            ),
+            CommandItem(
                 id="nav.macro",
                 title=tr("palette.cmd_go_macro"),
                 category=nav_lbl,
@@ -3425,6 +3597,7 @@ class MainWindow(QMainWindow):
             self._config.key_holder,
             target_window=self._config.target_window,
         )
+        self._clicker_tab.set_target_window(self._config.target_window)
         self._refresh_target_windows(preserve_saved=True)
 
     def _apply_profile_macro_category(self, category: str) -> None:
@@ -3744,6 +3917,8 @@ class MainWindow(QMainWindow):
         self._clicker_tab.retranslate_ui()
         self._keyholder_tab.retranslate_ui()
         self._settings_tab.retranslate_ui()
+        self._settings_tab.set_anti_afk_running(self._anti_afk.is_running)
+        self._refresh_sleep_timer_ui()
         self._pip.retranslate_ui()
         self._refresh_diagnostics_panel()
         self._header_host.sync_height()
@@ -3787,6 +3962,8 @@ class MainWindow(QMainWindow):
         if self._config.onboarding_completed or self._onboarding_checked:
             return False
         if not self._enable_hooks:
+            return False
+        if self._headless or self._start_minimized:
             return False
         if QApplication.platformName().lower() == "offscreen":
             return False
@@ -3973,12 +4150,338 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    # --- V3.6 Automation, Playlist, Startup & Headless IPC ---
+
+    def _effective_startup_manager(self) -> StartupManager | None:
+        if self._startup_manager is not None:
+            return self._startup_manager
+        if self._is_real_input_allowed():
+            self._startup_manager = StartupManager()
+            return self._startup_manager
+        return None
+
+    def _open_playlist_from_palette(self) -> None:
+        self._switch_page(0)
+        self._macro_tab.open_playlist_dialog()
+
+    def _toggle_auto_profile_from_palette(self) -> None:
+        new_val = not self._config.auto_switch_profile_on_focus
+        self._on_automation_settings_changed(
+            new_val,
+            self._config.profile_switch_poll_ms,
+            self._config.anti_afk,
+            self._config.sleep_timer,
+        )
+        self._settings_tab.set_automation_config(
+            self._config.auto_switch_profile_on_focus,
+            self._config.profile_switch_poll_ms,
+            self._config.anti_afk,
+            self._config.sleep_timer,
+        )
+
+    def _on_playlist_play_requested(self, playlist_obj: object) -> None:
+        if not isinstance(playlist_obj, MacroPlaylist):
+            return
+        if self._is_any_operation_active():
+            self.statusBar().showMessage(tr("playlist.busy_warning"), 4000)
+            return
+        base_dir = self._current_macro_path.parent if self._current_macro_path else self._macros_dir
+        if self._playlist_player.play(
+            playlist_obj,
+            target_window=self._config.target_window,
+            base_dir=base_dir,
+        ):
+            self._sync_busy_states()
+            self._sync_polling_timer()
+
+    def _on_playlist_state_changed(self, state: str) -> None:
+        self._sync_busy_states()
+        if state == "running":
+            self._set_status_pill("REPRODUZINDO", "playing")
+        elif state == "idle":
+            if not self._recorder.is_recording and not self._player.is_playing and not self._autoclicker.is_running:
+                self._set_status_pill("PRONTO", "idle")
+                self.statusBar().showMessage(tr("playlist.status_finished"), 4000)
+        self._sync_polling_timer()
+
+    def _on_playlist_step_changed(self, step_index: int, step_state: str, error_msg: str) -> None:
+        if step_state == "running":
+            self.statusBar().showMessage(
+                tr("playlist.status_running", step=step_index + 1), 3000
+            )
+        elif step_state == "error":
+            self.statusBar().showMessage(
+                tr("playlist.status_step_error", step=step_index + 1, error=error_msg),
+                5000,
+            )
+
+    def _on_profile_watch_matched(self, profile_id: str) -> None:
+        if self._is_any_operation_active():
+            return
+        if not self._config.auto_switch_profile_on_focus:
+            return
+        if profile_id.strip().lower() == self._config.active_profile_id.strip().lower():
+            return
+        self.apply_profile(profile_id, interactive=False)
+
+    def _on_automation_settings_changed(
+        self,
+        auto_switch: bool,
+        poll_ms: int,
+        anti_afk_obj: object,
+        sleep_timer_obj: object,
+    ) -> None:
+        self._config.auto_switch_profile_on_focus = bool(auto_switch)
+        self._config.profile_switch_poll_ms = max(150, min(5000, int(poll_ms)))
+        self._profile_watcher.set_poll_interval_ms(self._config.profile_switch_poll_ms)
+        if isinstance(anti_afk_obj, AntiAfkConfig):
+            self._config.anti_afk = AntiAfkConfig.from_dict(anti_afk_obj.to_dict())
+        if isinstance(sleep_timer_obj, SleepTimerConfig):
+            self._config.sleep_timer = SleepTimerConfig.from_dict(
+                sleep_timer_obj.to_dict()
+            )
+        if self._enable_hooks and self._config.auto_switch_profile_on_focus:
+            if not self._profile_watcher.is_running:
+                self._profile_watcher.start()
+        elif self._profile_watcher.is_running:
+            self._profile_watcher.stop(wait=False)
+        self._schedule_config_save()
+
+    def _on_anti_afk_toggle_requested(self) -> None:
+        if self._anti_afk.is_running:
+            self._anti_afk.stop(wait=False)
+        else:
+            self._anti_afk.start(
+                self._config.anti_afk,
+                target_window=self._config.target_window,
+            )
+        self._settings_tab.set_anti_afk_running(self._anti_afk.is_running)
+
+    def _on_anti_afk_state_changed(self, state: str) -> None:
+        self._settings_tab.set_anti_afk_running(state != "idle")
+
+    def _refresh_sleep_timer_ui(self) -> None:
+        if not self._sleep_timer.is_active:
+            if self._sleep_ui_timer.isActive():
+                self._sleep_ui_timer.stop()
+            self._settings_tab.set_sleep_timer_status(
+                tr("sleep_timer.status_inactive"), active=False
+            )
+            return
+        rem = self._sleep_timer.remaining_seconds()
+        if rem is None:
+            text = tr("sleep_timer.status_idle_only")
+        else:
+            hrs, rem_s = divmod(max(0, rem), 3600)
+            mins, secs = divmod(rem_s, 60)
+            formatted = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
+            text = tr("sleep_timer.status_remaining", time=formatted)
+        self._settings_tab.set_sleep_timer_status(text, active=True)
+        if not self._sleep_ui_timer.isActive():
+            self._sleep_ui_timer.start()
+
+    def _on_sleep_timer_toggle_requested(self) -> None:
+        if self._sleep_timer.is_active:
+            self._sleep_timer.stop(wait=False)
+            self._sleep_ui_timer.stop()
+        else:
+            self._sleep_timer.start(self._config.sleep_timer)
+        self._refresh_sleep_timer_ui()
+
+    def _on_sleep_timer_triggered(self, reason: str) -> None:
+        self._sleep_ui_timer.stop()
+        if self._config.sleep_timer.action == "pause_all":
+            if self._player.is_playing:
+                self._player.pause()
+            if self._autoclicker.is_running:
+                self._autoclicker.pause()
+            if self._keyholder.is_running:
+                self._keyholder.pause_by_user()
+            self._sync_busy_states()
+        else:
+            self._emergency_stop_all()
+        self._refresh_sleep_timer_ui()
+        self.statusBar().showMessage(
+            tr("sleep_timer.status_triggered", reason=reason), 5000
+        )
+
+    def _on_startup_settings_changed(self, enabled: bool, minimized: bool) -> None:
+        self._config.start_with_windows = bool(enabled)
+        self._config.start_minimized = bool(minimized)
+        mgr = self._effective_startup_manager()
+        if mgr is not None:
+            try:
+                mgr.sync(bool(enabled), minimized=bool(minimized))
+            except OSError as exc:
+                _logger.warning("Falha ao atualizar inicialização com o Windows: %s", exc)
+        self._schedule_config_save()
+
     def _on_ipc_command(self, action: str, file_path: str) -> None:
         if self._pip_active:
             self.exit_pip_mode("macro")
         self._restore_window_preserving_state()
         if action == "open_file" and file_path:
             self.open_macro_from_external_path(Path(file_path))
+
+    def handle_ipc_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Despacha requisições IPC de forma thread-safe (sem restaurar janela em ações headless)."""
+        if self._shutting_down_event.is_set():
+            return {"ok": False, "error": "shutting_down"}
+        app = QApplication.instance()
+        is_main_thread = (
+            app is not None and QThread.currentThread() is app.thread()
+        ) or (app is None and threading.current_thread() is threading.main_thread())
+        if is_main_thread:
+            return self._dispatch_ipc_request(payload)
+
+        done_event = threading.Event()
+        result_box: dict[str, Any] = {}
+        entry = (payload, done_event, result_box)
+        with self._ipc_req_lock:
+            if self._shutting_down_event.is_set():
+                return {"ok": False, "error": "shutting_down"}
+            self._pending_ipc_requests.append(entry)
+        self._bridge.ipc_request_queued.emit(entry)
+        if not done_event.wait(timeout=1.2):
+            with self._ipc_req_lock:
+                if entry in self._pending_ipc_requests:
+                    self._pending_ipc_requests.remove(entry)
+            return {
+                "ok": False,
+                "error": "shutting_down" if self._shutting_down_event.is_set() else "timeout",
+            }
+        return result_box.get("response", {"ok": False, "error": "shutting_down"})
+
+    def _on_ipc_request_queued(self, entry_obj: object) -> None:
+        if not isinstance(entry_obj, tuple) or len(entry_obj) != 3:
+            return
+        payload, done_event, result_box = entry_obj
+        with self._ipc_req_lock:
+            if entry_obj in self._pending_ipc_requests:
+                self._pending_ipc_requests.remove(entry_obj)
+        if self._shutting_down_event.is_set():
+            result_box["response"] = {"ok": False, "error": "shutting_down"}
+            done_event.set()
+            return
+        try:
+            result_box["response"] = self._dispatch_ipc_request(payload)
+        except Exception as exc:
+            _logger.exception("Erro ao despachar requisição IPC")
+            result_box["response"] = {"ok": False, "error": str(exc)}
+        finally:
+            done_event.set()
+
+    def _dispatch_ipc_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "").strip()
+        if action == "status":
+            return {
+                "ok": True,
+                "version": __version__,
+                "active_profile_id": self._config.active_profile_id,
+                "player_state": self._player.state,
+                "clicker_state": self._autoclicker.state,
+                "anti_afk_running": self._anti_afk.is_running,
+                "recorder_active": self._recorder.is_recording,
+                "current_macro_name": self._editor.document.name,
+                "sleep_timer_remaining_s": self._sleep_timer.remaining_seconds(),
+            }
+        if action == "stop_all":
+            self._emergency_stop_all()
+            return {"ok": True}
+        if action == "switch_profile":
+            pid = str(payload.get("profile_id") or "").strip()
+            if not pid:
+                return {"ok": False, "error": "missing_profile_id"}
+            ok = self.apply_profile(pid, interactive=False)
+            return {
+                "ok": ok,
+                "active_profile_id": self._config.active_profile_id,
+            } if ok else {"ok": False, "error": "profile_switch_failed"}
+        if action == "clicker_control":
+            cmd = str(payload.get("command") or "").strip().lower()
+            if cmd == "stop":
+                if self._autoclicker.is_running:
+                    self._autoclicker.stop(wait=False)
+                self._sync_busy_states()
+                return {"ok": True, "clicker_state": self._autoclicker.state}
+            if cmd == "start":
+                if self._autoclicker.is_paused_by_user:
+                    self._autoclicker.resume()
+                    return {"ok": True, "clicker_state": self._autoclicker.state}
+                if self._autoclicker.is_running:
+                    return {"ok": True, "clicker_state": self._autoclicker.state}
+                if self._is_any_operation_active():
+                    return {"ok": False, "error": "busy"}
+                cfg = self._clicker_tab.get_config()
+                started = self._autoclicker.start(
+                    cfg, target_window=self._config.target_window
+                )
+                self._sync_busy_states()
+                self._sync_polling_timer()
+                return (
+                    {"ok": True, "clicker_state": self._autoclicker.state}
+                    if started
+                    else {"ok": False, "error": "start_failed"}
+                )
+            if cmd == "toggle":
+                self._toggle_autoclicker(from_hotkey=False)
+                return {"ok": True, "clicker_state": self._autoclicker.state}
+            return {"ok": False, "error": "invalid_command"}
+        if action == "play_macro":
+            if self._is_any_operation_active():
+                return {"ok": False, "error": "busy"}
+            raw_path = payload.get("path")
+            doc = self._editor.document
+            if raw_path is not None and str(raw_path).strip():
+                path_str = str(raw_path).strip()
+                if path_str.startswith(("\\\\", "//")) or path_str.lower().startswith(
+                    "\\\\?\\unc\\"
+                ):
+                    return {"ok": False, "error": "unc_blocked"}
+                candidate = Path(path_str)
+                if not is_supported_macro_file(candidate):
+                    return {"ok": False, "error": "unsupported_extension"}
+                if not candidate.is_file():
+                    return {"ok": False, "error": "file_not_found"}
+                try:
+                    doc = load_macro(candidate)
+                except Exception:
+                    return {"ok": False, "error": "load_failed"}
+                self._current_macro_path = candidate
+                self._config.last_macro_path = str(candidate)
+                self._macro_tab.set_capture_filters(doc.capture_filters)
+                self._macro_tab.load_document_into_ui(doc, dirty=False)
+                self._update_window_title()
+                self._refresh_macro_library()
+            if doc.is_empty:
+                return {"ok": False, "error": "empty_macro"}
+            repeat_opt: int | None = None
+            if "repeat" in payload and payload["repeat"] is not None:
+                repeat_opt = max(1, int(payload["repeat"]))
+            speed_opt: float | None = None
+            if "speed" in payload and payload["speed"] is not None:
+                speed_opt = float(payload["speed"])
+            ok = self._player.play(
+                doc,
+                repeat=repeat_opt,
+                speed=speed_opt,
+                target_window=self._config.target_window,
+            )
+            self._sync_busy_states()
+            self._sync_polling_timer()
+            return (
+                {
+                    "ok": True,
+                    "macro_name": doc.name,
+                    "player_state": self._player.state,
+                }
+                if ok
+                else {"ok": False, "error": "play_failed"}
+            )
+        if action in ("activate", "open_file"):
+            self._on_ipc_command(action, str(payload.get("path") or ""))
+            return {"ok": True}
+        return {"ok": False, "error": "unknown_action"}
 
     def _on_hook_error(self, message: str) -> None:
         detail = str(message or "").strip() or "Erro nos hooks globais Win32."
@@ -4133,8 +4636,16 @@ class MainWindow(QMainWindow):
 
     def shutdown(self, *, destroy_aux: bool = False) -> None:
         """Encerra com segurança todos os serviços, hooks, timers e overlays."""
+        self._shutting_down_event.set()
+        with self._ipc_req_lock:
+            pending = list(self._pending_ipc_requests)
+            self._pending_ipc_requests.clear()
+        for _payload, done_ev, result_box in pending:
+            result_box["response"] = {"ok": False, "error": "shutting_down"}
+            done_ev.set()
         self._update_cancel_event.set()
         self._watchdog_timer.stop()
+        self._sleep_ui_timer.stop()
         self._ui_poll_timer.stop()
         self._rec_pulse_timer.stop()
         self._countdown_timer.stop()
@@ -4151,6 +4662,10 @@ class MainWindow(QMainWindow):
             self._recorder.stop()
         self._user_input_guard.disarm()
         self._cursor_lock.unlock()
+        self._profile_watcher.stop(wait=True)
+        self._sleep_timer.stop(wait=True)
+        self._anti_afk.stop(wait=True)
+        self._playlist_player.stop(wait=True)
         self._player.stop(wait=True)
         self._autoclicker.stop(wait=True)
         self._keyholder.stop_all(wait=False)

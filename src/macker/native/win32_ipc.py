@@ -6,16 +6,30 @@ import ctypes
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
 from collections.abc import Callable
 from ctypes import wintypes
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 MAX_IPC_PAYLOAD_BYTES = 16_384
-_VALID_PUBLIC_ACTIONS = frozenset({"activate", "open_file"})
+_VALID_LEGACY_ACTIONS = frozenset({"activate", "open_file"})
+_VALID_NEW_ACTIONS = frozenset(
+    {"play_macro", "stop_all", "switch_profile", "clicker_control", "status"}
+)
+_VALID_PUBLIC_ACTIONS = _VALID_LEGACY_ACTIONS | _VALID_NEW_ACTIONS
+_VALID_MACRO_SUFFIXES = (".macker.json", ".macker", ".json")
+_VALID_CLICKER_COMMANDS = frozenset({"start", "stop", "toggle"})
+_MAX_STRING_FIELD_LEN = 4096
+_MAX_PROFILE_ID_LEN = 256
+_MIN_REPEAT = 1
+_MAX_REPEAT = 10_000_000
+_MIN_SPEED = 0.1
+_MAX_SPEED = 10.0
 
 _SDDL_REVISION_1 = 1
 _TOKEN_QUERY = 0x0008
@@ -545,6 +559,102 @@ def _drain_client_close_overlapped(
     _wait_overlapped(handle, ov, io_event, timeout_ms, stop_event=stop_event)
 
 
+def _is_unc_path(raw: str) -> bool:
+    text = raw.strip()
+    if text.startswith("\\\\") or text.startswith("//"):
+        return True
+    upper = text.upper()
+    return upper.startswith("\\\\?\\UNC\\") or upper.startswith("//?/UNC/")
+
+
+def _has_valid_macro_suffix(raw: str) -> bool:
+    lower = raw.strip().lower()
+    return any(lower.endswith(suffix) for suffix in _VALID_MACRO_SUFFIXES)
+
+
+def _validate_macro_path_field(path_val: object) -> tuple[str | None, str]:
+    if path_val is None:
+        return None, ""
+    if not isinstance(path_val, str):
+        return None, "invalid_path"
+    if not path_val.strip() or len(path_val) > _MAX_STRING_FIELD_LEN:
+        return None, "invalid_path"
+    if _is_unc_path(path_val):
+        return None, "unc_path_rejected"
+    if not _has_valid_macro_suffix(path_val):
+        return None, "invalid_extension"
+    return path_val, ""
+
+
+def _validate_ipc_payload(obj: object) -> tuple[dict[str, Any] | None, str]:
+    """Valida estritamente um payload JSON IPC antes do despacho."""
+    if not isinstance(obj, dict):
+        return None, "invalid_payload"
+
+    action = obj.get("action")
+    if not isinstance(action, str) or action not in _VALID_PUBLIC_ACTIONS:
+        return None, "invalid_action"
+
+    reply_json = obj.get("reply_json")
+    if reply_json is not None and not isinstance(reply_json, bool):
+        return None, "invalid_reply_json"
+
+    result: dict[str, Any] = {"action": action}
+
+    if action == "activate":
+        path_val = obj.get("path")
+        if path_val is not None:
+            if not isinstance(path_val, str) or len(path_val) > _MAX_STRING_FIELD_LEN:
+                return None, "invalid_path"
+        result["path"] = path_val
+    elif action == "open_file":
+        path_val, err = _validate_macro_path_field(obj.get("path"))
+        if err:
+            return None, err
+        result["path"] = path_val
+    elif action == "play_macro":
+        path_val, err = _validate_macro_path_field(obj.get("path"))
+        if err:
+            return None, err
+        result["path"] = path_val
+
+        repeat_raw = obj.get("repeat", 1)
+        if isinstance(repeat_raw, bool) or not isinstance(repeat_raw, int):
+            return None, "invalid_repeat"
+        if repeat_raw < _MIN_REPEAT or repeat_raw > _MAX_REPEAT:
+            return None, "invalid_repeat"
+        result["repeat"] = repeat_raw
+
+        speed_raw = obj.get("speed", 1.0)
+        if isinstance(speed_raw, bool) or not isinstance(speed_raw, (int, float)):
+            return None, "invalid_speed"
+        speed_f = float(speed_raw)
+        if not math.isfinite(speed_f) or speed_f < _MIN_SPEED or speed_f > _MAX_SPEED:
+            return None, "invalid_speed"
+        result["speed"] = speed_f
+    elif action == "switch_profile":
+        profile_raw = obj.get("profile_id")
+        if (
+            not isinstance(profile_raw, str)
+            or not profile_raw.strip()
+            or len(profile_raw.strip()) > _MAX_PROFILE_ID_LEN
+        ):
+            return None, "invalid_profile_id"
+        result["profile_id"] = profile_raw.strip()
+    elif action == "clicker_control":
+        cmd = obj.get("command")
+        if not isinstance(cmd, str) or cmd not in _VALID_CLICKER_COMMANDS:
+            return None, "invalid_command"
+        result["command"] = cmd
+    elif action in ("stop_all", "status"):
+        pass
+
+    if reply_json is True:
+        result["reply_json"] = True
+
+    return result, ""
+
+
 def _encode_command(
     action: str,
     file_path: str | None = None,
@@ -558,12 +668,14 @@ def _encode_command(
     return encoded
 
 
-def _send_raw_payload(payload: bytes, pipe_name: str, timeout_ms: int) -> bool:
+def _exchange_raw_payload(
+    payload: bytes, pipe_name: str, timeout_ms: int, *, reply_limit: int
+) -> tuple[bytes | None, bool]:
     wait_ms = max(50, int(timeout_ms))
     deadline = time.perf_counter() + (wait_ms / 1000.0)
     io_event = int(_kernel32.CreateEventW(None, True, False, None) or 0)
     if not _is_valid_handle(io_event):
-        return False
+        return None, False
     try:
         while True:
             ctypes.set_last_error(0)
@@ -580,18 +692,17 @@ def _send_raw_payload(payload: bytes, pipe_name: str, timeout_ms: int) -> bool:
                 try:
                     rem_write = int((deadline - time.perf_counter()) * 1000.0)
                     if rem_write <= 0:
-                        return False
+                        return None, False
                     if not _write_all_overlapped(
                         int(handle), payload, io_event=io_event, timeout_ms=rem_write
                     ):
-                        return False
+                        return None, False
                     rem_read = int((deadline - time.perf_counter()) * 1000.0)
                     if rem_read <= 0:
-                        return False
-                    resp, overflow = _read_line_overlapped(
-                        int(handle), 64, io_event=io_event, timeout_ms=rem_read
+                        return None, False
+                    return _read_line_overlapped(
+                        int(handle), reply_limit, io_event=io_event, timeout_ms=rem_read
                     )
-                    return (not overflow) and resp is not None and resp.strip() == b"OK"
                 finally:
                     _kernel32.CloseHandle(wintypes.HANDLE(handle))
 
@@ -606,9 +717,16 @@ def _send_raw_payload(payload: bytes, pipe_name: str, timeout_ms: int) -> bool:
                 time.sleep(0.015)
                 continue
             break
-        return False
+        return None, False
     finally:
         _kernel32.CloseHandle(wintypes.HANDLE(io_event))
+
+
+def _send_raw_payload(payload: bytes, pipe_name: str, timeout_ms: int) -> bool:
+    resp, overflow = _exchange_raw_payload(
+        payload, pipe_name, timeout_ms, reply_limit=64
+    )
+    return (not overflow) and resp is not None and resp.strip() == b"OK"
 
 
 def send_ipc_command(
@@ -626,16 +744,50 @@ def send_ipc_command(
     return _send_raw_payload(payload, target, timeout_ms)
 
 
+def send_ipc_request(
+    payload: dict[str, Any],
+    *,
+    pipe_name: str | None = None,
+    timeout_ms: int = 1500,
+) -> dict[str, Any] | None:
+    """Envia requisição JSON UTF-8 e retorna a resposta JSON decodificada como ``dict``."""
+    if not isinstance(payload, dict):
+        return None
+    wire_obj = dict(payload)
+    wire_obj.setdefault("reply_json", True)
+    try:
+        encoded = (
+            json.dumps(wire_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) > MAX_IPC_PAYLOAD_BYTES:
+        return None
+    target = pipe_name or get_default_pipe_name()
+    resp, overflow = _exchange_raw_payload(
+        encoded, target, timeout_ms, reply_limit=MAX_IPC_PAYLOAD_BYTES
+    )
+    if overflow or not resp:
+        return None
+    try:
+        parsed = json.loads(resp.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 class SingleInstanceIpcServer:
     """Servidor Named Pipe persistente overlapped com desligamento por Win32 Event."""
 
     def __init__(
         self,
-        on_message: Callable[[str, str | None], None],
+        on_message: Callable[[str, str | None], None] | None = None,
         *,
+        on_request: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         pipe_name: str | None = None,
     ) -> None:
         self._on_message = on_message
+        self._on_request = on_request
         self._pipe_name = pipe_name or get_default_pipe_name()
         self._stop_event = threading.Event()
         self._stop_win_event: int | None = None
@@ -767,23 +919,98 @@ class SingleInstanceIpcServer:
                         continue
 
                     action = decoded.get("action")
-                    path_val = decoded.get("path")
-                    if action not in _VALID_PUBLIC_ACTIONS or (
-                        path_val is not None and not isinstance(path_val, str)
-                    ):
-                        self._reply_and_drain(
-                            pipe, b"ERR\n", io_event=io_event, stop_win_event=stop_win_event
-                        )
+                    reply_as_json = (action in _VALID_NEW_ACTIONS) or (
+                        decoded.get("reply_json") is True
+                    )
+                    validated, err_code = _validate_ipc_payload(decoded)
+                    if validated is None:
+                        if reply_as_json:
+                            err_bytes = (
+                                json.dumps(
+                                    {"ok": False, "error": err_code},
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                            self._reply_and_drain(
+                                pipe,
+                                err_bytes,
+                                io_event=io_event,
+                                stop_win_event=stop_win_event,
+                            )
+                        else:
+                            self._reply_and_drain(
+                                pipe,
+                                b"ERR\n",
+                                io_event=io_event,
+                                stop_win_event=stop_win_event,
+                            )
                         continue
 
-                    self._reply_and_drain(
-                        pipe, b"OK\n", io_event=io_event, stop_win_event=stop_win_event
-                    )
+                    if not reply_as_json:
+                        self._reply_and_drain(
+                            pipe,
+                            b"OK\n",
+                            io_event=io_event,
+                            stop_win_event=stop_win_event,
+                        )
+                        try:
+                            if self._on_message is not None:
+                                self._on_message(
+                                    validated["action"], validated.get("path")
+                                )
+                            elif self._on_request is not None:
+                                self._on_request(validated)
+                        except Exception:
+                            logger.exception(
+                                "Erro ao processar comando IPC '%s'",
+                                validated["action"],
+                            )
+                        continue
 
-                    try:
-                        self._on_message(action, path_val)
-                    except Exception:
-                        logger.exception("Erro ao processar comando IPC '%s'", action)
+                    if self._on_request is not None:
+                        try:
+                            resp_obj = self._on_request(validated)
+                            if not isinstance(resp_obj, dict):
+                                resp_obj = {"ok": True}
+                        except Exception:
+                            logger.exception(
+                                "Erro ao processar requisição IPC '%s'",
+                                validated["action"],
+                            )
+                            resp_obj = {"ok": False, "error": "handler_error"}
+                    elif self._on_message is not None:
+                        try:
+                            self._on_message(
+                                validated["action"], validated.get("path")
+                            )
+                            resp_obj = {"ok": True}
+                        except Exception:
+                            logger.exception(
+                                "Erro ao processar comando IPC '%s'",
+                                validated["action"],
+                            )
+                            resp_obj = {"ok": False, "error": "handler_error"}
+                    else:
+                        resp_obj = {"ok": True}
+
+                    resp_bytes = (
+                        json.dumps(
+                            resp_obj,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                    if len(resp_bytes) > MAX_IPC_PAYLOAD_BYTES:
+                        resp_bytes = b'{"ok":false,"error":"response_too_large"}\n'
+                    self._reply_and_drain(
+                        pipe,
+                        resp_bytes,
+                        io_event=io_event,
+                        stop_win_event=stop_win_event,
+                    )
                 finally:
                     _kernel32.DisconnectNamedPipe(wintypes.HANDLE(pipe))
         finally:

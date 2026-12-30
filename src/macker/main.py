@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING
 
 from macker.core.app_paths import is_frozen_app
 from macker.core.logging_setup import setup_logging
-from macker.native.win32_ipc import SingleInstanceIpcServer, send_ipc_command
+from macker.native.win32_ipc import (
+    SingleInstanceIpcServer,
+    send_ipc_command,
+    send_ipc_request,
+)
 from macker.native.win32_types import enable_dpi_awareness, kernel32, user32
 from macker.native.win32_window import set_app_user_model_id
 
@@ -39,6 +43,7 @@ _QT_FLAGS_WITH_VALUE = frozenset(
     }
 )
 _MACRO_SUFFIXES = (".macker", ".macker.json", ".json")
+_VALID_CLICKER_COMMANDS = frozenset({"start", "stop", "toggle"})
 
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
 kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -54,10 +59,16 @@ class CliArgs:
     macro_file: Path | None = None
     benchmark_startup: bool = False
     benchmark_output: Path | None = None
+    minimized: bool = False
+    play_macro: Path | None = None
+    stop_all: bool = False
+    profile_id: str | None = None
+    clicker_command: str | None = None
+    headless: bool = False
 
 
 def _is_unc_path_str(raw: str) -> bool:
-    return raw.startswith(("\\\\", "//"))
+    return raw.startswith(("\\\\", "//")) or raw.lower().startswith("\\\\?\\unc\\")
 
 
 def _resolve_cli_macro_path(path: Path) -> str:
@@ -76,15 +87,31 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
     benchmark_startup = False
     benchmark_output: Path | None = None
     macro_file: Path | None = None
-    expect_benchmark_output = False
+    minimized = False
+    play_macro: Path | None = None
+    stop_all = False
+    profile_id: str | None = None
+    clicker_command: str | None = None
+    headless = False
+    expect_value: str | None = None
     skip_next = False
 
     for raw in argv:
         arg = raw.strip()
-        if expect_benchmark_output:
-            expect_benchmark_output = False
+        if expect_value is not None:
+            field_name = expect_value
+            expect_value = None
             if arg and not arg.startswith("-"):
-                benchmark_output = Path(arg)
+                if field_name == "benchmark_output":
+                    benchmark_output = Path(arg)
+                elif field_name == "play":
+                    play_macro = Path(arg)
+                elif field_name == "profile":
+                    profile_id = arg
+                elif field_name == "clicker":
+                    low = arg.lower()
+                    if low in _VALID_CLICKER_COMMANDS:
+                        clicker_command = low
                 continue
         if skip_next:
             skip_next = False
@@ -95,16 +122,49 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
         if arg == "--restarting":
             restarting = True
             continue
+        if arg == "--minimized":
+            minimized = True
+            continue
+        if arg == "--headless":
+            headless = True
+            continue
+        if arg == "--stop":
+            stop_all = True
+            continue
         if arg == "--benchmark-startup":
             benchmark_startup = True
             continue
         if arg == "--benchmark-output":
-            expect_benchmark_output = True
+            expect_value = "benchmark_output"
             continue
         if arg.startswith("--benchmark-output="):
             val = arg.split("=", 1)[1].strip()
             if val:
                 benchmark_output = Path(val)
+            continue
+        if arg == "--play":
+            expect_value = "play"
+            continue
+        if arg.startswith("--play="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                play_macro = Path(val)
+            continue
+        if arg == "--profile":
+            expect_value = "profile"
+            continue
+        if arg.startswith("--profile="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                profile_id = val
+            continue
+        if arg == "--clicker":
+            expect_value = "clicker"
+            continue
+        if arg.startswith("--clicker="):
+            val = arg.split("=", 1)[1].strip().lower()
+            if val in _VALID_CLICKER_COMMANDS:
+                clicker_command = val
             continue
         if arg in _QT_FLAGS_WITH_VALUE:
             skip_next = True
@@ -124,6 +184,12 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
         macro_file=macro_file,
         benchmark_startup=benchmark_startup,
         benchmark_output=benchmark_output,
+        minimized=minimized,
+        play_macro=play_macro,
+        stop_all=stop_all,
+        profile_id=profile_id,
+        clicker_command=clicker_command,
+        headless=headless,
     )
 
 
@@ -254,7 +320,38 @@ def main(argv: list[str] | None = None) -> int:
     resolved_macro_str = (
         _resolve_cli_macro_path(cli.macro_file) if cli.macro_file is not None else None
     )
+    resolved_play_str = (
+        _resolve_cli_macro_path(cli.play_macro) if cli.play_macro is not None else None
+    )
+    has_ipc_control_flags = (
+        cli.stop_all
+        or cli.profile_id is not None
+        or cli.clicker_command is not None
+        or resolved_play_str is not None
+    )
     if not guard.acquire(wait_timeout_s=3.0 if cli.restarting else 0.0):
+        if has_ipc_control_flags:
+            all_ok = True
+            if cli.stop_all:
+                resp = send_ipc_request({"action": "stop_all"})
+                all_ok = bool(resp and resp.get("ok")) and all_ok
+            if cli.profile_id is not None:
+                resp = send_ipc_request(
+                    {"action": "switch_profile", "profile_id": cli.profile_id}
+                )
+                all_ok = bool(resp and resp.get("ok")) and all_ok
+            if cli.clicker_command is not None:
+                resp = send_ipc_request(
+                    {"action": "clicker_control", "command": cli.clicker_command}
+                )
+                all_ok = bool(resp and resp.get("ok")) and all_ok
+            if resolved_play_str is not None:
+                resp = send_ipc_request(
+                    {"action": "play_macro", "path": resolved_play_str}
+                )
+                all_ok = bool(resp and resp.get("ok")) and all_ok
+            return 0 if all_ok else 2
+
         action = "open_file" if resolved_macro_str is not None else "activate"
         target = resolved_macro_str
         if send_ipc_command(action, target):
@@ -267,12 +364,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if (
+        cli.stop_all
+        and cli.profile_id is None
+        and cli.clicker_command is None
+        and resolved_play_str is None
+        and resolved_macro_str is None
+    ):
+        guard.release()
+        return 0
+
     ipc_server: SingleInstanceIpcServer | None = None
     try:
         setup_logging()
         enable_dpi_awareness()
         set_app_user_model_id("Macker.App")
 
+        from PySide6.QtCore import QTimer
         from PySide6.QtWidgets import QApplication
 
         from macker.ui.main_window import MainWindow
@@ -288,7 +396,15 @@ def main(argv: list[str] | None = None) -> int:
                     action, file_path or ""
                 )
 
-        ipc_server = SingleInstanceIpcServer(on_message=_on_ipc_message)
+        def _on_ipc_request(payload: dict[str, object]) -> dict[str, object]:
+            if window_holder:
+                return window_holder[0].handle_ipc_request(payload)
+            return {"ok": False, "error": "starting"}
+
+        ipc_server = SingleInstanceIpcServer(
+            on_message=_on_ipc_message,
+            on_request=_on_ipc_request,
+        )
         ipc_server.start()
 
         def _release_single_instance() -> None:
@@ -307,9 +423,34 @@ def main(argv: list[str] | None = None) -> int:
             is_restarting=cli.restarting,
             on_release_single_instance=_release_single_instance,
             on_reacquire_single_instance=_reacquire_single_instance,
+            start_minimized=cli.minimized,
+            headless=cli.headless,
         )
         window_holder.append(window)
-        window.show()
+        if not cli.minimized and not cli.headless:
+            window.show()
+
+        if (
+            cli.profile_id is not None
+            or cli.clicker_command is not None
+            or resolved_play_str is not None
+        ):
+            def _run_initial_cli_actions() -> None:
+                if cli.profile_id is not None:
+                    window.handle_ipc_request(
+                        {"action": "switch_profile", "profile_id": cli.profile_id}
+                    )
+                if cli.clicker_command is not None:
+                    window.handle_ipc_request(
+                        {"action": "clicker_control", "command": cli.clicker_command}
+                    )
+                if resolved_play_str is not None:
+                    window.handle_ipc_request(
+                        {"action": "play_macro", "path": resolved_play_str}
+                    )
+
+            QTimer.singleShot(0, _run_initial_cli_actions)
+
         return app.exec()
     finally:
         if ipc_server is not None:

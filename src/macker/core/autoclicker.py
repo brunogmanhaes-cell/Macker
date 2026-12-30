@@ -57,6 +57,7 @@ class AutoClickerService:
         target_status_checker: Callable[[TargetWindowConfig], TargetWindowStatus]
         | None = None,
         on_target_lost: TargetLostCallback | None = None,
+        client_origin_fn: Callable[[int], tuple[int, int] | None] | None = None,
     ) -> None:
         self._input = input_backend
         self._clock = clock
@@ -73,7 +74,9 @@ class AutoClickerService:
         self._cursor_lock = cursor_lock
         self._target_status_checker = target_status_checker
         self._on_target_lost = on_target_lost
+        self._client_origin_fn = client_origin_fn
         self._target_lost_tracker = TargetLostTracker()
+        self._current_target: TargetWindowConfig | None = None
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -226,12 +229,25 @@ class AutoClickerService:
         return interval_ms / 1000.0
 
     def _resolve_position(
-        self, config: AutoClickerConfig
+        self,
+        config: AutoClickerConfig,
+        target: TargetWindowConfig | None = None,
     ) -> tuple[int | None, int | None]:
         if config.target_kind == "keyboard" or config.position_mode != "fixed":
             return None, None
         x = config.fixed_x
         y = config.fixed_y
+        effective_target = target if target is not None else self._current_target
+        if (
+            config.coord_mode == "window_relative"
+            and effective_target is not None
+            and effective_target.hwnd > 0
+            and self._client_origin_fn is not None
+        ):
+            origin = self._client_origin_fn(effective_target.hwnd)
+            if origin is not None:
+                x = int(origin[0]) + int(config.rel_x)
+                y = int(origin[1]) + int(config.rel_y)
         if config.position_jitter_px > 0:
             r = config.position_jitter_px
             x += self._rng.randint(-r, r)
@@ -420,6 +436,7 @@ class AutoClickerService:
         target: TargetWindowConfig,
     ) -> None:
         held = _HeldState()
+        self._current_target = target
         timer_ctx = (
             HighResolutionTimer()
             if self._use_high_res_timer
@@ -472,7 +489,7 @@ class AutoClickerService:
 
                     cycle_start = self._clock()
                     delay_s = self._next_interval_seconds(config)
-                    pos_x, pos_y = self._resolve_position(config)
+                    pos_x, pos_y = self._resolve_position(config, target)
                     clicked = self._perform_action(
                         config,
                         pos_x,
@@ -531,6 +548,7 @@ class AutoClickerService:
                             ):
                                 return
         finally:
+            self._current_target = None
             self._release_held(held)
             self._unlock_cursor()
             self._emit_state(run_id, "idle")
@@ -565,7 +583,7 @@ class AutoClickerService:
                     self._input.key_down(*key_sig)
                     held.key = key_sig
                 else:
-                    pos_x, pos_y = self._resolve_position(config)
+                    pos_x, pos_y = self._resolve_position(config, target)
                     if (
                         self._on_app_mouse_move is not None
                         and pos_x is not None

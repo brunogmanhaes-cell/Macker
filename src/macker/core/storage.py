@@ -13,10 +13,17 @@ from typing import Any
 from uuid import uuid4
 
 from macker.core.app_paths import get_user_data_dir
-from macker.models import AppConfig, MacroDocument
+from macker.models import AppConfig, MacroDocument, MacroPlaylist
 
 logger = logging.getLogger(__name__)
 MAX_MACRO_FILE_BYTES = 16 * 1024 * 1024
+_VALID_MACRO_ROOT_KEYS: tuple[str, ...] = (
+    "keyboard_actions",
+    "mouse_events",
+    "text_actions",
+    "pixel_wait_actions",
+    "call_macro_actions",
+)
 
 
 def get_default_config_path() -> Path:
@@ -72,11 +79,33 @@ def load_macro(path: str | Path) -> MacroDocument:
     raw = json.loads(source.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError("Arquivo de macro inválido: raiz JSON deve ser um objeto.")
-    if "keyboard_actions" not in raw and "mouse_events" not in raw:
+    if not any(key in raw for key in _VALID_MACRO_ROOT_KEYS):
         raise ValueError(
-            "Arquivo de macro inválido: esperado 'keyboard_actions' ou 'mouse_events'."
+            "Arquivo de macro inválido: esperado ao menos uma seção de ações válida "
+            "('keyboard_actions', 'mouse_events', 'text_actions', 'pixel_wait_actions' "
+            "ou 'call_macro_actions')."
         )
     return MacroDocument.from_dict(raw)
+
+
+def save_playlist(playlist: MacroPlaylist, path: str | Path) -> Path:
+    """Salva uma playlist (.mackerlist.json) de forma atômica."""
+    return _write_json_atomic(Path(path), playlist.to_dict())
+
+
+def load_playlist(path: str | Path) -> MacroPlaylist:
+    """Carrega e valida um arquivo .mackerlist.json (inclusive UTF-8 BOM)."""
+    source = Path(path)
+    if source.stat().st_size > MAX_MACRO_FILE_BYTES:
+        raise ValueError(
+            f"Arquivo de playlist excede o limite máximo de 16 MB ({MAX_MACRO_FILE_BYTES} bytes)."
+        )
+    raw = json.loads(source.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError("Arquivo de playlist inválido: raiz JSON deve ser um objeto.")
+    if "steps" not in raw:
+        raise ValueError("Arquivo de playlist inválido: esperado campo 'steps'.")
+    return MacroPlaylist.from_dict(raw)
 
 
 def save_config(config: AppConfig, path: str | Path | None = None) -> Path:

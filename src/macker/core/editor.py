@@ -9,11 +9,14 @@ from macker.core.mouse_simplify import preview_simplify_mouse_movement
 from macker.models import (
     MAX_EVENT_TIME_MS,
     ActivationMode,
+    CallMacroAction,
     CaptureFilters,
     HumanizationConfig,
     KeyboardAction,
     MacroDocument,
     MouseEvent,
+    PixelWaitAction,
+    TextAction,
 )
 from macker.models.events import _new_id
 
@@ -24,6 +27,9 @@ _MAX_HISTORY = 100
 class _EditorSnapshot:
     keyboard_actions: list[KeyboardAction]
     mouse_events: list[MouseEvent]
+    text_actions: list[TextAction]
+    pixel_wait_actions: list[PixelWaitAction]
+    call_macro_actions: list[CallMacroAction]
     name: str
     version: str
     capture_filters: CaptureFilters
@@ -119,6 +125,15 @@ class MacroEditorService:
         self._document.mouse_events = [
             MouseEvent.from_dict(m.to_dict()) for m in document.mouse_events
         ]
+        self._document.text_actions = [
+            TextAction.from_dict(t.to_dict()) for t in document.text_actions
+        ]
+        self._document.pixel_wait_actions = [
+            PixelWaitAction.from_dict(p.to_dict()) for p in document.pixel_wait_actions
+        ]
+        self._document.call_macro_actions = [
+            CallMacroAction.from_dict(c.to_dict()) for c in document.call_macro_actions
+        ]
         self._document.playback_repeat = document.playback_repeat
         self._document.infinite_repeat = document.infinite_repeat
         self._document.playback_speed = document.playback_speed
@@ -136,6 +151,17 @@ class MacroEditorService:
             keyboard_actions=[a.clone() for a in self._document.keyboard_actions],
             mouse_events=[
                 MouseEvent.from_dict(m.to_dict()) for m in self._document.mouse_events
+            ],
+            text_actions=[
+                TextAction.from_dict(t.to_dict()) for t in self._document.text_actions
+            ],
+            pixel_wait_actions=[
+                PixelWaitAction.from_dict(p.to_dict())
+                for p in self._document.pixel_wait_actions
+            ],
+            call_macro_actions=[
+                CallMacroAction.from_dict(c.to_dict())
+                for c in self._document.call_macro_actions
             ],
             name=self._document.name,
             version=self._document.version,
@@ -156,6 +182,9 @@ class MacroEditorService:
     def _apply_snapshot(self, snap: _EditorSnapshot) -> None:
         self._document.keyboard_actions = snap.keyboard_actions
         self._document.mouse_events = snap.mouse_events
+        self._document.text_actions = snap.text_actions
+        self._document.pixel_wait_actions = snap.pixel_wait_actions
+        self._document.call_macro_actions = snap.call_macro_actions
         self._document.name = snap.name
         self._document.version = snap.version
         self._document.capture_filters = snap.capture_filters
@@ -498,9 +527,13 @@ class MacroEditorService:
             if self._document.is_empty
             else (self._document.total_duration_ms + gap_ms)
         )
-        used_ids = {a.id for a in self._document.keyboard_actions} | {
-            m.id for m in self._document.mouse_events
-        }
+        used_ids = (
+            {a.id for a in self._document.keyboard_actions}
+            | {m.id for m in self._document.mouse_events}
+            | {t.id for t in self._document.text_actions}
+            | {p.id for p in self._document.pixel_wait_actions}
+            | {c.id for c in self._document.call_macro_actions}
+        )
 
         new_kb_actions: list[KeyboardAction] = []
         for action in extra.keyboard_actions:
@@ -541,14 +574,127 @@ class MacroEditorService:
                     button=ev.button,
                     wheel_delta=ev.wheel_delta,
                     editable=False,
+                    coord_mode=ev.coord_mode,
+                    rel_x=ev.rel_x,
+                    rel_y=ev.rel_y,
                 )
             )
+
+        new_text_actions: list[TextAction] = []
+        for tx in extra.text_actions:
+            new_id = tx.id
+            if not new_id or new_id in used_ids:
+                new_id = _new_id("tx")
+                while new_id in used_ids:
+                    new_id = _new_id("tx")
+            used_ids.add(new_id)
+            cloned_tx = TextAction.from_dict(tx.to_dict())
+            cloned_tx.id = new_id
+            cloned_tx.timestamp_ms = min(
+                MAX_EVENT_TIME_MS, cloned_tx.timestamp_ms + base_offset
+            )
+            new_text_actions.append(cloned_tx)
+
+        new_pixel_actions: list[PixelWaitAction] = []
+        for px in extra.pixel_wait_actions:
+            new_id = px.id
+            if not new_id or new_id in used_ids:
+                new_id = _new_id("px")
+                while new_id in used_ids:
+                    new_id = _new_id("px")
+            used_ids.add(new_id)
+            cloned_px = PixelWaitAction.from_dict(px.to_dict())
+            cloned_px.id = new_id
+            cloned_px.timestamp_ms = min(
+                MAX_EVENT_TIME_MS, cloned_px.timestamp_ms + base_offset
+            )
+            new_pixel_actions.append(cloned_px)
+
+        new_call_actions: list[CallMacroAction] = []
+        for cm in extra.call_macro_actions:
+            new_id = cm.id
+            if not new_id or new_id in used_ids:
+                new_id = _new_id("cm")
+                while new_id in used_ids:
+                    new_id = _new_id("cm")
+            used_ids.add(new_id)
+            cloned_cm = CallMacroAction.from_dict(cm.to_dict())
+            cloned_cm.id = new_id
+            cloned_cm.timestamp_ms = min(
+                MAX_EVENT_TIME_MS, cloned_cm.timestamp_ms + base_offset
+            )
+            new_call_actions.append(cloned_cm)
 
         self._push_undo()
         self._document.keyboard_actions.extend(new_kb_actions)
         self._document.mouse_events.extend(new_ms_events)
+        self._document.text_actions.extend(new_text_actions)
+        self._document.pixel_wait_actions.extend(new_pixel_actions)
+        self._document.call_macro_actions.extend(new_call_actions)
         self._normalize_keyboard_order()
         self._document.mouse_events.sort(key=lambda item: item.timestamp_ms)
+        self._document.text_actions.sort(key=lambda item: item.timestamp_ms)
+        self._document.pixel_wait_actions.sort(key=lambda item: item.timestamp_ms)
+        self._document.call_macro_actions.sort(key=lambda item: item.timestamp_ms)
+
+    def _existing_ids(self) -> set[str]:
+        return (
+            {a.id for a in self._document.keyboard_actions}
+            | {m.id for m in self._document.mouse_events}
+            | {t.id for t in self._document.text_actions}
+            | {p.id for p in self._document.pixel_wait_actions}
+            | {c.id for c in self._document.call_macro_actions}
+        )
+
+    def add_text_action(self, action: TextAction) -> TextAction:
+        """Adiciona uma TextAction em 1 passo atômico de Undo."""
+        cloned = TextAction.from_dict(action.to_dict())
+        used = self._existing_ids()
+        if not cloned.id or cloned.id in used:
+            cloned.id = _new_id("tx")
+            while cloned.id in used:
+                cloned.id = _new_id("tx")
+        self._push_undo()
+        self._document.text_actions.append(cloned)
+        self._document.text_actions.sort(key=lambda item: item.timestamp_ms)
+        return cloned
+
+    def add_pixel_wait_action(self, action: PixelWaitAction) -> PixelWaitAction:
+        """Adiciona uma PixelWaitAction em 1 passo atômico de Undo."""
+        cloned = PixelWaitAction.from_dict(action.to_dict())
+        used = self._existing_ids()
+        if not cloned.id or cloned.id in used:
+            cloned.id = _new_id("px")
+            while cloned.id in used:
+                cloned.id = _new_id("px")
+        self._push_undo()
+        self._document.pixel_wait_actions.append(cloned)
+        self._document.pixel_wait_actions.sort(key=lambda item: item.timestamp_ms)
+        return cloned
+
+    def add_call_macro_action(self, action: CallMacroAction) -> CallMacroAction:
+        """Adiciona uma CallMacroAction em 1 passo atômico de Undo."""
+        cloned = CallMacroAction.from_dict(action.to_dict())
+        used = self._existing_ids()
+        if not cloned.id or cloned.id in used:
+            cloned.id = _new_id("cm")
+            while cloned.id in used:
+                cloned.id = _new_id("cm")
+        self._push_undo()
+        self._document.call_macro_actions.append(cloned)
+        self._document.call_macro_actions.sort(key=lambda item: item.timestamp_ms)
+        return cloned
+
+    def delete_extra_action(self, action_id: str) -> bool:
+        """Remove uma ação extra (text/pixel_wait/call_macro) por ID com Undo atômico."""
+        for attr in ("text_actions", "pixel_wait_actions", "call_macro_actions"):
+            items = getattr(self._document, attr)
+            for idx, item in enumerate(items):
+                if item.id == action_id:
+                    self._push_undo()
+                    items.pop(idx)
+                    return True
+        return False
 
     def get_timeline(
         self, *, keyboard_only: bool = False, search_query: str = ""

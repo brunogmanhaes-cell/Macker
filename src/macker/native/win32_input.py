@@ -24,6 +24,7 @@ from .win32_types import (
     KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE,
+    KEYEVENTF_UNICODE,
     MACKER_EXTRA_INFO,
     MODIFIER_VKS,
     MOUSEEVENTF_ABSOLUTE,
@@ -290,6 +291,68 @@ class Win32InputSimulator:
             self._build_key_input(vk_code, scan_code, extended, is_up=True),
         ]
         self._dispatch_send_batch(batch)
+
+    @staticmethod
+    def _build_unicode_inputs(code_unit: int) -> list[INPUT]:
+        cu = int(code_unit) & 0xFFFF
+        down = INPUT(type=INPUT_KEYBOARD)
+        down.union.ki = KEYBDINPUT(
+            wVk=0,
+            wScan=cu,
+            dwFlags=KEYEVENTF_UNICODE,
+            time=0,
+            dwExtraInfo=MACKER_EXTRA_INFO,
+        )
+        up = INPUT(type=INPUT_KEYBOARD)
+        up.union.ki = KEYBDINPUT(
+            wVk=0,
+            wScan=cu,
+            dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+            time=0,
+            dwExtraInfo=MACKER_EXTRA_INFO,
+        )
+        return [down, up]
+
+    def type_unicode_char(
+        self, char: str, *, use_return_for_newline: bool = True
+    ) -> None:
+        """Digita um caractere Unicode (BMP ou par substituto UTF-16) com MACKER_EXTRA_INFO."""
+        if not char:
+            return
+        if char == "\r" and use_return_for_newline:
+            return
+        if char == "\n" and use_return_for_newline:
+            self.key_tap(0x0D, vk_to_scan_code(0x0D), False)
+            return
+        raw = char.encode("utf-16-le")
+        batch: list[INPUT] = []
+        for idx in range(0, len(raw), 2):
+            code_unit = int.from_bytes(raw[idx : idx + 2], "little")
+            batch.extend(self._build_unicode_inputs(code_unit))
+        self._dispatch_send_batch(batch)
+
+    def type_unicode_text(
+        self, text: str, *, use_return_for_newline: bool = True
+    ) -> None:
+        """Digita uma string Unicode completa via ``KEYEVENTF_UNICODE``."""
+        if not text:
+            return
+        normalized = text.replace("\r\n", "\n") if use_return_for_newline else text
+        for ch in normalized:
+            self.type_unicode_char(ch, use_return_for_newline=use_return_for_newline)
+
+    def mouse_move_relative(self, dx: int, dy: int) -> None:
+        """Envia movimento relativo de mouse (sem ``MOUSEEVENTF_ABSOLUTE``) com MACKER_EXTRA_INFO."""
+        inp = INPUT(type=INPUT_MOUSE)
+        inp.union.mi = MOUSEINPUT(
+            dx=int(dx),
+            dy=int(dy),
+            mouseData=0,
+            dwFlags=MOUSEEVENTF_MOVE,
+            time=0,
+            dwExtraInfo=MACKER_EXTRA_INFO,
+        )
+        self._dispatch_send(inp)
 
     def mouse_move(self, x: int, y: int) -> None:
         nx, ny = self._normalize_virtual_desktop(

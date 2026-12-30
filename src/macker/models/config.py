@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
-from .language import LanguageCode, normalize_language, translate_model_text
 
 from .custom_theme import (
     CustomThemeSpec,
     is_valid_custom_theme_id,
 )
-from .events import CaptureFilters
+from .events import CaptureFilters, CoordMode, VALID_COORD_MODES
 from .key_names import (
     ALT_VKS,
     CTRL_VKS,
@@ -23,6 +22,7 @@ from .key_names import (
     format_static_key_name,
     format_trigger_name,
 )
+from .language import LanguageCode, normalize_language, translate_model_text
 
 _logger = logging.getLogger(__name__)
 
@@ -79,6 +79,13 @@ TargetLostAction = Literal["pause", "stop", "alert"]
 VALID_TARGET_LOST_ACTIONS: tuple[TargetLostAction, ...] = ("pause", "stop", "alert")
 KeyHolderTargetKind = Literal["keyboard", "mouse"]
 VALID_KEY_HOLDER_TARGET_KINDS: tuple[KeyHolderTargetKind, ...] = ("keyboard", "mouse")
+AntiAfkMode = Literal["mouse_jiggle", "key_tap", "scroll"]
+VALID_ANTI_AFK_MODES: tuple[AntiAfkMode, ...] = ("mouse_jiggle", "key_tap", "scroll")
+SleepTimerMode = Literal["off", "duration", "clock_time"]
+VALID_SLEEP_TIMER_MODES: tuple[SleepTimerMode, ...] = ("off", "duration", "clock_time")
+SleepTimerAction = Literal["stop_all", "pause_all"]
+VALID_SLEEP_TIMER_ACTIONS: tuple[SleepTimerAction, ...] = ("stop_all", "pause_all")
+_CLOCK_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 DEFAULT_PROFILE_ID = "default"
 MIN_AUTOCLICKER_INTERVAL_MS = 10
@@ -880,6 +887,9 @@ class AutoClickerConfig:
     burst_pause_ms: int = 250
     key_sequence: list[KeySequenceStep] = field(default_factory=list)
     cursor_lock_enabled: bool = False
+    coord_mode: CoordMode = "absolute"
+    rel_x: int = 0
+    rel_y: int = 0
 
     def __post_init__(self) -> None:
         if self.button not in _VALID_AUTOCLICKER_BUTTONS:
@@ -928,6 +938,10 @@ class AutoClickerConfig:
                         break
         self.key_sequence = cleaned_seq
         self.cursor_lock_enabled = bool(self.cursor_lock_enabled)
+        if self.coord_mode not in VALID_COORD_MODES:
+            self.coord_mode = "absolute"
+        self.rel_x = _safe_int(self.rel_x, 0, -32_768, 32_767)
+        self.rel_y = _safe_int(self.rel_y, 0, -32_768, 32_767)
 
     @property
     def raw_interval_ms(self) -> int:
@@ -994,6 +1008,9 @@ class AutoClickerConfig:
             "burst_pause_ms": self.burst_pause_ms,
             "key_sequence": [step.to_dict() for step in self.key_sequence],
             "cursor_lock_enabled": self.cursor_lock_enabled,
+            "coord_mode": self.coord_mode,
+            "rel_x": self.rel_x,
+            "rel_y": self.rel_y,
         }
 
     @classmethod
@@ -1012,6 +1029,12 @@ class AutoClickerConfig:
                 seq.append(step)
                 if len(seq) >= MAX_KEY_SEQUENCE_STEPS:
                     break
+        raw_coord_mode = data.get("coord_mode", "absolute")
+        coord_mode: CoordMode = (
+            raw_coord_mode
+            if isinstance(raw_coord_mode, str) and raw_coord_mode in VALID_COORD_MODES
+            else "absolute"  # type: ignore[assignment]
+        )
         return cls(
             button=data.get("button", "left"),
             click_type=data.get("click_type", "single"),
@@ -1039,6 +1062,9 @@ class AutoClickerConfig:
             burst_pause_ms=_safe_int(data.get("burst_pause_ms", 250), 250, 0, 60_000),
             key_sequence=seq,
             cursor_lock_enabled=bool(data.get("cursor_lock_enabled", False)),
+            coord_mode=coord_mode,
+            rel_x=_safe_int(data.get("rel_x", 0), 0, -32_768, 32_767),
+            rel_y=_safe_int(data.get("rel_y", 0), 0, -32_768, 32_767),
         )
 
 
@@ -1150,6 +1176,125 @@ class AppProfile:
 
 
 @dataclass
+class AntiAfkConfig:
+    """Configuração do modo Anti-AFK inteligente e discreto."""
+
+    enabled: bool = False
+    mode: AntiAfkMode = "mouse_jiggle"
+    interval_s: int = 60
+    jitter_s: int = 10
+    jiggle_px: int = 2
+    key_vk_code: int = 0x10
+    only_when_target_focused: bool = True
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if self.mode not in VALID_ANTI_AFK_MODES:
+            self.mode = "mouse_jiggle"
+        self.interval_s = _safe_int(self.interval_s, 60, 10, 3600)
+        self.jitter_s = _safe_int(self.jitter_s, 10, 0, 300)
+        self.jiggle_px = _safe_int(self.jiggle_px, 2, 1, 16)
+        self.key_vk_code = _safe_int(self.key_vk_code, 0x10, 1, 0xFF)
+        self.only_when_target_focused = bool(self.only_when_target_focused)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "interval_s": self.interval_s,
+            "jitter_s": self.jitter_s,
+            "jiggle_px": self.jiggle_px,
+            "key_vk_code": self.key_vk_code,
+            "only_when_target_focused": self.only_when_target_focused,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> AntiAfkConfig:
+        if not isinstance(data, dict):
+            return cls()
+        raw_mode = data.get("mode", "mouse_jiggle")
+        mode: AntiAfkMode = (
+            raw_mode
+            if isinstance(raw_mode, str) and raw_mode in VALID_ANTI_AFK_MODES
+            else "mouse_jiggle"  # type: ignore[assignment]
+        )
+        raw_only_focused = data.get("only_when_target_focused", True)
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            mode=mode,
+            interval_s=_safe_int(data.get("interval_s", 60), 60, 10, 3600),
+            jitter_s=_safe_int(data.get("jitter_s", 10), 10, 0, 300),
+            jiggle_px=_safe_int(data.get("jiggle_px", 2), 2, 1, 16),
+            key_vk_code=_safe_int(data.get("key_vk_code", 0x10), 0x10, 1, 0xFF),
+            only_when_target_focused=(
+                True if raw_only_focused is None else bool(raw_only_focused)
+            ),
+        )
+
+
+@dataclass
+class SleepTimerConfig:
+    """Configuração do Sleep Timer e gatilho de inatividade do sistema."""
+
+    mode: SleepTimerMode = "off"
+    duration_min: int = 60
+    stop_at_hhmm: str = "02:00"
+    idle_trigger_enabled: bool = False
+    idle_trigger_s: int = 300
+    action: SleepTimerAction = "stop_all"
+
+    def __post_init__(self) -> None:
+        if self.mode not in VALID_SLEEP_TIMER_MODES:
+            self.mode = "off"
+        self.duration_min = _safe_int(self.duration_min, 60, 1, 1440)
+        raw_hhmm = self.stop_at_hhmm if isinstance(self.stop_at_hhmm, str) else ""
+        cleaned_hhmm = raw_hhmm.strip()
+        self.stop_at_hhmm = (
+            cleaned_hhmm if _CLOCK_HHMM_RE.fullmatch(cleaned_hhmm) else "02:00"
+        )
+        self.idle_trigger_enabled = bool(self.idle_trigger_enabled)
+        self.idle_trigger_s = _safe_int(self.idle_trigger_s, 300, 10, 86_400)
+        if self.action not in VALID_SLEEP_TIMER_ACTIONS:
+            self.action = "stop_all"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "duration_min": self.duration_min,
+            "stop_at_hhmm": self.stop_at_hhmm,
+            "idle_trigger_enabled": self.idle_trigger_enabled,
+            "idle_trigger_s": self.idle_trigger_s,
+            "action": self.action,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> SleepTimerConfig:
+        if not isinstance(data, dict):
+            return cls()
+        raw_mode = data.get("mode", "off")
+        mode: SleepTimerMode = (
+            raw_mode
+            if isinstance(raw_mode, str) and raw_mode in VALID_SLEEP_TIMER_MODES
+            else "off"  # type: ignore[assignment]
+        )
+        raw_action = data.get("action", "stop_all")
+        action: SleepTimerAction = (
+            raw_action
+            if isinstance(raw_action, str) and raw_action in VALID_SLEEP_TIMER_ACTIONS
+            else "stop_all"  # type: ignore[assignment]
+        )
+        raw_hhmm = data.get("stop_at_hhmm", "02:00")
+        return cls(
+            mode=mode,
+            duration_min=_safe_int(data.get("duration_min", 60), 60, 1, 1440),
+            stop_at_hhmm=raw_hhmm if isinstance(raw_hhmm, str) else "02:00",
+            idle_trigger_enabled=bool(data.get("idle_trigger_enabled", False)),
+            idle_trigger_s=_safe_int(data.get("idle_trigger_s", 300), 300, 10, 86_400),
+            action=action,
+        )
+
+
+@dataclass
 class AppConfig:
     """Configurações persistentes da aplicação Macker v2.3."""
 
@@ -1189,6 +1334,12 @@ class AppConfig:
     timeline_snap_ms: int = 10
     key_holder: KeyHolderConfig = field(default_factory=KeyHolderConfig)
     dynamic_hotkeys: list[DynamicHotkeyBinding] = field(default_factory=list)
+    auto_switch_profile_on_focus: bool = False
+    profile_switch_poll_ms: int = 500
+    anti_afk: AntiAfkConfig = field(default_factory=AntiAfkConfig)
+    sleep_timer: SleepTimerConfig = field(default_factory=SleepTimerConfig)
+    start_with_windows: bool = False
+    start_minimized: bool = False
 
     def __post_init__(self) -> None:
         dedup_themes: list[CustomThemeSpec] = []
@@ -1251,6 +1402,16 @@ class AppConfig:
                 seen_dhk_ids.add(key)
                 dedup_dhk.append(entry)
         self.dynamic_hotkeys = dedup_dhk
+        self.auto_switch_profile_on_focus = bool(self.auto_switch_profile_on_focus)
+        self.profile_switch_poll_ms = _safe_int(
+            self.profile_switch_poll_ms, 500, 150, 5000
+        )
+        if not isinstance(self.anti_afk, AntiAfkConfig):
+            self.anti_afk = AntiAfkConfig()
+        if not isinstance(self.sleep_timer, SleepTimerConfig):
+            self.sleep_timer = SleepTimerConfig()
+        self.start_with_windows = bool(self.start_with_windows)
+        self.start_minimized = bool(self.start_minimized)
 
     def ensure_default_profile(self) -> None:
         deduped: list[AppProfile] = []
@@ -1332,6 +1493,12 @@ class AppConfig:
             "timeline_snap_ms": int(self.timeline_snap_ms),
             "key_holder": self.key_holder.to_dict(),
             "dynamic_hotkeys": [d.to_dict() for d in self.dynamic_hotkeys],
+            "auto_switch_profile_on_focus": bool(self.auto_switch_profile_on_focus),
+            "profile_switch_poll_ms": int(self.profile_switch_poll_ms),
+            "anti_afk": self.anti_afk.to_dict(),
+            "sleep_timer": self.sleep_timer.to_dict(),
+            "start_with_windows": bool(self.start_with_windows),
+            "start_minimized": bool(self.start_minimized),
         }
 
     @classmethod
@@ -1506,4 +1673,14 @@ class AppConfig:
             timeline_snap_ms=_safe_int(data.get("timeline_snap_ms", 10), 10, 0, 1000),
             key_holder=key_holder,
             dynamic_hotkeys=dynamic_hotkeys,
+            auto_switch_profile_on_focus=bool(
+                data.get("auto_switch_profile_on_focus", False)
+            ),
+            profile_switch_poll_ms=_safe_int(
+                data.get("profile_switch_poll_ms", 500), 500, 150, 5000
+            ),
+            anti_afk=AntiAfkConfig.from_dict(data.get("anti_afk")),
+            sleep_timer=SleepTimerConfig.from_dict(data.get("sleep_timer")),
+            start_with_windows=bool(data.get("start_with_windows", False)),
+            start_minimized=bool(data.get("start_minimized", False)),
         )
