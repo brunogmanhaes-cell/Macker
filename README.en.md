@@ -22,9 +22,9 @@ Native Windows 10/11 Macro Recorder and Auto Clicker with a visual timeline, sim
 
 ---
 
-**Macker** (`v3.4.3`) is a native desktop **Macro Recorder** and **Auto Clicker** for Windows 10/11 written in Python (`PySide6` + Win32 API via `ctypes`), built for repetitive task automation and farming games with sub-millisecond timing, stuck-key protection, and an adaptive interface.
+**Macker** (`v3.5.0`) is a native desktop **Macro Recorder** and **Auto Clicker** for Windows 10/11 written in Python (`PySide6` + Win32 API via `ctypes`), built for repetitive task automation and farming games with sub-millisecond timing, stuck-key protection, and an adaptive interface.
 
-> **Development transparency:** this project was written **100% with AI** under human architectural direction and rigorous verification — including **dual independent technical audits**, **286+ automated tests (`pytest`)**, static analysis (`ruff` + `mypy`), and continuous integration on GitHub Actions.
+> **Development transparency:** this project was written **100% with AI** under human architectural direction and rigorous verification — including **dual independent technical audits**, **340+ automated tests (`pytest`)**, static analysis (`ruff` + `mypy`), and continuous integration on GitHub Actions.
 
 ## Table of Contents
 
@@ -100,7 +100,7 @@ Real screenshots of the **English (US)** interface (rendered automatically from 
 
 ## Macker vs. Common Recorders
 
-| Technical Criterion | Macker (`v3.4.3`) | Common Recorders |
+| Technical Criterion | Macker (`v3.5.0`) | Common Recorders |
 | :--- | :---: | :---: |
 | True simultaneous keys via Hardware Scan Codes | Yes (physical `KeyDown`/`KeyUp`) | Usually sequential or no scan codes |
 | Editable visual timeline (Gantt / Piano Roll + `Undo`/`Redo`) | Yes (`10 ms` snap and multi-drag) | Rarely, or plain text list only |
@@ -122,13 +122,13 @@ Download the latest release from the [Releases page](https://github.com/brunogma
 winget install Macker.Macker
 ```
 
-### 1. Native Installer (Recommended) — `Macker-Setup-v3.4.3-win64.exe` (+ `.sha256`)
+### 1. Native Installer (Recommended) — `Macker-Setup-v3.5.0-win64.exe` (+ `.sha256`)
 
 - Installs per-user without requiring Administrator rights (`%LOCALAPPDATA%\Programs\Macker`), with an optional wizard toggle for all-users installation (`C:\Program Files\Macker`).
 - Fast startup (internal `--onedir` layout), Start Menu/Desktop shortcuts, `.macker` double-click association, and an *"Open with Macker"* context menu entry for `.json` (without overriding your default editor).
 - **Macro storage (Installed Mode):** `%APPDATA%\Macker\macros\` (accessible via the *"Open folder"* button in the **Macro** and **Settings** tabs), preserved across updates, UAC elevation, and uninstalls.
 
-### 2. Portable Version — `Macker-Portable-v3.4.3-win64.zip` (+ `.sha256`)
+### 2. Portable Version — `Macker-Portable-v3.5.0-win64.zip` (+ `.sha256`)
 
 - No installation required. Extract anywhere (including USB drives) and run `Macker.exe`.
 - With `portable.flag` present, your macros (`macros\`), settings, and logs (`data\`) stay 100% self-contained inside the portable directory.
@@ -138,7 +138,7 @@ winget install Macker.Macker
 Download the installer (or portable ZIP) and its matching `.sha256` file into the same folder, then run:
 
 ```powershell
-$file = "Macker-Setup-v3.4.3-win64.exe"
+$file = "Macker-Setup-v3.5.0-win64.exe"
 $expected = (Get-Content "$file.sha256").Split()[0].ToLower()
 $actual = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
 if ($actual -eq $expected) { "SHA-256 OK: $actual" } else { throw "HASH MISMATCH: $actual != $expected" }
@@ -183,10 +183,10 @@ python -m venv .venv
 # Full release: Inno Setup Installer + Portable ZIP (+ .sha256)
 .\build_exe.ps1 -ReleaseAll
 
-# Installer only (dist\Macker-Setup-v3.4.3-win64.exe)
+# Installer only (dist\Macker-Setup-v3.5.0-win64.exe)
 .\build_exe.ps1 -Installer
 
-# Self-contained Portable ZIP only (dist\Macker-Portable-v3.4.3-win64.zip)
+# Self-contained Portable ZIP only (dist\Macker-Portable-v3.5.0-win64.zip)
 .\build_exe.ps1 -Portable
 
 # Fast local build at app\Macker.exe preserving app\macros\

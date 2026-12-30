@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+import uuid
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QHideEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QHideEvent, QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -30,6 +32,7 @@ from macker.core.app_paths import get_runtime_summary
 from macker.core.hotkey_validator import (
     SLOT_LABEL_KEYS,
     get_slot_label,
+    validate_dynamic_hotkey_binding,
     validate_hotkey_binding,
 )
 from macker.core.hotkeys import GlobalHotkeyManager
@@ -38,12 +41,21 @@ from macker.models import (
     DEFAULT_PROFILE_ID,
     AppConfig,
     AppProfile,
+    DynamicHotkeyBinding,
+    DynamicHotkeyTargetKind,
     HotkeyBinding,
     HotkeyConfig,
+    HotkeyTriggerKind,
+    TargetLostAction,
     TargetWindowConfig,
     ThemeMode,
 )
-from macker.models.config import TargetMode
+from macker.models.config import (
+    DEFAULT_DOUBLE_TAP_WINDOW_MS,
+    DEFAULT_TARGET_LOST_TIMEOUT_S,
+    VALID_TARGET_LOST_ACTIONS,
+    TargetMode,
+)
 from macker.native.win32_types import is_modifier_vk, is_running_as_admin
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.stable_combo import StableComboBox
@@ -77,7 +89,7 @@ class _HotkeyCaptureButton(QPushButton):
         self.setObjectName("hotkeyBtn")
         self.setCheckable(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(160)
+        self.setMinimumWidth(140)
         self.setMaximumWidth(280)
         self.clicked.connect(self._on_clicked)
         self._hook_binding_ready.connect(self._apply_captured_binding)
@@ -116,7 +128,7 @@ class _HotkeyCaptureButton(QPushButton):
         self.setChecked(active)
 
         if active:
-            self.setText("Pressione combinação...")
+            self.setText(tr("settings.hotkey_capturing"))
             if self._use_hook_capture and self._hotkey_manager is not None:
                 self._capture_session_id = self._hotkey_manager.start_binding_capture(
                     lambda b: self._hook_binding_ready.emit(b)
@@ -194,6 +206,48 @@ class _HotkeyCaptureButton(QPushButton):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._capturing and not self._use_hook_capture:
+            delta_y = int(event.angleDelta().y())
+            if delta_y == 0:
+                event.accept()
+                return
+            trigger_kind: HotkeyTriggerKind = (
+                "wheel_up" if delta_y > 0 else "wheel_down"
+            )
+            mods = event.modifiers()
+            binding = HotkeyBinding(
+                vk_code=0,
+                ctrl=bool(mods & Qt.KeyboardModifier.ControlModifier),
+                shift=bool(mods & Qt.KeyboardModifier.ShiftModifier),
+                alt=bool(mods & Qt.KeyboardModifier.AltModifier),
+                trigger_kind=trigger_kind,
+            )
+            self.releaseKeyboard()
+            self._apply_captured_binding(binding)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+@dataclass
+class _DynamicHotkeyRow:
+    """Referências dos widgets de uma linha de atalho dinâmico."""
+
+    row_id: str
+    container: QFrame
+    enabled_cb: QCheckBox
+    kind_combo: StableComboBox
+    ref_combo: StableComboBox
+    capture_btn: _HotkeyCaptureButton
+    double_tap_cb: QCheckBox
+    double_tap_ms_spin: QSpinBox
+    swallow_cb: QCheckBox
+    clear_btn: QPushButton
+    remove_btn: QPushButton
+    conflict_lbl: QLabel
+    label: str = ""
 
 
 class ProfileEditDialog(QDialog):
@@ -312,6 +366,11 @@ class SettingsTab(QWidget):
     """Configurações responsivas: Aparência, Perfis, Modo PiP, Atalhos Compostos e Sistema."""
 
     hotkeys_changed = Signal(HotkeyConfig)
+    dynamic_hotkeys_changed = Signal(object)  # list[DynamicHotkeyBinding]
+    target_lost_settings_changed = Signal(str, int)  # action, timeout_s
+    reinstall_hooks_requested = Signal()
+    panic_flush_requested = Signal()
+    export_diagnostics_requested = Signal()
     theme_changed = Signal(str)
     theme_editor_requested = Signal()
     language_changed = Signal(str)
@@ -341,8 +400,14 @@ class SettingsTab(QWidget):
         super().__init__(parent)
         self._theme: ThemeName = theme
         self._hotkeys = HotkeyConfig()
+        self._hotkey_manager = hotkey_manager
+        self._use_hook_capture = bool(use_hook_capture and hotkey_manager is not None)
         self._on_capture_state_changed = on_capture_state_changed
         self._busy = False
+        self._dyn_macros: list[str] = []
+        self._dyn_presets: list[str] = []
+        self._dyn_slots: list[tuple[str, str]] = []
+        self._dynamic_hk_rows: list[_DynamicHotkeyRow] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -482,6 +547,7 @@ class SettingsTab(QWidget):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self._rows: list[tuple[str, _HotkeyCaptureButton, QPushButton]] = []
+        self._hk_opts: dict[str, tuple[QCheckBox, QSpinBox, QCheckBox]] = {}
         self._slot_labels: dict[str, QLabel] = {}
         self._conflict_labels: dict[str, QLabel] = {}
         for field_name in SLOT_LABEL_KEYS:
@@ -514,14 +580,50 @@ class SettingsTab(QWidget):
                 lambda _=False, fname=field_name, bt=btn: self._clear_single(fname, bt)
             )
 
+            dt_cb = QCheckBox(tr("settings.hotkey_double_tap"))
+            dt_cb.setToolTip(tr("settings.hotkey_double_tap_tooltip"))
+            dt_spin = QSpinBox()
+            dt_spin.setRange(100, 1000)
+            dt_spin.setSingleStep(50)
+            dt_spin.setValue(DEFAULT_DOUBLE_TAP_WINDOW_MS)
+            dt_spin.setSuffix(" ms")
+            dt_spin.setFixedWidth(74)
+            dt_spin.setToolTip(tr("settings.hotkey_double_tap_ms_tooltip"))
+            dt_spin.setEnabled(False)
+
+            sw_cb = QCheckBox(tr("settings.hotkey_swallow"))
+            if field_name == "emergency_stop":
+                sw_cb.setChecked(False)
+                sw_cb.setEnabled(False)
+                sw_cb.setToolTip(tr("settings.hotkey_swallow_emergency_tooltip"))
+            else:
+                sw_cb.setToolTip(tr("settings.hotkey_swallow_tooltip"))
+
+            dt_cb.toggled.connect(
+                lambda _checked, fname=field_name: self._on_hotkey_opt_changed(fname)
+            )
+            dt_spin.valueChanged.connect(
+                lambda _val, fname=field_name: self._on_hotkey_opt_changed(fname)
+            )
+            sw_cb.toggled.connect(
+                lambda _checked, fname=field_name: self._on_hotkey_opt_changed(fname)
+            )
+            self._hk_opts[field_name] = (dt_cb, dt_spin, sw_cb)
+
             cell_lay = QVBoxLayout()
             cell_lay.setContentsMargins(0, 0, 0, 0)
-            cell_lay.setSpacing(2)
+            cell_lay.setSpacing(3)
             row_box = QHBoxLayout()
             row_box.setSpacing(6)
             row_box.addWidget(btn, 1)
             row_box.addWidget(clear_btn)
             cell_lay.addLayout(row_box)
+
+            opts_host = FlowContainer(margin=0, h_spacing=8, v_spacing=4)
+            opts_host.addWidget(dt_cb)
+            opts_host.addWidget(dt_spin)
+            opts_host.addWidget(sw_cb)
+            cell_lay.addWidget(opts_host)
 
             conflict_lbl = QLabel("")
             conflict_lbl.setWordWrap(True)
@@ -535,6 +637,35 @@ class SettingsTab(QWidget):
 
         hk_layout.addLayout(form)
         root.addWidget(hk_card)
+
+        # --- 2a. Card Atalhos Dinâmicos ---
+        dyn_card = QFrame()
+        dyn_card.setObjectName("card")
+        dyn_layout = QVBoxLayout(dyn_card)
+        dyn_layout.setContentsMargins(14, 12, 14, 12)
+        dyn_layout.setSpacing(8)
+
+        dyn_header = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._dyn_hk_title = QLabel(tr("settings.card_dynamic_hotkeys"))
+        self._dyn_hk_title.setObjectName("sectionTitle")
+        self._add_dyn_hk_btn = QPushButton(tr("settings.dyn_hk_add"))
+        self._add_dyn_hk_btn.setObjectName("ghostBtn")
+        self._add_dyn_hk_btn.clicked.connect(self._on_add_dynamic_hotkey)
+        dyn_header.addWidget(self._dyn_hk_title)
+        dyn_header.addWidget(self._add_dyn_hk_btn)
+        dyn_layout.addWidget(dyn_header)
+
+        self._dyn_empty_lbl = QLabel(tr("settings.dyn_hk_empty"))
+        self._dyn_empty_lbl.setObjectName("mutedLabel")
+        self._dyn_empty_lbl.setWordWrap(True)
+        dyn_layout.addWidget(self._dyn_empty_lbl)
+
+        self._dyn_rows_layout = QVBoxLayout()
+        self._dyn_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._dyn_rows_layout.setSpacing(6)
+        dyn_layout.addLayout(self._dyn_rows_layout)
+
+        root.addWidget(dyn_card)
 
         # --- 2b. Card Perfis por Jogo / Aplicativo ---
         prof_card = QFrame()
@@ -665,6 +796,36 @@ class SettingsTab(QWidget):
         guard_host.addWidget(self._user_move_threshold_spin)
         sys_layout.addWidget(guard_host)
 
+        target_lost_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
+        self._target_lost_lbl = QLabel(tr("settings.target_lost_label"))
+        self._target_lost_lbl.setObjectName("mutedLabel")
+        self._target_lost_action_combo = StableComboBox()
+        self._target_lost_action_combo.setToolTip(tr("settings.target_lost_tooltip"))
+        self._target_lost_action_combo.addItem(tr("settings.target_lost_pause"), "pause")
+        self._target_lost_action_combo.addItem(tr("settings.target_lost_stop"), "stop")
+        self._target_lost_action_combo.addItem(tr("settings.target_lost_alert"), "alert")
+        self._target_lost_timeout_lbl = QLabel(tr("settings.target_lost_timeout_label"))
+        self._target_lost_timeout_lbl.setObjectName("mutedLabel")
+        self._target_lost_timeout_spin = QSpinBox()
+        self._target_lost_timeout_spin.setRange(0, 300)
+        self._target_lost_timeout_spin.setValue(DEFAULT_TARGET_LOST_TIMEOUT_S)
+        self._target_lost_timeout_spin.setSuffix(" s")
+        self._target_lost_timeout_spin.setSpecialValueText(
+            tr("settings.target_lost_no_timeout")
+        )
+        self._target_lost_timeout_spin.setToolTip(tr("settings.target_lost_tooltip"))
+        self._target_lost_action_combo.currentIndexChanged.connect(
+            self._on_target_lost_changed
+        )
+        self._target_lost_timeout_spin.valueChanged.connect(
+            self._on_target_lost_changed
+        )
+        target_lost_host.addWidget(self._target_lost_lbl)
+        target_lost_host.addWidget(self._target_lost_action_combo)
+        target_lost_host.addWidget(self._target_lost_timeout_lbl)
+        target_lost_host.addWidget(self._target_lost_timeout_spin)
+        sys_layout.addWidget(target_lost_host)
+
         uac_host = FlowContainer(margin=0, h_spacing=10, v_spacing=6)
         self._is_admin = is_running_as_admin()
         self._uac_lbl = QLabel(tr("settings.privilege_label"))
@@ -725,6 +886,62 @@ class SettingsTab(QWidget):
         sys_layout.addWidget(upd_host)
 
         root.addWidget(sys_card)
+
+        # --- 4. Card Diagnóstico e Integridade ---
+        diag_card = QFrame()
+        diag_card.setObjectName("card")
+        diag_layout = QVBoxLayout(diag_card)
+        diag_layout.setContentsMargins(14, 12, 14, 12)
+        diag_layout.setSpacing(10)
+
+        self._diag_title = QLabel(tr("settings.card_diagnostics"))
+        self._diag_title.setObjectName("sectionTitle")
+        diag_layout.addWidget(self._diag_title)
+
+        diag_status_host = FlowContainer(margin=0, h_spacing=14, v_spacing=6)
+        hook_box = QWidget()
+        hb_lay = QHBoxLayout(hook_box)
+        hb_lay.setContentsMargins(0, 0, 0, 0)
+        hb_lay.setSpacing(6)
+        self._diag_hook_title_lbl = QLabel(tr("settings.diag_hook_label"))
+        self._diag_hook_title_lbl.setObjectName("mutedLabel")
+        self._diag_hook_val_lbl = QLabel(tr("settings.diag_hook_unknown"))
+        hb_lay.addWidget(self._diag_hook_title_lbl)
+        hb_lay.addWidget(self._diag_hook_val_lbl)
+
+        uipi_box = QWidget()
+        ub_lay = QHBoxLayout(uipi_box)
+        ub_lay.setContentsMargins(0, 0, 0, 0)
+        ub_lay.setSpacing(6)
+        self._diag_uipi_title_lbl = QLabel(tr("settings.diag_uipi_label"))
+        self._diag_uipi_title_lbl.setObjectName("mutedLabel")
+        self._diag_uipi_val_lbl = QLabel(tr("settings.diag_uipi_default"))
+        ub_lay.addWidget(self._diag_uipi_title_lbl)
+        ub_lay.addWidget(self._diag_uipi_val_lbl)
+
+        diag_status_host.addWidget(hook_box)
+        diag_status_host.addWidget(uipi_box)
+        diag_layout.addWidget(diag_status_host)
+
+        diag_actions_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
+        self._reinstall_hooks_btn = QPushButton(tr("settings.diag_reinstall_hooks"))
+        self._reinstall_hooks_btn.setObjectName("ghostBtn")
+        self._reinstall_hooks_btn.clicked.connect(self.reinstall_hooks_requested.emit)
+
+        self._panic_flush_btn = QPushButton(tr("settings.diag_panic_flush"))
+        self._panic_flush_btn.setObjectName("ghostBtn")
+        self._panic_flush_btn.clicked.connect(self.panic_flush_requested.emit)
+
+        self._export_diag_btn = QPushButton(tr("settings.diag_export_zip"))
+        self._export_diag_btn.setObjectName("ghostBtn")
+        self._export_diag_btn.clicked.connect(self.export_diagnostics_requested.emit)
+
+        diag_actions_host.addWidget(self._reinstall_hooks_btn)
+        diag_actions_host.addWidget(self._panic_flush_btn)
+        diag_actions_host.addWidget(self._export_diag_btn)
+        diag_layout.addWidget(diag_actions_host)
+
+        root.addWidget(diag_card)
         root.addStretch(1)
 
         self.apply_theme(theme)
@@ -734,6 +951,13 @@ class SettingsTab(QWidget):
         t = get_tokens(theme)
         for _fname, _btn, clear_btn in self._rows:
             clear_btn.setIcon(make_icon("clear", t["text_muted"], 13))
+        for row in self._dynamic_hk_rows:
+            row.container.setStyleSheet(
+                f"QFrame#dynHotkeyRow {{ border: 1px solid {t['border']}; border-radius: 6px; }}"
+            )
+            row.clear_btn.setIcon(make_icon("clear", t["text_muted"], 13))
+            row.remove_btn.setIcon(make_icon("trash", t["danger"], 13))
+        self._refresh_all_conflict_labels()
 
     def reload_themes(self, selected_theme_id: str) -> None:
         self._theme_combo.blockSignals(True)
@@ -747,8 +971,9 @@ class SettingsTab(QWidget):
     def load_from_config(self, config: AppConfig) -> None:
         self._hotkeys = HotkeyConfig.from_dict(config.hotkeys.to_dict())
         for fname, btn, _ in self._rows:
-            btn.set_binding(getattr(self._hotkeys, fname))
-        self._refresh_all_conflict_labels()
+            binding = getattr(self._hotkeys, fname)
+            btn.set_binding(binding)
+            self._sync_hk_opts_from_binding(fname, binding)
 
         widgets = (
             self._theme_combo,
@@ -797,6 +1022,12 @@ class SettingsTab(QWidget):
 
         for w in widgets:
             w.blockSignals(False)
+        self.set_target_lost_config(
+            config.target_window.on_target_lost_action,
+            config.target_window.target_lost_timeout_s,
+        )
+        self.set_dynamic_hotkeys(config.dynamic_hotkeys)
+        self._refresh_all_conflict_labels()
         self.set_profiles(config.profiles, config.active_profile_id)
 
     def _current_profile_id(self) -> str:
@@ -856,6 +1087,428 @@ class SettingsTab(QWidget):
         self._update_status_lbl.setText(text)
         self._check_updates_btn.setEnabled(not busy)
 
+    def set_target_lost_config(self, action: str, timeout_s: int) -> None:
+        norm_action: TargetLostAction = (
+            action if action in VALID_TARGET_LOST_ACTIONS else "pause"  # type: ignore[assignment]
+        )
+        clamped_timeout = max(0, min(300, int(timeout_s)))
+        self._target_lost_action_combo.blockSignals(True)
+        self._target_lost_timeout_spin.blockSignals(True)
+        idx = self._target_lost_action_combo.findData(norm_action)
+        self._target_lost_action_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._target_lost_timeout_spin.setValue(clamped_timeout)
+        self._target_lost_timeout_spin.setEnabled(
+            not self._busy and norm_action == "pause"
+        )
+        self._target_lost_action_combo.blockSignals(False)
+        self._target_lost_timeout_spin.blockSignals(False)
+
+    def set_diagnostics_status(self, *, hook_text: str, uipi_text: str) -> None:
+        self._diag_hook_val_lbl.setText(hook_text)
+        self._diag_uipi_val_lbl.setText(uipi_text)
+
+    def set_dynamic_hotkey_targets(
+        self,
+        *,
+        macros: list[str],
+        presets: list[str],
+        slots: list[tuple[str, str]],
+    ) -> None:
+        self._dyn_macros = list(macros)
+        self._dyn_presets = list(presets)
+        self._dyn_slots = list(slots)
+        for row in self._dynamic_hk_rows:
+            cur_kind = self._get_row_target_kind(row)
+            cur_ref = self._get_row_target_ref(row)
+            self._populate_ref_combo(row, cur_kind, cur_ref)
+
+    def set_dynamic_hotkeys(self, bindings: list[DynamicHotkeyBinding]) -> None:
+        self._clear_dynamic_rows_widgets()
+        for entry in bindings:
+            row = self._create_dynamic_row(
+                row_id=entry.id,
+                enabled=entry.enabled,
+                target_kind=entry.target_kind,
+                target_ref=entry.target_ref,
+                binding=HotkeyBinding.from_dict(entry.binding.to_dict()),
+                label=entry.label,
+            )
+            self._dynamic_hk_rows.append(row)
+            self._dyn_rows_layout.addWidget(row.container)
+        self._update_dynamic_empty_state()
+        self.apply_theme(self._theme)
+        self.set_operations_busy(self._busy)
+
+    def get_dynamic_hotkeys(self) -> list[DynamicHotkeyBinding]:
+        result: list[DynamicHotkeyBinding] = []
+        for row in self._dynamic_hk_rows:
+            binding = self._build_dynamic_row_binding(row)
+            target_ref = self._get_row_target_ref(row)
+            if binding is None or not target_ref:
+                continue
+            try:
+                result.append(
+                    DynamicHotkeyBinding(
+                        id=row.row_id,
+                        target_kind=self._get_row_target_kind(row),
+                        target_ref=target_ref,
+                        binding=binding,
+                        enabled=row.enabled_cb.isChecked(),
+                        label=row.label,
+                    )
+                )
+            except ValueError:
+                continue
+        return result
+
+    def _on_target_lost_changed(self) -> None:
+        raw_action = str(self._target_lost_action_combo.currentData() or "pause")
+        action: TargetLostAction = (
+            raw_action if raw_action in VALID_TARGET_LOST_ACTIONS else "pause"  # type: ignore[assignment]
+        )
+        timeout_s = max(0, min(300, int(self._target_lost_timeout_spin.value())))
+        self._target_lost_timeout_spin.setEnabled(
+            not self._busy and action == "pause"
+        )
+        self.target_lost_settings_changed.emit(action, timeout_s)
+
+    def _all_capture_buttons(self) -> list[_HotkeyCaptureButton]:
+        buttons = [btn for _fname, btn, _ in self._rows]
+        buttons.extend(row.capture_btn for row in self._dynamic_hk_rows)
+        return buttons
+
+    def _sync_hk_opts_from_binding(
+        self, field_name: str, binding: HotkeyBinding | None
+    ) -> None:
+        dt_cb, dt_spin, sw_cb = self._hk_opts[field_name]
+        for w in (dt_cb, dt_spin, sw_cb):
+            w.blockSignals(True)
+        if binding is None:
+            dt_cb.setChecked(False)
+            dt_spin.setValue(DEFAULT_DOUBLE_TAP_WINDOW_MS)
+            sw_cb.setChecked(False)
+        else:
+            dt_cb.setChecked(bool(binding.double_tap))
+            dt_spin.setValue(int(binding.double_tap_window_ms))
+            sw_cb.setChecked(False if field_name == "emergency_stop" else bool(binding.swallow))
+        dt_spin.setEnabled(not self._busy and dt_cb.isChecked())
+        sw_cb.setEnabled(not self._busy and field_name != "emergency_stop")
+        for w in (dt_cb, dt_spin, sw_cb):
+            w.blockSignals(False)
+
+    def _apply_opts_to_binding(
+        self, field_name: str, binding: HotkeyBinding
+    ) -> HotkeyBinding:
+        dt_cb, dt_spin, sw_cb = self._hk_opts[field_name]
+        swallow = False if field_name == "emergency_stop" else sw_cb.isChecked()
+        return HotkeyBinding(
+            vk_code=0 if binding.is_wheel_trigger else binding.vk_code,
+            ctrl=binding.ctrl,
+            shift=binding.shift,
+            alt=binding.alt,
+            trigger_kind=binding.trigger_kind,
+            double_tap=dt_cb.isChecked(),
+            double_tap_window_ms=int(dt_spin.value()),
+            swallow=swallow,
+        )
+
+    def _on_hotkey_opt_changed(self, field_name: str) -> None:
+        dt_cb, dt_spin, _sw_cb = self._hk_opts[field_name]
+        dt_spin.setEnabled(not self._busy and dt_cb.isChecked())
+        current = getattr(self._hotkeys, field_name)
+        if current is None:
+            return
+        updated = self._apply_opts_to_binding(field_name, current)
+        setattr(self._hotkeys, field_name, updated)
+        for row_name, row_btn, _ in self._rows:
+            if row_name == field_name:
+                row_btn.set_binding(updated)
+                break
+        self._refresh_all_conflict_labels()
+        self.hotkeys_changed.emit(HotkeyConfig.from_dict(self._hotkeys.to_dict()))
+
+    def _clear_dynamic_rows_widgets(self) -> None:
+        for row in self._dynamic_hk_rows:
+            if row.capture_btn._capturing or row.capture_btn.isChecked():
+                row.capture_btn._set_capturing(False)
+            self._dyn_rows_layout.removeWidget(row.container)
+            row.container.deleteLater()
+        self._dynamic_hk_rows.clear()
+
+    def _update_dynamic_empty_state(self) -> None:
+        self._dyn_empty_lbl.setVisible(len(self._dynamic_hk_rows) == 0)
+
+    def _get_row_target_kind(self, row: _DynamicHotkeyRow) -> DynamicHotkeyTargetKind:
+        raw = str(row.kind_combo.currentData() or "macro")
+        if raw in ("macro", "autoclicker_preset", "keyholder_slot"):
+            return raw  # type: ignore[return-value]
+        return "macro"
+
+    def _get_row_target_ref(self, row: _DynamicHotkeyRow) -> str:
+        idx = row.ref_combo.currentIndex()
+        text = row.ref_combo.currentText().strip()
+        if idx >= 0 and row.ref_combo.itemText(idx) == text:
+            data = row.ref_combo.itemData(idx)
+            if isinstance(data, str) and data.strip():
+                return data.strip()
+        return text
+
+    def _populate_ref_combo(
+        self,
+        row: _DynamicHotkeyRow,
+        target_kind: DynamicHotkeyTargetKind,
+        current_ref: str,
+    ) -> None:
+        combo = row.ref_combo
+        combo.blockSignals(True)
+        combo.clear()
+        if target_kind == "macro":
+            for name in self._dyn_macros:
+                combo.addItem(name, name)
+        elif target_kind == "autoclicker_preset":
+            for name in self._dyn_presets:
+                combo.addItem(name, name)
+        else:
+            for slot_id, slot_label in self._dyn_slots:
+                display = slot_label.strip() or slot_id
+                combo.addItem(display, slot_id)
+
+        matched_idx = combo.findData(current_ref) if current_ref else -1
+        if matched_idx >= 0:
+            combo.setCurrentIndex(matched_idx)
+        else:
+            combo.setCurrentText(current_ref)
+        line_edit = combo.lineEdit()
+        if line_edit is not None:
+            line_edit.setPlaceholderText(tr("settings.dyn_hk_target_placeholder"))
+        combo.blockSignals(False)
+
+    def _build_dynamic_row_binding(
+        self, row: _DynamicHotkeyRow
+    ) -> HotkeyBinding | None:
+        raw = row.capture_btn.binding
+        if raw is None:
+            return None
+        return HotkeyBinding(
+            vk_code=0 if raw.is_wheel_trigger else raw.vk_code,
+            ctrl=raw.ctrl,
+            shift=raw.shift,
+            alt=raw.alt,
+            trigger_kind=raw.trigger_kind,
+            double_tap=row.double_tap_cb.isChecked(),
+            double_tap_window_ms=int(row.double_tap_ms_spin.value()),
+            swallow=row.swallow_cb.isChecked(),
+        )
+
+    def _create_dynamic_row(
+        self,
+        *,
+        row_id: str,
+        enabled: bool,
+        target_kind: DynamicHotkeyTargetKind,
+        target_ref: str,
+        binding: HotkeyBinding | None,
+        label: str = "",
+    ) -> _DynamicHotkeyRow:
+        container = QFrame()
+        container.setObjectName("dynHotkeyRow")
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(8, 6, 8, 6)
+        outer.setSpacing(4)
+
+        top_host = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
+        enabled_cb = QCheckBox()
+        enabled_cb.setChecked(bool(enabled))
+        enabled_cb.setToolTip(tr("settings.dyn_hk_enabled_tooltip"))
+
+        kind_combo = StableComboBox()
+        kind_combo.addItem(tr("settings.dyn_hk_kind_macro"), "macro")
+        kind_combo.addItem(tr("settings.dyn_hk_kind_preset"), "autoclicker_preset")
+        kind_combo.addItem(tr("settings.dyn_hk_kind_slot"), "keyholder_slot")
+        k_idx = kind_combo.findData(target_kind)
+        kind_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
+        kind_combo.setMinimumWidth(110)
+
+        ref_combo = StableComboBox()
+        ref_combo.setEditable(True)
+        ref_combo.setMinimumWidth(120)
+        ref_combo.setMaximumWidth(220)
+        ref_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+
+        top_host.addWidget(enabled_cb)
+        top_host.addWidget(kind_combo)
+        top_host.addWidget(ref_combo)
+        outer.addWidget(top_host)
+
+        ctrl_host = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
+        capture_btn = _HotkeyCaptureButton(
+            binding,
+            hotkey_manager=self._hotkey_manager,
+            use_hook_capture=self._use_hook_capture,
+            on_before_start_capture=self.cancel_active_captures,
+        )
+        capture_btn.setToolTip(tr("settings.hotkey_tooltip"))
+        capture_btn.setMinimumWidth(125)
+        capture_btn.setMaximumWidth(210)
+
+        dt_cb = QCheckBox(tr("settings.hotkey_double_tap"))
+        dt_cb.setToolTip(tr("settings.hotkey_double_tap_tooltip"))
+        dt_cb.setChecked(bool(binding.double_tap) if binding is not None else False)
+
+        dt_spin = QSpinBox()
+        dt_spin.setRange(100, 1000)
+        dt_spin.setSingleStep(50)
+        dt_spin.setValue(
+            int(binding.double_tap_window_ms)
+            if binding is not None
+            else DEFAULT_DOUBLE_TAP_WINDOW_MS
+        )
+        dt_spin.setSuffix(" ms")
+        dt_spin.setFixedWidth(74)
+        dt_spin.setToolTip(tr("settings.hotkey_double_tap_ms_tooltip"))
+        dt_spin.setEnabled(dt_cb.isChecked())
+
+        sw_cb = QCheckBox(tr("settings.hotkey_swallow"))
+        sw_cb.setToolTip(tr("settings.hotkey_swallow_tooltip"))
+        sw_cb.setChecked(bool(binding.swallow) if binding is not None else False)
+
+        t = get_tokens(self._theme)
+        clear_btn = QPushButton()
+        clear_btn.setObjectName("iconToolBtn")
+        clear_btn.setIconSize(QSize(13, 13))
+        clear_btn.setFixedWidth(28)
+        clear_btn.setIcon(make_icon("clear", t["text_muted"], 13))
+        clear_btn.setToolTip(tr("settings.hotkey_clear_tooltip"))
+
+        remove_btn = QPushButton()
+        remove_btn.setObjectName("iconToolBtn")
+        remove_btn.setIconSize(QSize(13, 13))
+        remove_btn.setFixedWidth(28)
+        remove_btn.setIcon(make_icon("trash", t["danger"], 13))
+        remove_btn.setToolTip(tr("settings.dyn_hk_remove_tooltip"))
+
+        ctrl_host.addWidget(capture_btn)
+        ctrl_host.addWidget(dt_cb)
+        ctrl_host.addWidget(dt_spin)
+        ctrl_host.addWidget(sw_cb)
+        ctrl_host.addWidget(clear_btn)
+        ctrl_host.addWidget(remove_btn)
+        outer.addWidget(ctrl_host)
+
+        conflict_lbl = QLabel("")
+        conflict_lbl.setWordWrap(True)
+        conflict_lbl.setStyleSheet("font-size: 11px;")
+        conflict_lbl.setVisible(False)
+        outer.addWidget(conflict_lbl)
+
+        row = _DynamicHotkeyRow(
+            row_id=row_id,
+            container=container,
+            enabled_cb=enabled_cb,
+            kind_combo=kind_combo,
+            ref_combo=ref_combo,
+            capture_btn=capture_btn,
+            double_tap_cb=dt_cb,
+            double_tap_ms_spin=dt_spin,
+            swallow_cb=sw_cb,
+            clear_btn=clear_btn,
+            remove_btn=remove_btn,
+            conflict_lbl=conflict_lbl,
+            label=label,
+        )
+        self._populate_ref_combo(row, target_kind, target_ref)
+
+        enabled_cb.toggled.connect(lambda _c, r=row: self._on_dynamic_row_changed(r))
+        kind_combo.currentIndexChanged.connect(
+            lambda _i, r=row: self._on_dynamic_kind_changed(r)
+        )
+        ref_combo.currentTextChanged.connect(
+            lambda _t, r=row: self._on_dynamic_row_changed(r)
+        )
+        dt_cb.toggled.connect(lambda _c, r=row: self._on_dynamic_opt_changed(r))
+        dt_spin.valueChanged.connect(lambda _v, r=row: self._on_dynamic_opt_changed(r))
+        sw_cb.toggled.connect(lambda _c, r=row: self._on_dynamic_opt_changed(r))
+        capture_btn.binding_captured.connect(
+            lambda b, r=row: self._on_dynamic_binding_captured(r, b)
+        )
+        capture_btn.capture_toggled.connect(
+            lambda active, bt=capture_btn: self._on_btn_capture_toggled(bt, active)
+        )
+        clear_btn.clicked.connect(lambda _=False, r=row: self._clear_dynamic_row(r))
+        remove_btn.clicked.connect(lambda _=False, r=row: self._remove_dynamic_row(r))
+        return row
+
+    def _on_add_dynamic_hotkey(self) -> None:
+        default_ref = self._dyn_macros[0] if self._dyn_macros else ""
+        row = self._create_dynamic_row(
+            row_id=f"dhk_{uuid.uuid4().hex[:8]}",
+            enabled=True,
+            target_kind="macro",
+            target_ref=default_ref,
+            binding=None,
+        )
+        self._dynamic_hk_rows.append(row)
+        self._dyn_rows_layout.addWidget(row.container)
+        self._update_dynamic_empty_state()
+        self.apply_theme(self._theme)
+        self.set_operations_busy(self._busy)
+
+    def _on_dynamic_kind_changed(self, row: _DynamicHotkeyRow) -> None:
+        kind = self._get_row_target_kind(row)
+        self._populate_ref_combo(row, kind, "")
+        self._refresh_all_conflict_labels()
+        self.dynamic_hotkeys_changed.emit(self.get_dynamic_hotkeys())
+
+    def _on_dynamic_opt_changed(self, row: _DynamicHotkeyRow) -> None:
+        row.double_tap_ms_spin.setEnabled(
+            not self._busy and row.double_tap_cb.isChecked()
+        )
+        updated = self._build_dynamic_row_binding(row)
+        if updated is not None:
+            row.capture_btn.set_binding(updated)
+        self._refresh_all_conflict_labels()
+        self.dynamic_hotkeys_changed.emit(self.get_dynamic_hotkeys())
+
+    def _on_dynamic_binding_captured(
+        self, row: _DynamicHotkeyRow, binding: HotkeyBinding
+    ) -> None:
+        merged = HotkeyBinding(
+            vk_code=0 if binding.is_wheel_trigger else binding.vk_code,
+            ctrl=binding.ctrl,
+            shift=binding.shift,
+            alt=binding.alt,
+            trigger_kind=binding.trigger_kind,
+            double_tap=row.double_tap_cb.isChecked(),
+            double_tap_window_ms=int(row.double_tap_ms_spin.value()),
+            swallow=row.swallow_cb.isChecked(),
+        )
+        row.capture_btn.set_binding(merged)
+        self._refresh_all_conflict_labels()
+        self.dynamic_hotkeys_changed.emit(self.get_dynamic_hotkeys())
+
+    def _on_dynamic_row_changed(self, row: _DynamicHotkeyRow) -> None:
+        _ = row
+        self._refresh_all_conflict_labels()
+        self.dynamic_hotkeys_changed.emit(self.get_dynamic_hotkeys())
+
+    def _clear_dynamic_row(self, row: _DynamicHotkeyRow) -> None:
+        row.capture_btn.set_binding(None)
+        self._refresh_all_conflict_labels()
+        self.dynamic_hotkeys_changed.emit(self.get_dynamic_hotkeys())
+
+    def _remove_dynamic_row(self, row: _DynamicHotkeyRow) -> None:
+        if row.capture_btn._capturing or row.capture_btn.isChecked():
+            row.capture_btn._set_capturing(False)
+        if row in self._dynamic_hk_rows:
+            self._dynamic_hk_rows.remove(row)
+        self._dyn_rows_layout.removeWidget(row.container)
+        row.container.deleteLater()
+        self._update_dynamic_empty_state()
+        self._refresh_all_conflict_labels()
+        self.dynamic_hotkeys_changed.emit(self.get_dynamic_hotkeys())
+
     def _on_user_guard_toggled(self, checked: bool) -> None:
         self._user_input_action_combo.setEnabled(bool(checked))
         self._user_move_threshold_spin.setEnabled(bool(checked))
@@ -876,7 +1529,7 @@ class SettingsTab(QWidget):
         self.options_changed.emit()
 
     def is_capturing(self) -> bool:
-        return any(btn._capturing for _fname, btn, _ in self._rows)
+        return any(btn._capturing for btn in self._all_capture_buttons())
 
     def retranslate_ui(self) -> None:
         self._look_title.setText(tr("settings.card_appearance"))
@@ -885,11 +1538,38 @@ class SettingsTab(QWidget):
         self._language_lbl.setText(tr("settings.language_label"))
         self._pip_opacity_title_lbl.setText(tr("settings.pip_opacity_label"))
         self._hk_title.setText(tr("settings.card_hotkeys"))
+        self._dyn_hk_title.setText(tr("settings.card_dynamic_hotkeys"))
+        self._add_dyn_hk_btn.setText(tr("settings.dyn_hk_add"))
+        self._dyn_empty_lbl.setText(tr("settings.dyn_hk_empty"))
         self._sys_title.setText(tr("settings.card_system"))
         self._countdown_lbl.setText(tr("settings.countdown_label"))
         self._user_move_threshold_spin.setToolTip(
             tr("settings.user_threshold_tooltip")
         )
+        self._target_lost_lbl.setText(tr("settings.target_lost_label"))
+        self._target_lost_timeout_lbl.setText(tr("settings.target_lost_timeout_label"))
+        self._target_lost_action_combo.setToolTip(tr("settings.target_lost_tooltip"))
+        self._target_lost_timeout_spin.setToolTip(tr("settings.target_lost_tooltip"))
+        self._target_lost_timeout_spin.setSpecialValueText(
+            tr("settings.target_lost_no_timeout")
+        )
+        cur_tl = self._target_lost_action_combo.currentData()
+        self._target_lost_action_combo.blockSignals(True)
+        self._target_lost_action_combo.clear()
+        self._target_lost_action_combo.addItem(tr("settings.target_lost_pause"), "pause")
+        self._target_lost_action_combo.addItem(tr("settings.target_lost_stop"), "stop")
+        self._target_lost_action_combo.addItem(tr("settings.target_lost_alert"), "alert")
+        tl_idx = self._target_lost_action_combo.findData(cur_tl)
+        self._target_lost_action_combo.setCurrentIndex(tl_idx if tl_idx >= 0 else 0)
+        self._target_lost_action_combo.blockSignals(False)
+
+        self._diag_title.setText(tr("settings.card_diagnostics"))
+        self._diag_hook_title_lbl.setText(tr("settings.diag_hook_label"))
+        self._diag_uipi_title_lbl.setText(tr("settings.diag_uipi_label"))
+        self._reinstall_hooks_btn.setText(tr("settings.diag_reinstall_hooks"))
+        self._panic_flush_btn.setText(tr("settings.diag_panic_flush"))
+        self._export_diag_btn.setText(tr("settings.diag_export_zip"))
+
         self._uac_lbl.setText(tr("settings.privilege_label"))
         self._uac_val_lbl.setText(
             tr("settings.privilege_admin")
@@ -903,6 +1583,38 @@ class SettingsTab(QWidget):
         self._macros_title_lbl.setText(tr("settings.macros_label"))
         for fname, lbl in self._slot_labels.items():
             lbl.setText(get_slot_label(fname))
+        for fname, (dt_cb, dt_spin, sw_cb) in self._hk_opts.items():
+            dt_cb.setText(tr("settings.hotkey_double_tap"))
+            dt_cb.setToolTip(tr("settings.hotkey_double_tap_tooltip"))
+            dt_spin.setToolTip(tr("settings.hotkey_double_tap_ms_tooltip"))
+            sw_cb.setText(tr("settings.hotkey_swallow"))
+            sw_cb.setToolTip(
+                tr("settings.hotkey_swallow_emergency_tooltip")
+                if fname == "emergency_stop"
+                else tr("settings.hotkey_swallow_tooltip")
+            )
+        for row in self._dynamic_hk_rows:
+            row.enabled_cb.setToolTip(tr("settings.dyn_hk_enabled_tooltip"))
+            cur_kind = self._get_row_target_kind(row)
+            row.kind_combo.blockSignals(True)
+            row.kind_combo.clear()
+            row.kind_combo.addItem(tr("settings.dyn_hk_kind_macro"), "macro")
+            row.kind_combo.addItem(tr("settings.dyn_hk_kind_preset"), "autoclicker_preset")
+            row.kind_combo.addItem(tr("settings.dyn_hk_kind_slot"), "keyholder_slot")
+            k_idx = row.kind_combo.findData(cur_kind)
+            row.kind_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
+            row.kind_combo.blockSignals(False)
+            line_edit = row.ref_combo.lineEdit()
+            if line_edit is not None:
+                line_edit.setPlaceholderText(tr("settings.dyn_hk_target_placeholder"))
+            row.capture_btn.retranslate_ui()
+            row.double_tap_cb.setText(tr("settings.hotkey_double_tap"))
+            row.double_tap_cb.setToolTip(tr("settings.hotkey_double_tap_tooltip"))
+            row.double_tap_ms_spin.setToolTip(tr("settings.hotkey_double_tap_ms_tooltip"))
+            row.swallow_cb.setText(tr("settings.hotkey_swallow"))
+            row.swallow_cb.setToolTip(tr("settings.hotkey_swallow_tooltip"))
+            row.clear_btn.setToolTip(tr("settings.hotkey_clear_tooltip"))
+            row.remove_btn.setToolTip(tr("settings.dyn_hk_remove_tooltip"))
         self._refresh_all_conflict_labels()
         self._cb_pip_fade.setText(tr("settings.pip_auto_fade"))
         self._cb_pip_fade.setToolTip(tr("settings.pip_auto_fade_tooltip"))
@@ -958,7 +1670,7 @@ class SettingsTab(QWidget):
             clear_btn.setToolTip(tr("settings.hotkey_clear_tooltip"))
 
     def cancel_active_captures(self) -> None:
-        for _fname, btn, _ in self._rows:
+        for btn in self._all_capture_buttons():
             if btn._capturing or btn.isChecked():
                 btn._set_capturing(False)
 
@@ -967,9 +1679,32 @@ class SettingsTab(QWidget):
         if self._busy:
             self.cancel_active_captures()
         self._clear_all_btn.setEnabled(not self._busy)
-        for _fname, btn, clear_btn in self._rows:
+        for fname, btn, clear_btn in self._rows:
             btn.setEnabled(not self._busy)
             clear_btn.setEnabled(not self._busy)
+            dt_cb, dt_spin, sw_cb = self._hk_opts[fname]
+            dt_cb.setEnabled(not self._busy)
+            dt_spin.setEnabled(not self._busy and dt_cb.isChecked())
+            sw_cb.setEnabled(not self._busy and fname != "emergency_stop")
+        self._add_dyn_hk_btn.setEnabled(not self._busy)
+        for row in self._dynamic_hk_rows:
+            row.enabled_cb.setEnabled(not self._busy)
+            row.kind_combo.setEnabled(not self._busy)
+            row.ref_combo.setEnabled(not self._busy)
+            row.capture_btn.setEnabled(not self._busy)
+            row.double_tap_cb.setEnabled(not self._busy)
+            row.double_tap_ms_spin.setEnabled(
+                not self._busy and row.double_tap_cb.isChecked()
+            )
+            row.swallow_cb.setEnabled(not self._busy)
+            row.clear_btn.setEnabled(not self._busy)
+            row.remove_btn.setEnabled(not self._busy)
+        tl_action = str(self._target_lost_action_combo.currentData() or "pause")
+        self._target_lost_action_combo.setEnabled(not self._busy)
+        self._target_lost_timeout_spin.setEnabled(
+            not self._busy and tl_action == "pause"
+        )
+        self._reinstall_hooks_btn.setEnabled(not self._busy)
         self._sync_profile_action_buttons(self._current_profile_id())
 
     def hideEvent(self, event: QHideEvent) -> None:
@@ -979,23 +1714,21 @@ class SettingsTab(QWidget):
     def _on_btn_capture_toggled(
         self, source_btn: _HotkeyCaptureButton, active: bool
     ) -> None:
+        all_btns = self._all_capture_buttons()
         if active:
-            for _fname, btn, _ in self._rows:
+            for btn in all_btns:
                 if btn is not source_btn and btn.isChecked():
                     btn._set_capturing(False)
             if self._on_capture_state_changed is not None:
                 self._on_capture_state_changed(True)
         else:
-            still_capturing = any(btn._capturing for _fname, btn, _ in self._rows)
+            still_capturing = any(btn._capturing for btn in all_btns)
             if not still_capturing and self._on_capture_state_changed is not None:
                 self._on_capture_state_changed(False)
 
-    def _set_conflict_label(
-        self, field_name: str, severity: str, message: str
+    def _apply_validation_style(
+        self, lbl: QLabel, severity: str, message: str
     ) -> None:
-        lbl = self._conflict_labels.get(field_name)
-        if lbl is None:
-            return
         if not message or severity == "ok":
             lbl.setText("")
             lbl.setVisible(False)
@@ -1006,11 +1739,61 @@ class SettingsTab(QWidget):
         lbl.setText(message)
         lbl.setVisible(True)
 
+    def _set_conflict_label(
+        self, field_name: str, severity: str, message: str
+    ) -> None:
+        lbl = self._conflict_labels.get(field_name)
+        if lbl is None:
+            return
+        self._apply_validation_style(lbl, severity, message)
+
     def _refresh_all_conflict_labels(self) -> None:
+        dyn_bindings = self.get_dynamic_hotkeys()
         for fname, _btn, _clear in self._rows:
             binding = getattr(self._hotkeys, fname)
-            result = validate_hotkey_binding(fname, binding, self._hotkeys)
+            result = validate_hotkey_binding(
+                fname, binding, self._hotkeys, dynamic_bindings=dyn_bindings
+            )
             self._set_conflict_label(fname, result.severity, result.message)
+
+        for row in self._dynamic_hk_rows:
+            if not row.enabled_cb.isChecked():
+                self._apply_validation_style(row.conflict_lbl, "ok", "")
+                continue
+            binding = self._build_dynamic_row_binding(row)
+            if binding is None:
+                self._apply_validation_style(row.conflict_lbl, "ok", "")
+                continue
+            ref = self._get_row_target_ref(row)
+            if not ref:
+                res = validate_hotkey_binding(
+                    f"dynamic:{row.row_id}",
+                    binding,
+                    self._hotkeys,
+                    dynamic_bindings=dyn_bindings,
+                    ignore_dynamic_id=row.row_id,
+                )
+                if res.severity == "ok":
+                    self._apply_validation_style(
+                        row.conflict_lbl,
+                        "warning",
+                        tr("settings.dyn_hk_missing_target"),
+                    )
+                else:
+                    self._apply_validation_style(
+                        row.conflict_lbl, res.severity, res.message
+                    )
+                continue
+            item = DynamicHotkeyBinding(
+                id=row.row_id,
+                target_kind=self._get_row_target_kind(row),
+                target_ref=ref,
+                binding=binding,
+                enabled=True,
+                label=row.label,
+            )
+            res = validate_dynamic_hotkey_binding(item, self._hotkeys, dyn_bindings)
+            self._apply_validation_style(row.conflict_lbl, res.severity, res.message)
 
     def _on_binding_captured(
         self,
@@ -1018,7 +1801,11 @@ class SettingsTab(QWidget):
         button: _HotkeyCaptureButton,
         binding: HotkeyBinding,
     ) -> None:
-        result = validate_hotkey_binding(field_name, binding, self._hotkeys)
+        effective = self._apply_opts_to_binding(field_name, binding)
+        dyn_bindings = self.get_dynamic_hotkeys()
+        result = validate_hotkey_binding(
+            field_name, effective, self._hotkeys, dynamic_bindings=dyn_bindings
+        )
         if result.severity == "error":
             button.set_binding(getattr(self._hotkeys, field_name))
             self._set_conflict_label(field_name, "error", result.message)
@@ -1027,12 +1814,20 @@ class SettingsTab(QWidget):
 
         if result.severity == "duplicate" and result.conflicting_slot is not None:
             other_name = result.conflicting_slot
+            if other_name not in SLOT_LABEL_KEYS:
+                button.set_binding(getattr(self._hotkeys, field_name))
+                self._set_conflict_label(field_name, "duplicate", result.message)
+                self.status_hint.emit(result.message)
+                return
             other_label = get_slot_label(other_name)
             ans = QMessageBox.question(
                 self,
-                "Atalho já em uso",
-                f"O atalho {binding.format_label()} já está definido em '{other_label}'.\n\n"
-                "Deseja substituir e mover o atalho para este slot?",
+                tr("settings.hotkey_duplicate_title"),
+                tr(
+                    "settings.hotkey_duplicate_body",
+                    hotkey=effective.format_label(),
+                    slot=other_label,
+                ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1040,7 +1835,11 @@ class SettingsTab(QWidget):
                 button.set_binding(getattr(self._hotkeys, field_name))
                 self._refresh_all_conflict_labels()
                 self.status_hint.emit(
-                    f"Atalho {binding.format_label()} mantido em '{other_label}'."
+                    tr(
+                        "settings.hotkey_kept_hint",
+                        hotkey=effective.format_label(),
+                        slot=other_label,
+                    )
                 )
                 return
 
@@ -1048,32 +1847,41 @@ class SettingsTab(QWidget):
             for row_name, row_btn, _ in self._rows:
                 if row_name == other_name:
                     row_btn.set_binding(None)
+                    self._sync_hk_opts_from_binding(other_name, None)
                     break
 
-        setattr(self._hotkeys, field_name, binding)
-        button.set_binding(binding)
+        setattr(self._hotkeys, field_name, effective)
+        button.set_binding(effective)
         self._refresh_all_conflict_labels()
         self.hotkeys_changed.emit(HotkeyConfig.from_dict(self._hotkeys.to_dict()))
         if result.severity == "warning":
             self.status_hint.emit(
-                f"Atalho definido com aviso: {binding.format_label()} — {result.message}"
+                tr(
+                    "settings.hotkey_set_warning_hint",
+                    hotkey=effective.format_label(),
+                    message=result.message,
+                )
             )
         else:
-            self.status_hint.emit(f"Atalho definido: {binding.format_label()}")
+            self.status_hint.emit(
+                tr("settings.hotkey_set_hint", hotkey=effective.format_label())
+            )
 
     def _clear_single(
         self, field_name: str, button: _HotkeyCaptureButton
     ) -> None:
         setattr(self._hotkeys, field_name, None)
         button.set_binding(None)
+        self._sync_hk_opts_from_binding(field_name, None)
         self._refresh_all_conflict_labels()
         self.hotkeys_changed.emit(HotkeyConfig.from_dict(self._hotkeys.to_dict()))
-        self.status_hint.emit("Atalho removido.")
+        self.status_hint.emit(tr("settings.hotkey_removed_hint"))
 
     def _clear_all_hotkeys(self) -> None:
         self._hotkeys = HotkeyConfig()
-        for _fname, btn, _ in self._rows:
+        for fname, btn, _ in self._rows:
             btn.set_binding(None)
+            self._sync_hk_opts_from_binding(fname, None)
         self._refresh_all_conflict_labels()
         self.hotkeys_changed.emit(HotkeyConfig())
-        self.status_hint.emit("Todos os atalhos foram limpos.")
+        self.status_hint.emit(tr("settings.hotkey_all_cleared_hint"))

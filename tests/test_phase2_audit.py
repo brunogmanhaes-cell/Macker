@@ -109,7 +109,7 @@ def test_hook_manager_xbutton_validation_keyup_during_capture_and_injected_filte
     monkeypatch.setattr(wh.user32, "CallNextHookEx", lambda *a: 0)
 
     mgr_default = Win32HookManager()
-    mgr_default._mouse_cfg = (True, False, 0.010)
+    mgr_default._mouse_cfg = (True, False, False, 0.010)
     kb_mack = KBDLLHOOKSTRUCT(vkCode=0x41, scanCode=30, flags=LLKHF_INJECTED, dwExtraInfo=MACKER_EXTRA_INFO)
     kb_ext = KBDLLHOOKSTRUCT(vkCode=0x42, scanCode=48, flags=LLKHF_INJECTED, dwExtraInfo=0)
     mgr_default._keyboard_callback(0, WM_KEYDOWN, ctypes.addressof(kb_mack))
@@ -160,7 +160,7 @@ def test_hook_manager_start_fails_cleanly_when_setwindowshook_returns_null_and_m
         mgr.stop()
 
     mgr.configure_mouse_capture(buttons=True, movement=True, throttle_ms=25)
-    assert mgr._mouse_cfg == (True, True, 0.025)
+    assert mgr._mouse_cfg == (True, True, False, 0.025)
 
 
 def test_input_simulator_logs_blocked_sendinput_validates_xy_pair_and_expires_desktop_cache(

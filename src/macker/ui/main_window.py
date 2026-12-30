@@ -59,6 +59,8 @@ from macker.core import (
     AutoClickerService,
     ClickerState,
     GlobalHotkeyManager,
+    KeyHolderService,
+    KeyHolderState,
     LibraryMacroEntry,
     MacroEditorService,
     MacroPlayerService,
@@ -67,10 +69,12 @@ from macker.core import (
     UpdateCheckResult,
     UpdateService,
     UserInputGuard,
+    create_diagnostic_bundle,
     create_library_category,
     delete_library_macro,
     duplicate_library_macro,
     ensure_macros_dir,
+    get_default_log_path,
     list_library_categories,
     list_library_macros,
     load_config,
@@ -104,20 +108,29 @@ from macker.models import (
     AppProfile,
     AutoClickerConfig,
     CustomThemeSpec,
+    DynamicHotkeyBinding,
     HotkeyConfig,
     HumanizationConfig,
+    KeyHolderConfig,
     MacroDocument,
     PipMode,
+    TargetLostAction,
     TargetWindowConfig,
 )
 from macker.native import (
+    CursorLockManager,
+    TargetWindowStatus,
     Win32HookManager,
     Win32InputSimulator,
     WindowInfo,
     apply_titlebar_theme,
     focus_target_window,
+    get_foreground_window_info,
+    inspect_target_window_status,
     is_running_as_admin,
+    is_vk_physically_down,
     list_visible_windows,
+    panic_unstick_all,
     restart_as_admin,
 )
 from macker.ui.autoclicker_tab import AutoClickerTab
@@ -127,6 +140,7 @@ from macker.ui.command_palette import (
     CommandRegistry,
 )
 from macker.ui.flow_layout import FlowContainer
+from macker.ui.keyholder_tab import KeyHolderTab
 from macker.ui.live_hud import LiveHudOverlay
 from macker.ui.macro_tab import MacroTab
 from macker.ui.mini_pip_window import MiniPipWindow
@@ -173,13 +187,19 @@ class _SignalBridge(QObject):
     autoclicker_hold_stop_requested = Signal()
     play_hold_start_requested = Signal()
     play_hold_stop_requested = Signal()
+    dynamic_hotkey_triggered = Signal(object)
+    dynamic_hotkey_hold_started = Signal(object)
+    dynamic_hotkey_hold_stopped = Signal(object)
+    keyholder_state_changed = Signal(str)
+    keyholder_snapshot_changed = Signal(object)
+    target_lost_occurred = Signal(str, str)
     hook_error_occurred = Signal(str)
 
 
 class MainWindow(QMainWindow):
     """Janela principal responsiva do Macker v2.1 com Modo PiP contextual."""
 
-    PAGE_TITLES = ("Macro", "Auto Clicker", "Configurações")
+    PAGE_TITLES = ("Macro", "Auto Clicker", "Key Holder", "Configurações")
     _RAIL_COMPACT_BREAKPOINT = 960
 
     def __init__(
@@ -256,10 +276,38 @@ class MainWindow(QMainWindow):
             on_state_changed=self._bridge.player_state_changed.emit,
             on_app_mouse_move=self._user_input_guard.notify_app_mouse_move,
         )
+        safe_real_input = (
+            self._enable_hooks
+            and QApplication.platformName().lower() != "offscreen"
+        )
+        self._cursor_lock = CursorLockManager(
+            clip_fn=(None if safe_real_input else (lambda _rect: True)),
+            unclip_fn=(None if safe_real_input else (lambda: None)),
+            hook_move_suppress_fn=(
+                self._set_cursor_lock_move_suppress if safe_real_input else None
+            ),
+        )
         self._autoclicker = AutoClickerService(
             input_backend=self._input_simulator,
             on_state_changed=self._bridge.autoclicker_state_changed.emit,
             on_app_mouse_move=self._user_input_guard.notify_app_mouse_move,
+            cursor_lock=self._cursor_lock,
+            target_status_checker=(
+                self._inspect_target_status if self._enable_hooks else None
+            ),
+            on_target_lost=self._bridge.target_lost_occurred.emit,
+        )
+        self._keyholder = KeyHolderService(
+            self._input_simulator,
+            config=self._config.key_holder,
+            target_window=self._config.target_window,
+            key_state_fn=(is_vk_physically_down if self._enable_hooks else None),
+            target_status_checker=(
+                self._inspect_target_status if self._enable_hooks else None
+            ),
+            on_state_changed=self._bridge.keyholder_state_changed.emit,
+            on_snapshot_changed=self._bridge.keyholder_snapshot_changed.emit,
+            on_target_lost=self._bridge.target_lost_occurred.emit,
         )
         self._hotkeys = GlobalHotkeyManager(
             hook_manager=self._hook_manager,
@@ -275,7 +323,14 @@ class MainWindow(QMainWindow):
             on_autoclicker_hold_stop=self._bridge.autoclicker_hold_stop_requested.emit,
             on_play_hold_start=self._bridge.play_hold_start_requested.emit,
             on_play_hold_stop=self._bridge.play_hold_stop_requested.emit,
+            on_dynamic_trigger=self._bridge.dynamic_hotkey_triggered.emit,
+            on_dynamic_hold_start=self._bridge.dynamic_hotkey_hold_started.emit,
+            on_dynamic_hold_stop=self._bridge.dynamic_hotkey_hold_stopped.emit,
         )
+        self._hotkeys.set_dynamic_bindings(self._config.dynamic_hotkeys)
+        self._active_dyn_macro_id: str | None = None
+        self._active_dyn_preset_id: str | None = None
+        self._active_dyn_slot_holds: dict[str, str] = {}
 
         # Timers (debounce de config, polling leve, pulso REC e contagem regressiva)
         self._save_timer = QTimer(self)
@@ -301,6 +356,10 @@ class MainWindow(QMainWindow):
         self._macros_watch_debounce.setSingleShot(True)
         self._macros_watch_debounce.setInterval(150)
         self._macros_watch_debounce.timeout.connect(self._on_macros_watcher_debounced)
+
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(5000)
+        self._watchdog_timer.timeout.connect(self._on_watchdog_tick)
 
         # Overlays e PiP contextual
         self._hud = LiveHudOverlay(theme=self._theme)
@@ -341,6 +400,10 @@ class MainWindow(QMainWindow):
                 self._hook_manager.last_error
                 or "Falha ao iniciar hooks globais Win32."
             )
+        if self._enable_hooks:
+            self._watchdog_timer.start()
+        self._refresh_diagnostics_panel()
+        self._refresh_dynamic_hotkey_targets()
 
         if (
             self._enable_hooks
@@ -349,11 +412,36 @@ class MainWindow(QMainWindow):
         ):
             QTimer.singleShot(1500, lambda: self._start_update_check(manual=False))
 
+    def _inspect_target_status(self, target: TargetWindowConfig) -> TargetWindowStatus:
+        return inspect_target_window_status(target, get_foreground_window_info())
+
+    def _is_real_input_allowed(self) -> bool:
+        return (
+            self._enable_hooks
+            and QApplication.platformName().lower() != "offscreen"
+        )
+
+    def _set_cursor_lock_move_suppress(self, suppress: bool) -> None:
+        if not self._enable_hooks:
+            return
+        try:
+            snap = self._hook_manager._swallow_snapshot
+            self._hook_manager.set_swallow_rules(
+                snap[0],
+                snap[1],
+                wheel_up_mods=snap[2],
+                wheel_down_mods=snap[3],
+                suppress_physical_mouse_move=bool(suppress),
+            )
+        except Exception as exc:
+            _logger.debug("Falha ao ajustar suppress_physical_mouse_move: %s", exc)
+
     def _is_any_operation_active(self) -> bool:
         return (
             self._recorder.is_recording
             or self._player.is_playing
             or self._autoclicker.is_running
+            or self._keyholder.is_running
             or self._countdown_kind is not None
             or self._picker_overlay.isVisible()
         )
@@ -380,8 +468,9 @@ class MainWindow(QMainWindow):
             or (self._countdown_kind is not None)
         )
         clicker_busy = self._autoclicker.is_running
+        keyholder_busy = self._keyholder.is_running
         picker_busy = self._picker_overlay.isVisible()
-        any_busy = macro_busy or clicker_busy or picker_busy
+        any_busy = macro_busy or clicker_busy or picker_busy or keyholder_busy
 
         self._macro_tab.set_runtime_state(
             recording=self._recorder.is_recording,
@@ -394,6 +483,7 @@ class MainWindow(QMainWindow):
             self._autoclicker.state,
             other_busy=(macro_busy or picker_busy),
         )
+        self._keyholder_tab.set_operations_busy(picker_busy)
         self._settings_tab.set_operations_busy(any_busy)
         if hasattr(self, "_profile_combo"):
             self._profile_combo.setEnabled(not any_busy)
@@ -416,6 +506,9 @@ class MainWindow(QMainWindow):
             self._player.stop(wait=True)
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=True)
+        if self._keyholder.is_running:
+            self._keyholder.stop_all(wait=True)
+        self._cursor_lock.unlock()
         self._hud.hide()
         self._set_status_pill("PRONTO", "idle")
         self._sync_busy_states()
@@ -461,9 +554,10 @@ class MainWindow(QMainWindow):
         self._nav_buttons: list[QPushButton] = []
         for idx, (label, icon_name) in enumerate(
             (
-                ("Macro", "macro"),
-                ("Auto Clicker", "clicker"),
-                ("Configurações", "settings"),
+                (tr("nav.macro"), "macro"),
+                (tr("nav.autoclicker"), "clicker"),
+                (tr("nav.keyholder"), "keyholder"),
+                (tr("nav.settings"), "settings"),
             )
         ):
             btn = QPushButton(f"  {label}")
@@ -602,6 +696,12 @@ class MainWindow(QMainWindow):
             use_hook_capture=self._enable_hooks,
             on_key_capture_state_changed=self._on_capture_pause_hotkeys,
         )
+        self._keyholder_tab = KeyHolderTab(
+            theme=self._theme,
+            hotkey_manager=self._hotkeys,
+            use_hook_capture=self._enable_hooks,
+            on_key_capture_state_changed=self._on_capture_pause_hotkeys,
+        )
         self._settings_tab = SettingsTab(
             hotkey_manager=self._hotkeys,
             use_hook_capture=self._enable_hooks,
@@ -611,6 +711,7 @@ class MainWindow(QMainWindow):
 
         self._stack.addWidget(self._macro_tab)
         self._stack.addWidget(self._clicker_tab)
+        self._stack.addWidget(self._keyholder_tab)
         self._stack.addWidget(self._settings_tab)
         content_layout.addWidget(self._stack, 1)
 
@@ -655,6 +756,18 @@ class MainWindow(QMainWindow):
         self._bridge.autoclicker_hold_stop_requested.connect(self._on_autoclicker_hold_stop)
         self._bridge.play_hold_start_requested.connect(self._on_play_hold_start)
         self._bridge.play_hold_stop_requested.connect(self._on_play_hold_stop)
+        self._bridge.dynamic_hotkey_triggered.connect(self._on_dynamic_hotkey_triggered)
+        self._bridge.dynamic_hotkey_hold_started.connect(
+            self._on_dynamic_hotkey_hold_start
+        )
+        self._bridge.dynamic_hotkey_hold_stopped.connect(
+            self._on_dynamic_hotkey_hold_stop
+        )
+        self._bridge.keyholder_state_changed.connect(self._on_keyholder_state_changed)
+        self._bridge.keyholder_snapshot_changed.connect(
+            self._on_keyholder_snapshot_changed
+        )
+        self._bridge.target_lost_occurred.connect(self._on_target_lost_occurred)
         self._bridge.hook_error_occurred.connect(self._on_hook_error)
 
         # MacroTab
@@ -697,8 +810,30 @@ class MainWindow(QMainWindow):
         self._clicker_tab.config_changed.connect(self._on_clicker_config_changed)
         self._clicker_tab.presets_changed.connect(self._on_clicker_presets_changed)
 
+        # KeyHolderTab
+        self._keyholder_tab.config_changed.connect(self._on_keyholder_config_changed)
+        self._keyholder_tab.slot_toggle_requested.connect(
+            self._on_keyholder_slot_toggle
+        )
+        self._keyholder_tab.slot_active_requested.connect(
+            self._on_keyholder_slot_active
+        )
+        self._keyholder_tab.start_all_requested.connect(self._on_keyholder_start_all)
+        self._keyholder_tab.stop_all_requested.connect(self._on_keyholder_stop_all)
+
         # SettingsTab
         self._settings_tab.hotkeys_changed.connect(self._on_hotkeys_changed)
+        self._settings_tab.dynamic_hotkeys_changed.connect(
+            self._on_dynamic_hotkeys_changed
+        )
+        self._settings_tab.target_lost_settings_changed.connect(
+            self._on_target_lost_settings_changed
+        )
+        self._settings_tab.reinstall_hooks_requested.connect(self._on_reinstall_hooks)
+        self._settings_tab.panic_flush_requested.connect(self._on_panic_flush)
+        self._settings_tab.export_diagnostics_requested.connect(
+            self._on_export_diagnostics
+        )
         self._settings_tab.theme_changed.connect(self._on_theme_changed)
         self._settings_tab.theme_editor_requested.connect(self.open_theme_editor)
         self._settings_tab.language_changed.connect(self._on_language_changed)
@@ -734,6 +869,9 @@ class MainWindow(QMainWindow):
         self._pip.library_macro_selected.connect(self._on_load_from_library)
         self._pip.clicker_toggle_requested.connect(
             lambda: self._toggle_autoclicker(from_pip=True)
+        )
+        self._pip.keyholder_toggle_all_requested.connect(
+            self._on_keyholder_toggle_all
         )
         self._pip.preset_selected.connect(self._on_pip_preset_selected)
         self._pip.profile_selected.connect(self._on_profile_selected)
@@ -771,12 +909,15 @@ class MainWindow(QMainWindow):
     def _switch_page(self, index: int) -> None:
         self._settings_tab.cancel_active_captures()
         self._clicker_tab.cancel_key_capture()
+        self._keyholder_tab.cancel_active_captures()
         self._stack.setCurrentIndex(index)
         self._page_heading.setText(self.PAGE_TITLES[index])
         if index == 0:
             self._config.pip_last_mode = "macro"
         elif index == 1:
             self._config.pip_last_mode = "autoclicker"
+        elif index == 2:
+            self._config.pip_last_mode = "keyholder"
 
         for i, btn in enumerate(self._nav_buttons):
             btn.setProperty("active", "true" if i == index else "false")
@@ -799,11 +940,14 @@ class MainWindow(QMainWindow):
             return "macro"
         if idx == 1:
             return "autoclicker"
+        if idx == 2:
+            return "keyholder"
         return self._config.pip_last_mode
 
     def enter_pip_mode(self, mode: PipMode | None = None) -> None:
         self._settings_tab.cancel_active_captures()
         self._clicker_tab.cancel_key_capture()
+        self._keyholder_tab.cancel_active_captures()
         chosen: PipMode = mode or self._resolve_pip_mode_for_current_tab()
         self._config.pip_last_mode = chosen
         self._pip.set_mode(chosen)
@@ -825,12 +969,19 @@ class MainWindow(QMainWindow):
             self._switch_page(0)
         elif mode == "autoclicker":
             self._switch_page(1)
+        elif mode == "keyholder":
+            self._switch_page(2)
         self.showNormal()
         self.activateWindow()
         self.raise_()
 
     def _on_pip_mode_switched(self, mode: str) -> None:
-        self._config.pip_last_mode = "autoclicker" if mode == "autoclicker" else "macro"
+        if mode == "autoclicker":
+            self._config.pip_last_mode = "autoclicker"
+        elif mode == "keyholder":
+            self._config.pip_last_mode = "keyholder"
+        else:
+            self._config.pip_last_mode = "macro"
         self._sync_pip_view()
         self._schedule_config_save()
 
@@ -883,6 +1034,13 @@ class MainWindow(QMainWindow):
             target_label=target_lbl,
             any_busy=any_busy,
         )
+        kh_snap = self._keyholder.get_snapshot()
+        kh_active = sum(1 for item in kh_snap.values() if item.active)
+        self._pip.update_keyholder_view(
+            active_count=kh_active,
+            total_slots=len(self._config.key_holder.slots),
+            state=self._keyholder.state,
+        )
         self._pip.set_profiles(
             self._config.profiles,
             self._config.active_profile_id,
@@ -927,6 +1085,7 @@ class MainWindow(QMainWindow):
         self._update_nav_icons()
         self._macro_tab.apply_theme(theme)
         self._clicker_tab.apply_theme(theme)
+        self._keyholder_tab.apply_theme(theme)
         self._settings_tab.apply_theme(theme)
         self._pip.apply_theme(theme)
         self._hud.apply_theme(theme)
@@ -952,6 +1111,10 @@ class MainWindow(QMainWindow):
             self._config.autoclicker.activation_mode
         )
         self._clicker_tab._refresh_hold_warning()
+
+        self._keyholder_tab.set_config(self._config.key_holder)
+        self._keyholder_tab.set_snapshot(self._keyholder.get_snapshot())
+        self._keyholder_tab.set_overall_state(self._keyholder.state)
 
         self._settings_tab.load_from_config(self._config)
         self._pin_btn.blockSignals(True)
@@ -1036,6 +1199,7 @@ class MainWindow(QMainWindow):
 
     def _on_clicker_presets_changed(self) -> None:
         self._config.autoclicker_presets = self._clicker_tab.get_presets()
+        self._refresh_dynamic_hotkey_targets()
         self._schedule_config_save()
         self._sync_pip_view()
         self.statusBar().showMessage("Presets do Auto Clicker atualizados.", 3000)
@@ -1183,6 +1347,7 @@ class MainWindow(QMainWindow):
         self._macro_tab.set_library_entries(
             self._library_entries, current_path=cur_path
         )
+        self._refresh_dynamic_hotkey_targets()
         self._sync_pip_view()
 
     def _on_toggle_favorite_macro(self, path_str: str, favorite: bool) -> None:
@@ -1522,6 +1687,10 @@ class MainWindow(QMainWindow):
         self._target_combo.setToolTip(self._target_combo.currentText())
         if isinstance(data, TargetWindowConfig):
             self._config.target_window = TargetWindowConfig.from_dict(data.to_dict())
+            self._keyholder.update_config(
+                self._config.key_holder,
+                target_window=self._config.target_window,
+            )
             self._schedule_config_save()
             self._sync_pip_view()
 
@@ -2161,6 +2330,11 @@ class MainWindow(QMainWindow):
     def _emergency_stop_all(self) -> None:
         self._user_input_guard.disarm()
         self._hotkeys.reset_hold_states()
+        self._active_dyn_macro_id = None
+        self._active_dyn_preset_id = None
+        self._active_dyn_slot_holds.clear()
+        held_vks, held_buttons = self._keyholder.get_held_vks_and_buttons()
+        self._cursor_lock.unlock()
         if self._picker_overlay.isVisible():
             self._picker_overlay._finish_close()
             self._hotkeys.resume()
@@ -2172,11 +2346,362 @@ class MainWindow(QMainWindow):
             self._player.stop(wait=False)
         if self._autoclicker.is_running:
             self._autoclicker.stop(wait=False)
+        if self._keyholder.is_running:
+            self._keyholder.stop_all(wait=False)
+        if self._is_real_input_allowed():
+            panic_unstick_all(
+                input_backend=self._input_simulator,
+                key_state_fn=is_vk_physically_down,
+                unclip_fn=self._cursor_lock.unlock,
+                tracked_vks=held_vks,
+                tracked_buttons=held_buttons,
+            )
         self._recording_append_mode = False
         self._set_status_pill("PRONTO", "idle")
         self._sync_busy_states()
         self._sync_polling_timer()
         self.statusBar().showMessage("Operação interrompida.", 4000)
+
+    # --- Key Holder, Target Lost, Dynamic Hotkeys & Diagnostics (v3.5) ---
+
+    def _on_keyholder_config_changed(self, cfg_obj: object) -> None:
+        if not isinstance(cfg_obj, KeyHolderConfig):
+            return
+        self._config.key_holder = KeyHolderConfig.from_dict(cfg_obj.to_dict())
+        self._keyholder.update_config(
+            self._config.key_holder,
+            target_window=self._config.target_window,
+        )
+        self._refresh_dynamic_hotkey_targets()
+        self._schedule_config_save()
+        self._sync_pip_view()
+
+    def _on_keyholder_slot_toggle(self, slot_id: str) -> None:
+        self._keyholder.toggle_slot(slot_id)
+        self._sync_busy_states()
+
+    def _on_keyholder_slot_active(self, slot_id: str, active: bool) -> None:
+        self._keyholder.set_slot_active(slot_id, bool(active))
+        self._sync_busy_states()
+
+    def _on_keyholder_start_all(self) -> None:
+        self._keyholder.start_all()
+        self._sync_busy_states()
+
+    def _on_keyholder_stop_all(self) -> None:
+        self._keyholder.stop_all(wait=False)
+        self._sync_busy_states()
+
+    def _on_keyholder_toggle_all(self) -> None:
+        if self._keyholder.is_running:
+            self._keyholder.stop_all(wait=False)
+        else:
+            self._keyholder.start_all()
+        self._sync_busy_states()
+
+    def _on_keyholder_state_changed(self, state_str: str) -> None:
+        state: KeyHolderState = state_str  # type: ignore[assignment]
+        self._keyholder_tab.set_overall_state(state)
+        self._sync_busy_states()
+        self._sync_pip_view()
+
+    def _on_keyholder_snapshot_changed(self, snapshot_obj: object) -> None:
+        if isinstance(snapshot_obj, dict):
+            self._keyholder_tab.set_snapshot(
+                snapshot_obj  # type: ignore[arg-type]
+            )
+        self._sync_pip_view()
+
+    def _on_target_lost_settings_changed(self, action: str, timeout_s: int) -> None:
+        norm_action: TargetLostAction = (
+            action if action in ("pause", "stop", "alert") else "pause"  # type: ignore[assignment]
+        )
+        self._config.target_window.on_target_lost_action = norm_action
+        self._config.target_window.target_lost_timeout_s = max(
+            0, min(300, int(timeout_s))
+        )
+        self._keyholder.update_config(
+            self._config.key_holder,
+            target_window=self._config.target_window,
+        )
+        self._schedule_config_save()
+
+    def _on_target_lost_occurred(self, status: str, reason: str) -> None:
+        target_lbl = self._config.target_window.display_label()
+        if reason == "paused" or (reason == "timeout" and status != "closed"):
+            if reason == "timeout":
+                self.statusBar().showMessage(
+                    tr("status.target_lost_stopped", target=target_lbl), 5000
+                )
+            else:
+                self.statusBar().showMessage(
+                    tr("status.target_lost_paused", target=target_lbl), 4500
+                )
+        elif reason in ("stopped", "timeout"):
+            self.statusBar().showMessage(
+                tr("status.target_lost_stopped", target=target_lbl), 5000
+            )
+        else:
+            self.statusBar().showMessage(
+                tr("status.target_lost_alert", target=target_lbl), 5000
+            )
+
+    def _refresh_dynamic_hotkey_targets(self) -> None:
+        macros = [entry.name for entry in self._library_entries]
+        presets = [preset.name for preset in self._config.autoclicker_presets]
+        slots = [
+            (slot.id, slot.label or slot.id)
+            for slot in self._config.key_holder.slots
+        ]
+        self._settings_tab.set_dynamic_hotkey_targets(
+            macros=macros,
+            presets=presets,
+            slots=slots,
+        )
+
+    def _on_dynamic_hotkeys_changed(self, bindings_obj: object) -> None:
+        if not isinstance(bindings_obj, list):
+            return
+        bindings = [
+            item
+            for item in bindings_obj
+            if isinstance(item, DynamicHotkeyBinding)
+        ]
+        self._config.dynamic_hotkeys = bindings
+        self._hotkeys.set_dynamic_bindings(bindings)
+        self._schedule_config_save()
+
+    def _find_library_entry_for_ref(self, ref: str) -> LibraryMacroEntry | None:
+        needle = ref.strip().lower()
+        if not needle:
+            return None
+        for entry in self._library_entries:
+            if (
+                entry.relative_path.lower() == needle
+                or str(entry.path).lower() == needle
+                or entry.name.lower() == needle
+            ):
+                return entry
+        return None
+
+    def _on_dynamic_hotkey_triggered(self, binding_obj: object) -> None:
+        if QApplication.activeModalWidget() is not None:
+            return
+        if not isinstance(binding_obj, DynamicHotkeyBinding):
+            return
+        kind = binding_obj.target_kind
+        ref = binding_obj.target_ref.strip()
+        if kind == "keyholder_slot":
+            if not self._keyholder.toggle_slot(ref):
+                self.statusBar().showMessage(
+                    tr("status.dyn_hk_slot_missing", slot=ref), 4000
+                )
+            self._sync_busy_states()
+            return
+        if kind == "autoclicker_preset":
+            if not any(
+                p.name.lower() == ref.lower()
+                for p in self._config.autoclicker_presets
+            ):
+                self.statusBar().showMessage(
+                    tr("status.dyn_hk_preset_missing", name=ref), 4000
+                )
+                return
+            if self._autoclicker.is_running:
+                self._autoclicker.stop(wait=False)
+                return
+            self._clicker_tab.apply_preset_by_name(ref)
+            self._toggle_autoclicker(from_hotkey=True)
+            return
+        if kind == "macro":
+            entry = self._find_library_entry_for_ref(ref)
+            if entry is None:
+                self.statusBar().showMessage(
+                    tr("status.dyn_hk_macro_missing", name=ref), 4000
+                )
+                return
+            if self._player.is_playing:
+                self._player.stop(wait=False)
+                return
+            self._on_load_from_library(str(entry.path))
+            if self._same_path(self._current_macro_path, entry.path):
+                self._toggle_playback(from_hotkey=True)
+
+    def _on_dynamic_hotkey_hold_start(self, binding_obj: object) -> None:
+        if QApplication.activeModalWidget() is not None:
+            return
+        if not isinstance(binding_obj, DynamicHotkeyBinding):
+            return
+        kind = binding_obj.target_kind
+        ref = binding_obj.target_ref.strip()
+        if kind == "keyholder_slot":
+            if self._keyholder.set_slot_active(ref, True):
+                self._active_dyn_slot_holds[binding_obj.id] = ref
+            self._sync_busy_states()
+            return
+        if kind == "autoclicker_preset":
+            if self._autoclicker.is_running or self._recorder.is_recording or self._player.is_playing:
+                return
+            if not any(
+                p.name.lower() == ref.lower()
+                for p in self._config.autoclicker_presets
+            ):
+                return
+            self._clicker_tab.apply_preset_by_name(ref)
+            cfg = self._clicker_tab.get_config()
+            self._clicker_tab.set_click_count(0)
+            if self._autoclicker.start(cfg, target_window=self._config.target_window):
+                self._active_dyn_preset_id = binding_obj.id
+                self._sync_busy_states()
+                self._sync_polling_timer()
+            return
+        if kind == "macro":
+            if self._player.is_playing or self._recorder.is_recording or self._autoclicker.is_running:
+                return
+            entry = self._find_library_entry_for_ref(ref)
+            if entry is None:
+                return
+            self._on_load_from_library(str(entry.path))
+            if self._same_path(self._current_macro_path, entry.path):
+                self._active_dyn_macro_id = binding_obj.id
+                self._begin_playback_now()
+
+    def _on_dynamic_hotkey_hold_stop(self, binding_obj: object) -> None:
+        if not isinstance(binding_obj, DynamicHotkeyBinding):
+            return
+        kind = binding_obj.target_kind
+        if kind == "keyholder_slot":
+            slot_id = self._active_dyn_slot_holds.pop(
+                binding_obj.id, binding_obj.target_ref.strip()
+            )
+            self._keyholder.set_slot_active(slot_id, False)
+            self._sync_busy_states()
+            return
+        if kind == "autoclicker_preset" and self._active_dyn_preset_id == binding_obj.id:
+            self._active_dyn_preset_id = None
+            if self._autoclicker.is_running:
+                self._autoclicker.stop(wait=False)
+            return
+        if kind == "macro" and self._active_dyn_macro_id == binding_obj.id:
+            self._active_dyn_macro_id = None
+            if self._player.is_playing:
+                self._player.stop(wait=False)
+
+    def _on_watchdog_tick(self) -> None:
+        if not self._enable_hooks:
+            return
+        health = self._hook_manager.get_health_status()
+        if health.running and (
+            not health.hook_thread_alive or not health.kb_hook_installed
+        ):
+            _logger.warning(
+                "Watchdog detectou hook degradado (alive=%s, kb=%s); reinstalando.",
+                health.hook_thread_alive,
+                health.kb_hook_installed,
+            )
+            self._hook_manager.reinstall_hooks()
+        self._refresh_diagnostics_panel()
+
+    def _refresh_diagnostics_panel(self) -> None:
+        if not self._enable_hooks:
+            hook_text = tr("status.diagnostics_hook_off")
+        else:
+            health = self._hook_manager.get_health_status()
+            if (
+                health.running
+                and health.hook_thread_alive
+                and health.kb_hook_installed
+            ):
+                hook_text = tr("status.diagnostics_hook_ok")
+            else:
+                reason = health.last_error or "hook"
+                hook_text = tr("status.diagnostics_hook_degraded", reason=reason)
+        uipi = self._input_simulator.get_uipi_stats()
+        uipi_text = tr(
+            "status.diagnostics_uipi",
+            blocked=int(uipi.get("blocked", 0)),
+            denied=int(uipi.get("denied", 0)),
+        )
+        self._settings_tab.set_diagnostics_status(
+            hook_text=hook_text,
+            uipi_text=uipi_text,
+        )
+
+    def _on_reinstall_hooks(self) -> None:
+        ok = self._hook_manager.reinstall_hooks() if self._enable_hooks else False
+        self._refresh_diagnostics_panel()
+        msg_key = (
+            "status.hooks_reinstalled" if ok else "status.hooks_reinstall_failed"
+        )
+        self.statusBar().showMessage(tr(msg_key), 4500)
+
+    def _on_panic_flush(self) -> None:
+        held_vks, held_buttons = self._keyholder.get_held_vks_and_buttons()
+        self._cursor_lock.unlock()
+        self._user_input_guard.disarm()
+        self._hotkeys.reset_hold_states()
+        if self._recorder.is_recording:
+            self._stop_recording()
+        if self._player.is_playing:
+            self._player.stop(wait=False)
+        if self._autoclicker.is_running:
+            self._autoclicker.stop(wait=False)
+        if self._keyholder.is_running:
+            self._keyholder.stop_all(wait=False)
+        keys_rel = 0
+        btns_rel = 0
+        if self._is_real_input_allowed():
+            report = panic_unstick_all(
+                input_backend=self._input_simulator,
+                key_state_fn=is_vk_physically_down,
+                unclip_fn=self._cursor_lock.unlock,
+                tracked_vks=held_vks,
+                tracked_buttons=held_buttons,
+            )
+            keys_rel = len(report.released_vks)
+            btns_rel = len(report.released_buttons)
+        self._sync_busy_states()
+        self._sync_polling_timer()
+        self.statusBar().showMessage(
+            tr("status.panic_flush_done", keys=keys_rel, buttons=btns_rel), 5000
+        )
+
+    def _on_export_diagnostics(self) -> None:
+        default_name = f"macker-diagnostics-v{__version__}.zip"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self._dialog_parent(),
+            tr("diag.export_title"),
+            default_name,
+            tr("diag.zip_filter"),
+        )
+        if not file_path:
+            return
+        try:
+            health = (
+                self._hook_manager.get_health_status()
+                if self._enable_hooks
+                else None
+            )
+            out = create_diagnostic_bundle(
+                Path(file_path),
+                config=self._config,
+                hook_health=health,
+                uipi_stats=self._input_simulator.get_uipi_stats(),
+                log_path=get_default_log_path(),
+                extra_runtime={
+                    "keyholder_state": self._keyholder.state,
+                    "autoclicker_state": self._autoclicker.state,
+                    "player_state": self._player.state,
+                    "recording": self._recorder.is_recording,
+                },
+            )
+            self.statusBar().showMessage(
+                tr("status.diagnostics_exported", path=str(out)), 5000
+            )
+        except Exception as exc:
+            self.statusBar().showMessage(
+                tr("status.diagnostics_export_failed", error=str(exc)), 6000
+            )
 
     # --- Arquivos de Macro ---
 
@@ -2614,6 +3139,46 @@ class MainWindow(QMainWindow):
                 action=lambda: self._toggle_autoclicker(from_hotkey=False),
             ),
             CommandItem(
+                id="action.keyholder_toggle_all",
+                title=tr("palette.cmd_keyholder_toggle_all"),
+                category=act_lbl,
+                keywords=("keyholder", "keys", "segurar", "hold", "slots"),
+                icon_name="keyholder",
+                enabled=True,
+                priority=8,
+                action=self._on_keyholder_toggle_all,
+            ),
+            CommandItem(
+                id="action.panic_flush",
+                title=tr("palette.cmd_panic_flush"),
+                category=act_lbl,
+                keywords=("panic", "flush", "unstick", "liberar", "presas"),
+                icon_name="stop",
+                enabled=True,
+                priority=7,
+                action=self._on_panic_flush,
+            ),
+            CommandItem(
+                id="action.reinstall_hooks",
+                title=tr("palette.cmd_reinstall_hooks"),
+                category=act_lbl,
+                keywords=("hooks", "reinstall", "reinstalar", "watchdog"),
+                icon_name="refresh",
+                enabled=True,
+                priority=4,
+                action=self._on_reinstall_hooks,
+            ),
+            CommandItem(
+                id="action.export_diagnostics",
+                title=tr("palette.cmd_export_diagnostics"),
+                category=act_lbl,
+                keywords=("diagnostics", "diagnostico", "zip", "export", "log"),
+                icon_name="save",
+                enabled=True,
+                priority=3,
+                action=self._on_export_diagnostics,
+            ),
+            CommandItem(
                 id="action.pip_macro",
                 title=tr("palette.cmd_pip_macro"),
                 category=act_lbl,
@@ -2632,6 +3197,16 @@ class MainWindow(QMainWindow):
                 enabled=True,
                 priority=5,
                 action=lambda: self.enter_pip_mode("autoclicker"),
+            ),
+            CommandItem(
+                id="action.pip_keyholder",
+                title=tr("palette.cmd_pip_keyholder"),
+                category=act_lbl,
+                keywords=("pip", "mini", "keyholder", "keys"),
+                icon_name="pip",
+                enabled=True,
+                priority=5,
+                action=lambda: self.enter_pip_mode("keyholder"),
             ),
             CommandItem(
                 id="action.toggle_pin",
@@ -2754,6 +3329,16 @@ class MainWindow(QMainWindow):
                 action=lambda: self._switch_page(1),
             ),
             CommandItem(
+                id="nav.keyholder",
+                title=tr("palette.cmd_go_keyholder"),
+                category=nav_lbl,
+                keywords=("tab", "aba", "keyholder", "keys", "segurar"),
+                icon_name="keyholder",
+                enabled=True,
+                priority=2,
+                action=lambda: self._switch_page(2),
+            ),
+            CommandItem(
                 id="nav.settings",
                 title=tr("palette.cmd_go_settings"),
                 category=nav_lbl,
@@ -2761,7 +3346,7 @@ class MainWindow(QMainWindow):
                 icon_name="settings",
                 enabled=True,
                 priority=2,
-                action=lambda: self._switch_page(2),
+                action=lambda: self._switch_page(3),
             ),
         ]
 
@@ -2825,6 +3410,7 @@ class MainWindow(QMainWindow):
         self._hotkeys.pause()
         try:
             self._hotkeys.set_config(hotkeys)
+            self._hotkeys.set_dynamic_bindings(self._config.dynamic_hotkeys)
             self._macro_tab.set_hotkey_labels(hotkeys)
             self._clicker_tab.set_hotkey_labels(hotkeys)
             self._clicker_tab._refresh_hold_warning()
@@ -2835,6 +3421,10 @@ class MainWindow(QMainWindow):
         safe_target = TargetWindowConfig.from_dict(target.to_dict(include_hwnd=False))
         safe_target.hwnd = 0
         self._config.target_window = safe_target
+        self._keyholder.update_config(
+            self._config.key_holder,
+            target_window=self._config.target_window,
+        )
         self._refresh_target_windows(preserve_saved=True)
 
     def _apply_profile_macro_category(self, category: str) -> None:
@@ -3112,6 +3702,7 @@ class MainWindow(QMainWindow):
         titles = (
             tr("nav.macro"),
             tr("nav.autoclicker"),
+            tr("nav.keyholder"),
             tr("nav.settings"),
         )
         self.PAGE_TITLES = titles
@@ -3146,12 +3737,15 @@ class MainWindow(QMainWindow):
                 self._tray_show_action.setText(tr("tray.open"))
                 self._tray_pip_macro_action.setText(tr("tray.pip_macro"))
                 self._tray_pip_clicker_action.setText(tr("tray.pip_clicker"))
+                self._tray_pip_keyholder_action.setText(tr("tray.pip_keyholder"))
                 self._tray_stop_action.setText(tr("tray.stop_all"))
                 self._tray_quit_action.setText(tr("tray.quit"))
         self._macro_tab.retranslate_ui()
         self._clicker_tab.retranslate_ui()
+        self._keyholder_tab.retranslate_ui()
         self._settings_tab.retranslate_ui()
         self._pip.retranslate_ui()
+        self._refresh_diagnostics_panel()
         self._header_host.sync_height()
         self._macro_tab._sync_flow_containers()
         self._sync_pip_view()
@@ -3485,6 +4079,8 @@ class MainWindow(QMainWindow):
         pip_macro_action.triggered.connect(lambda: self.enter_pip_mode("macro"))
         pip_clicker_action = QAction(tr("tray.pip_clicker"), self)
         pip_clicker_action.triggered.connect(lambda: self.enter_pip_mode("autoclicker"))
+        pip_keyholder_action = QAction(tr("tray.pip_keyholder"), self)
+        pip_keyholder_action.triggered.connect(lambda: self.enter_pip_mode("keyholder"))
         stop_action = QAction(tr("tray.stop_all"), self)
         stop_action.triggered.connect(self._emergency_stop_all)
         quit_action = QAction(tr("tray.quit"), self)
@@ -3492,12 +4088,14 @@ class MainWindow(QMainWindow):
         self._tray_show_action = show_action
         self._tray_pip_macro_action = pip_macro_action
         self._tray_pip_clicker_action = pip_clicker_action
+        self._tray_pip_keyholder_action = pip_keyholder_action
         self._tray_stop_action = stop_action
         self._tray_quit_action = quit_action
 
         menu.addAction(show_action)
         menu.addAction(pip_macro_action)
         menu.addAction(pip_clicker_action)
+        menu.addAction(pip_keyholder_action)
         menu.addSeparator()
         menu.addAction(stop_action)
         menu.addSeparator()
@@ -3536,6 +4134,7 @@ class MainWindow(QMainWindow):
     def shutdown(self, *, destroy_aux: bool = False) -> None:
         """Encerra com segurança todos os serviços, hooks, timers e overlays."""
         self._update_cancel_event.set()
+        self._watchdog_timer.stop()
         self._ui_poll_timer.stop()
         self._rec_pulse_timer.stop()
         self._countdown_timer.stop()
@@ -3551,8 +4150,10 @@ class MainWindow(QMainWindow):
         if self._recorder.is_recording:
             self._recorder.stop()
         self._user_input_guard.disarm()
+        self._cursor_lock.unlock()
         self._player.stop(wait=True)
         self._autoclicker.stop(wait=True)
+        self._keyholder.stop_all(wait=False)
         self._hotkeys.close()
         self._hook_manager.stop()
         if self._tray is not None:

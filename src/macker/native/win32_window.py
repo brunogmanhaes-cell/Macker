@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from macker.models import TargetWindowConfig
 
 from .win32_types import kernel32, shell32, user32
+
+TargetWindowStatus = Literal["any", "focused", "unfocused", "minimized", "closed"]
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DWMWA_CLOAKED = 14
@@ -156,6 +160,11 @@ def _get_window_pid(hwnd: int) -> int:
 
 def is_window_valid(hwnd: int) -> bool:
     return bool(hwnd and user32.IsWindow(int(hwnd)))
+
+
+def is_window_minimized(hwnd: int) -> bool:
+    """Retorna True se a janela estiver minimizada (IsIconic != 0)."""
+    return bool(hwnd and user32.IsIconic(int(hwnd)))
 
 
 def is_window_cloaked(hwnd: int) -> bool:
@@ -353,6 +362,67 @@ def find_target_hwnd(target: TargetWindowConfig) -> int:
         elif target_title and _title_matches(target_title, win_title):
             return win.hwnd
     return 0
+
+
+def inspect_target_window_status(
+    target: TargetWindowConfig,
+    fg: WindowInfo | None,
+    *,
+    hwnd_exists_fn: Callable[[int], bool] = is_window_valid,
+    hwnd_minimized_fn: Callable[[int], bool] = is_window_minimized,
+    hwnd_process_fn: Callable[[int], str] | None = None,
+    find_hwnd_fn: Callable[[TargetWindowConfig], int] = find_target_hwnd,
+    owner_hwnd_fn: Callable[[int], int] = get_owner_hwnd,
+    hwnd_visible_fn: Callable[[int], bool] | None = None,
+) -> TargetWindowStatus:
+    """Classifica o alvo como any, focused, unfocused, minimized ou closed."""
+    if not target.is_window_targeted:
+        return "any"
+
+    target_proc = target.process_name.strip().lower()
+
+    def _hwnd_matches_process(hwnd: int) -> bool:
+        if hwnd_process_fn is not None:
+            hwnd_proc = str(hwnd_process_fn(hwnd) or "").strip().lower()
+        elif hwnd_exists_fn is is_window_valid:
+            hwnd_proc = get_process_name_for_hwnd(hwnd).strip().lower()
+        else:
+            hwnd_proc = target_proc
+        return (not target_proc) or (hwnd_proc == target_proc)
+
+    if matches_target_window(
+        target,
+        fg,
+        hwnd_exists_fn=hwnd_exists_fn,
+        hwnd_process_fn=hwnd_process_fn,
+        owner_hwnd_fn=owner_hwnd_fn,
+        hwnd_visible_fn=hwnd_visible_fn,
+    ):
+        resolved_hwnd = 0
+        if (
+            target.hwnd > 0
+            and hwnd_exists_fn(target.hwnd)
+            and _hwnd_matches_process(target.hwnd)
+        ):
+            resolved_hwnd = target.hwnd
+        elif fg is not None:
+            resolved_hwnd = fg.hwnd
+        if resolved_hwnd > 0 and hwnd_minimized_fn(resolved_hwnd):
+            return "minimized"
+        return "focused"
+
+    if (
+        target.hwnd > 0
+        and hwnd_exists_fn(target.hwnd)
+        and _hwnd_matches_process(target.hwnd)
+    ):
+        return "minimized" if hwnd_minimized_fn(target.hwnd) else "unfocused"
+
+    alt_hwnd = int(find_hwnd_fn(target) or 0)
+    if alt_hwnd > 0:
+        return "minimized" if hwnd_minimized_fn(alt_hwnd) else "unfocused"
+
+    return "closed"
 
 
 def focus_target_window(target: TargetWindowConfig) -> bool:

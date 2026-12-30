@@ -2,6 +2,17 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.5.0] — 2026-12-30
+
+### Adicionado
+- **Key Holder Dedicado (`1.1`):** nova aba **Key Holder** e serviço concorrente `KeyHolderService` para manter múltiplas teclas e botões de mouse pressionados simultaneamente em paralelo com Macro e Auto Clicker, incluindo 3º modo **Holder** no PiP contextual (mantendo largura `<= 372 px`).
+- **Auto-Repress (`1.2`) e Press-to-Release (`1.3`):** re-pressionamento periódico configurável por slot (`50..60.000 ms`, keepalive) e pausa temporária por tecla física/global com debounce de retomada e Safety Release imediato.
+- **Turbo Burst & Sequenciador Cíclico de Teclas (`1.4`):** rajadas configuráveis (`burst_count` / `burst_pause_ms`) e sequência cíclica de até 32 teclas com duração individual (`hold_ms`) no Auto Clicker / Auto Key Presser.
+- **Atalhos Dinâmicos (`1.5`), Scroll Wheel & Duplo-Toque (`1.6`) e Swallow Lock-Free (`1.7`):** vinculação direta de macros, presets e slots do Key Holder; gatilhos `Wheel Up` / `Wheel Down` sob demanda no hook de mouse; janela de duplo-toque (`100..1000 ms`) sem disparo em cascata; e supressão síncrona lock-free nos hooks Win32 (nunca aplicada à Parada de Emergência).
+- **Cursor Lock (`2.8`):** travamento opcional de movimento acidental do mouse via `CursorLockManager` (`ClipCursor` 1×1) com liberação garantida em parada, perda de foco, pausa e `finally`.
+- **Segurança por Perda de Janela Alvo (`5.5`):** política configurável (`pause` com timeout, `stop` ou `alert` único por transição) diferenciando janela sem foco, minimizada e fechada (`IsIconic` + anti-reciclagem de HWND).
+- **Watchdog de Hooks, UIPI, Panic Flush & Diagnóstico Anônimo (`6.8`):** monitoramento periódico `HookHealthStatus` com reinstalação automática (`WM_MACKER_REINSTALL_HOOKS`), contador `ERROR_ACCESS_DENIED`, ação **Panic Flush** (`panic_unstick_all`), e exportação local atômica de pacote `.zip` sanitizado (sem dados pessoais, zero rede).
+
 ## [3.4.3] — 2026-12-25
 
 ### Corrigido

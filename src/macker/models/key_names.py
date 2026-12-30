@@ -84,3 +84,17 @@ def format_static_key_name(vk_code: int, extended: bool = False) -> str:
     """Retorna nome legível estático ou fallback hexadecimal `VK_0x..`."""
     vk = int(vk_code)
     return get_static_key_name(vk, extended=extended) or f"VK_{vk:#04x}"
+
+
+def format_trigger_name(
+    trigger_kind: str,
+    vk_code: int,
+    *,
+    extended: bool = False,
+) -> str:
+    """Retorna nome legível para qualquer gatilho suportado (tecla, mouse X ou scroll)."""
+    if trigger_kind == "wheel_up":
+        return "Wheel Up"
+    if trigger_kind == "wheel_down":
+        return "Wheel Down"
+    return format_static_key_name(vk_code, extended=extended)

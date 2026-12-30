@@ -62,16 +62,16 @@ def test_win32_hook_manager_multi_owner_mouse_requirements_and_legacy_wrapper() 
     mgr.set_mouse_requirement("hold_to_run", buttons=True, movement=False, throttle_ms=5)
 
     assert mgr._want_mouse_hook is True
-    assert mgr._mouse_cfg == (True, True, 0.005)
+    assert mgr._mouse_cfg == (True, True, False, 0.005)
 
     # Limpar um owner mantém os outros ativos
     mgr.clear_mouse_requirement(GUARD_MOUSE_OWNER)
     assert mgr._want_mouse_hook is True
-    assert mgr._mouse_cfg == (True, False, 0.005)
+    assert mgr._mouse_cfg == (True, False, False, 0.005)
 
     mgr.clear_mouse_requirement("hold_to_run")
     assert mgr._want_mouse_hook is True
-    assert mgr._mouse_cfg == (True, False, 0.020)
+    assert mgr._mouse_cfg == (True, False, False, 0.020)
 
     mgr.configure_mouse_capture(buttons=False, movement=False)
     assert mgr._want_mouse_hook is False

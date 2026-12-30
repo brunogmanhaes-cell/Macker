@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         is_self_contained_portable,
     )
     from .autoclicker import AutoClickerService, ClickerState
+    from .diagnostics import create_diagnostic_bundle, redact_text
     from .editor import (
         EventNotFoundError,
         MacroEditorService,
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
         HotkeySeverity,
         HotkeyValidationResult,
         normalize_hotkey_text,
+        validate_dynamic_hotkey_binding,
         validate_hotkey_binding,
     )
     from .hotkeys import GlobalHotkeyManager
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
         set_language,
         tr,
     )
+    from .key_holder import KeyHolderService, KeyHolderState, SlotRuntimeState
     from .library import (
         MACRO_FILE_EXTENSIONS,
         LibraryMacroEntry,
@@ -88,6 +91,12 @@ if TYPE_CHECKING:
         save_macro,
         write_json_atomic,
     )
+    from .target_safety import (
+        TargetLostReason,
+        TargetLostTracker,
+        TargetLostTransition,
+        evaluate_target_lost_transition,
+    )
     from .updater import (
         ALLOWED_UPDATE_HOSTS,
         ASSET_NAME_RE,
@@ -120,6 +129,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # autoclicker
     "AutoClickerService": ("autoclicker", "AutoClickerService"),
     "ClickerState": ("autoclicker", "ClickerState"),
+    # diagnostics
+    "create_diagnostic_bundle": ("diagnostics", "create_diagnostic_bundle"),
+    "redact_text": ("diagnostics", "redact_text"),
     # editor
     "EventNotFoundError": ("editor", "EventNotFoundError"),
     "MacroEditorService": ("editor", "MacroEditorService"),
@@ -132,6 +144,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "HotkeyValidationResult": ("hotkey_validator", "HotkeyValidationResult"),
     "SLOT_LABELS": ("hotkey_validator", "SLOT_LABELS"),
     "normalize_hotkey_text": ("hotkey_validator", "normalize_hotkey_text"),
+    "validate_dynamic_hotkey_binding": (
+        "hotkey_validator",
+        "validate_dynamic_hotkey_binding",
+    ),
     "validate_hotkey_binding": ("hotkey_validator", "validate_hotkey_binding"),
     # i18n
     "DEFAULT_LANGUAGE": ("i18n", "DEFAULT_LANGUAGE"),
@@ -145,6 +161,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "normalize_language": ("i18n", "normalize_language"),
     "set_language": ("i18n", "set_language"),
     "tr": ("i18n", "tr"),
+    # key_holder
+    "KeyHolderService": ("key_holder", "KeyHolderService"),
+    "KeyHolderState": ("key_holder", "KeyHolderState"),
+    "SlotRuntimeState": ("key_holder", "SlotRuntimeState"),
     # library
     "LibraryMacroEntry": ("library", "LibraryMacroEntry"),
     "MACRO_FILE_EXTENSIONS": ("library", "MACRO_FILE_EXTENSIONS"),
@@ -198,6 +218,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "save_config": ("storage", "save_config"),
     "save_macro": ("storage", "save_macro"),
     "write_json_atomic": ("storage", "write_json_atomic"),
+    # target_safety
+    "TargetLostReason": ("target_safety", "TargetLostReason"),
+    "TargetLostTracker": ("target_safety", "TargetLostTracker"),
+    "TargetLostTransition": ("target_safety", "TargetLostTransition"),
+    "evaluate_target_lost_transition": (
+        "target_safety",
+        "evaluate_target_lost_transition",
+    ),
     # updater
     "ALLOWED_UPDATE_HOSTS": ("updater", "ALLOWED_UPDATE_HOSTS"),
     "ASSET_NAME_RE": ("updater", "ASSET_NAME_RE"),
@@ -233,6 +261,8 @@ __all__ = [
     "HotkeySeverity",
     "HotkeyValidationResult",
     "INSTALLED_MANIFEST_NAME",
+    "KeyHolderService",
+    "KeyHolderState",
     "LANGUAGE_LABELS",
     "LanguageCode",
     "LibraryMacroEntry",
@@ -254,7 +284,11 @@ __all__ = [
     "RuntimeMode",
     "SLOT_LABELS",
     "ScheduledInput",
+    "SlotRuntimeState",
     "SoundEvent",
+    "TargetLostReason",
+    "TargetLostTracker",
+    "TargetLostTransition",
     "TimelineItem",
     "UpdateCheckResult",
     "UpdateService",
@@ -263,12 +297,14 @@ __all__ = [
     "build_schedule",
     "clear_default_macros_dir_cache",
     "compute_file_sha256",
+    "create_diagnostic_bundle",
     "create_library_category",
     "delete_library_macro",
     "detect_runtime_mode",
     "display_name_from_path",
     "duplicate_library_macro",
     "ensure_macros_dir",
+    "evaluate_target_lost_transition",
     "get_app_base_dir",
     "get_catalog",
     "get_default_config_path",
@@ -300,6 +336,7 @@ __all__ = [
     "play_feedback_tone",
     "preview_simplify_mouse_movement",
     "rdp_simplify_indices",
+    "redact_text",
     "rename_library_macro",
     "save_config",
     "save_library_meta",
@@ -308,6 +345,7 @@ __all__ = [
     "set_language",
     "setup_logging",
     "tr",
+    "validate_dynamic_hotkey_binding",
     "validate_hotkey_binding",
     "validate_https_url",
     "verify_file_sha256",

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import ctypes
 import logging
 import math
+import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from ctypes import wintypes
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from .win32_types import (
+    ERROR_ACCESS_DENIED,
     INPUT,
     INPUT_KEYBOARD,
     INPUT_MOUSE,
@@ -18,6 +25,7 @@ from .win32_types import (
     KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE,
     MACKER_EXTRA_INFO,
+    MODIFIER_VKS,
     MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP,
@@ -37,6 +45,9 @@ from .win32_types import (
     SM_YVIRTUALSCREEN,
     XBUTTON1,
     XBUTTON2,
+    get_cursor_pos,
+    is_extended_vk,
+    is_vk_physically_down,
     user32,
     vk_to_scan_code,
 )
@@ -108,14 +119,31 @@ class Win32InputSimulator:
         self._virtual_desktop_cache: tuple[int, int, int, int] | None = None
         self._virtual_desktop_cache_ts: float | None = None
         self._blocked_send_count = 0
+        self._uipi_denied_count = 0
+        self._last_send_error = 0
         self._last_blocked_log_time = -math.inf
 
     @property
     def blocked_send_count(self) -> int:
         return self._blocked_send_count
 
+    def get_uipi_stats(self) -> dict[str, int]:
+        """Retorna métricas de bloqueio SendInput / UIPI (ERROR_ACCESS_DENIED)."""
+        return {
+            "blocked_send_count": self._blocked_send_count,
+            "uipi_denied_count": self._uipi_denied_count,
+            "last_send_error": self._last_send_error,
+        }
+
+    def reset_uipi_stats(self) -> None:
+        """Zera contadores locais de bloqueio SendInput / UIPI."""
+        self._blocked_send_count = 0
+        self._uipi_denied_count = 0
+        self._last_send_error = 0
+
     @staticmethod
     def _send(inp: INPUT) -> int:
+        ctypes.set_last_error(0)
         return int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)))
 
     @staticmethod
@@ -126,6 +154,7 @@ class Win32InputSimulator:
         if count == 1:
             return Win32InputSimulator._send(inputs[0])
         arr = (INPUT * count)(*inputs)
+        ctypes.set_last_error(0)
         return int(user32.SendInput(count, arr, ctypes.sizeof(INPUT)))
 
     def _record_send_result(self, sent: int | None, expected: int) -> None:
@@ -133,7 +162,10 @@ class Win32InputSimulator:
             return
         missed = expected - sent
         err = int(ctypes.get_last_error())
+        self._last_send_error = err
         self._blocked_send_count += missed
+        if err == ERROR_ACCESS_DENIED:
+            self._uipi_denied_count += missed
         now = float(self._clock())
         if (now - self._last_blocked_log_time) >= 5.0:
             self._last_blocked_log_time = now
@@ -380,3 +412,182 @@ class Win32InputSimulator:
             dwExtraInfo=MACKER_EXTRA_INFO,
         )
         self._dispatch_send(inp)
+
+
+def _default_clip_cursor(rect: wintypes.RECT) -> bool:
+    if sys.platform != "win32":
+        return True
+    return bool(user32.ClipCursor(ctypes.byref(rect)))
+
+
+def _default_unclip_cursor() -> None:
+    if sys.platform != "win32":
+        return
+    user32.ClipCursor(None)
+
+
+class CursorLockManager:
+    """Gerencia bloqueio temporário 1x1 do cursor via ClipCursor com unlock seguro."""
+
+    def __init__(
+        self,
+        *,
+        clip_fn: Callable[[wintypes.RECT], bool] | None = None,
+        unclip_fn: Callable[[], None] | None = None,
+        get_cursor_fn: Callable[[], tuple[int, int]] = get_cursor_pos,
+        hook_move_suppress_fn: Callable[[bool], None] | None = None,
+    ) -> None:
+        self._clip_fn: Callable[[wintypes.RECT], bool] = (
+            clip_fn if clip_fn is not None else _default_clip_cursor
+        )
+        self._unclip_fn: Callable[[], None] = (
+            unclip_fn if unclip_fn is not None else _default_unclip_cursor
+        )
+        self._get_cursor_fn = get_cursor_fn
+        self._hook_move_suppress_fn = hook_move_suppress_fn
+        self._lock = threading.Lock()
+        self._locked = False
+        self._lock_pos: tuple[int, int] | None = None
+        self._atexit_registered = False
+
+    @property
+    def is_locked(self) -> bool:
+        with self._lock:
+            return self._locked
+
+    @property
+    def lock_pos(self) -> tuple[int, int] | None:
+        with self._lock:
+            return self._lock_pos
+
+    def lock_at(self, x: int | None = None, y: int | None = None) -> bool:
+        """Trava o cursor em um retângulo 1x1 em (x, y) ou na posição atual."""
+        if x is None or y is None:
+            cx, cy = self._get_cursor_fn()
+            tx = int(cx if x is None else x)
+            ty = int(cy if y is None else y)
+        else:
+            tx = int(x)
+            ty = int(y)
+
+        rect = wintypes.RECT(tx, ty, tx + 1, ty + 1)
+        try:
+            ok = bool(self._clip_fn(rect))
+        except Exception:
+            logger.exception("Falha ao aplicar ClipCursor em (%s, %s)", tx, ty)
+            return False
+
+        if not ok:
+            return False
+
+        with self._lock:
+            self._locked = True
+            self._lock_pos = (tx, ty)
+            register_atexit = not self._atexit_registered
+            if register_atexit:
+                self._atexit_registered = True
+
+        if register_atexit:
+            atexit.register(self.unlock)
+
+        if self._hook_move_suppress_fn is not None:
+            try:
+                self._hook_move_suppress_fn(True)
+            except Exception:
+                logger.exception("Falha ao ativar supressão de movimento no hook")
+        return True
+
+    def unlock(self) -> None:
+        """Libera o cursor de forma idempotente; nunca lança exceção."""
+        with self._lock:
+            was_locked = self._locked
+            self._locked = False
+            self._lock_pos = None
+
+        if not was_locked:
+            return
+
+        if self._hook_move_suppress_fn is not None:
+            with contextlib.suppress(Exception):
+                self._hook_move_suppress_fn(False)
+
+        try:
+            self._unclip_fn()
+        except Exception:
+            logger.exception("Falha ao liberar ClipCursor")
+
+    @contextlib.contextmanager
+    def locked(
+        self, x: int | None = None, y: int | None = None
+    ) -> Iterator[bool]:
+        """Context manager que garante unlock() mesmo em exceções."""
+        ok = self.lock_at(x, y)
+        try:
+            yield ok
+        finally:
+            self.unlock()
+
+
+@dataclass(frozen=True, slots=True)
+class PanicFlushReport:
+    """Resumo estruturado da rotina de emergência panic_unstick_all()."""
+
+    released_vks: tuple[int, ...]
+    released_buttons: tuple[str, ...]
+    cursor_unclipped: bool
+
+
+def panic_unstick_all(
+    *,
+    input_backend: InputBackend,
+    key_state_fn: Callable[[int], bool] = is_vk_physically_down,
+    unclip_fn: Callable[[], None] | None = None,
+    tracked_vks: Iterable[int] = (),
+    tracked_buttons: Iterable[str] = (),
+) -> PanicFlushReport:
+    """Solta teclas/botões potencialmente presos e sempre libera o ClipCursor."""
+    released_vks: list[int] = []
+    released_buttons: list[str] = []
+    cursor_unclipped = False
+
+    candidate_vks = sorted(
+        {int(vk) for vk in tracked_vks if 1 <= int(vk) <= 0xFF}
+        | MODIFIER_VKS
+        | {0x5B, 0x5C}
+    )
+    default_buttons = ("left", "right", "middle", "x1", "x2")
+    candidate_buttons = sorted({*default_buttons, *(str(b) for b in tracked_buttons)})
+
+    try:
+        for vk in candidate_vks:
+            try:
+                if key_state_fn(vk):
+                    input_backend.key_up(vk, vk_to_scan_code(vk), is_extended_vk(vk))
+                    released_vks.append(vk)
+            except Exception:
+                logger.exception("Erro ao liberar VK %s durante panic_unstick_all", vk)
+
+        for button in candidate_buttons:
+            try:
+                input_backend.mouse_up(button)
+                released_buttons.append(button)
+            except Exception:
+                logger.exception(
+                    "Erro ao liberar botão '%s' durante panic_unstick_all", button
+                )
+    finally:
+        try:
+            if unclip_fn is not None:
+                unclip_fn()
+                cursor_unclipped = True
+            elif sys.platform == "win32":
+                user32.ClipCursor(None)
+                cursor_unclipped = True
+        except Exception:
+            logger.exception("Erro ao desbloquear cursor durante panic_unstick_all")
+
+    return PanicFlushReport(
+        released_vks=tuple(released_vks),
+        released_buttons=tuple(released_buttons),
+        cursor_unclipped=cursor_unclipped,
+    )

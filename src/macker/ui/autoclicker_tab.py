@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QHideEvent, QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QRadioButton,
@@ -28,10 +31,12 @@ from macker.core.autoclicker import ClickerState
 from macker.core.hotkeys import GlobalHotkeyManager
 from macker.core.i18n import PT_BR, tr
 from macker.models import (
+    MAX_KEY_SEQUENCE_STEPS,
     MIN_AUTOCLICKER_INTERVAL_MS,
     AutoClickerConfig,
     AutoClickerPreset,
     HotkeyConfig,
+    KeySequenceStep,
     format_static_key_name,
 )
 from macker.native.win32_hooks import RawKeyboardEvent
@@ -95,11 +100,13 @@ class AutoClickerTab(QWidget):
         self._use_hook_capture = bool(use_hook_capture and hotkey_manager is not None)
         self._on_key_capture_state_changed = on_key_capture_state_changed
         self._capturing_key = False
+        self._capture_mode: Literal["none", "single", "sequence"] = "none"
         self._capture_session_id: int | None = None
         self._key_vk_code = 0x20
         self._key_scan_code = 0
         self._key_extended = False
         self._key_name = "Space"
+        self._key_sequence: list[KeySequenceStep] = []
         self._saved_click_hold_ms = 10
         self._saved_key_hold_ms = 10
         self._last_click_count = 0
@@ -354,7 +361,93 @@ class AutoClickerTab(QWidget):
         self._hold_warning_lbl.setVisible(False)
         rep_layout.addWidget(self._hold_warning_lbl)
 
+        # Turbo Burst (compacto dentro do card de repetição)
+        self._burst_host = FlowContainer(margin=0, h_spacing=8, v_spacing=6)
+        self._burst_enabled_cb = QCheckBox(tr("clicker.burst_enabled"))
+        self._burst_count_lbl = QLabel(tr("clicker.burst_count"))
+        self._burst_count_lbl.setObjectName("mutedLabel")
+        self._burst_count_spin = QSpinBox()
+        self._burst_count_spin.setRange(1, 1000)
+        self._burst_count_spin.setValue(5)
+        self._burst_pause_lbl = QLabel(tr("clicker.burst_pause"))
+        self._burst_pause_lbl.setObjectName("mutedLabel")
+        self._burst_pause_spin = QSpinBox()
+        self._burst_pause_spin.setRange(0, 60_000)
+        self._burst_pause_spin.setValue(250)
+        self._burst_pause_spin.setSuffix(" ms")
+        self._burst_host.addWidget(self._burst_enabled_cb)
+        self._burst_host.addWidget(
+            _inline_pair(self._burst_count_lbl, self._burst_count_spin)
+        )
+        self._burst_host.addWidget(
+            _inline_pair(self._burst_pause_lbl, self._burst_pause_spin)
+        )
+        rep_layout.addWidget(self._burst_host)
+
         root.addLayout(self._mid_grid)
+
+        # --- 2b. Card Sequenciador Cíclico de Teclas (visível no modo Teclado) ---
+        self._seq_card = QFrame()
+        self._seq_card.setObjectName("card")
+        seq_layout = QVBoxLayout(self._seq_card)
+        seq_layout.setContentsMargins(14, 12, 14, 12)
+        seq_layout.setSpacing(8)
+
+        self._seq_title = QLabel(tr("clicker.seq_title"))
+        self._seq_title.setObjectName("sectionTitle")
+        seq_layout.addWidget(self._seq_title)
+
+        self._seq_list = QListWidget()
+        self._seq_list.setMinimumHeight(68)
+        self._seq_list.setMaximumHeight(112)
+        self._seq_list.currentRowChanged.connect(self._on_seq_row_changed)
+        seq_layout.addWidget(self._seq_list)
+
+        self._seq_hint_lbl = QLabel(tr("clicker.seq_empty_hint"))
+        self._seq_hint_lbl.setObjectName("mutedLabel")
+        self._seq_hint_lbl.setWordWrap(True)
+        seq_layout.addWidget(self._seq_hint_lbl)
+
+        self._seq_controls_host = FlowContainer(margin=0, h_spacing=6, v_spacing=6)
+        self._seq_add_btn = QPushButton(tr("clicker.seq_add_key"))
+        self._seq_add_btn.setObjectName("ghostBtn")
+        self._seq_add_btn.setCheckable(True)
+        self._seq_add_btn.clicked.connect(self._on_seq_add_toggled)
+
+        self._seq_hold_lbl = QLabel(tr("clicker.seq_hold_ms"))
+        self._seq_hold_lbl.setObjectName("mutedLabel")
+        self._seq_hold_spin = QSpinBox()
+        self._seq_hold_spin.setRange(0, 1000)
+        self._seq_hold_spin.setValue(10)
+        self._seq_hold_spin.setSuffix(" ms")
+        self._seq_hold_spin.valueChanged.connect(self._on_seq_hold_changed)
+
+        self._seq_up_btn = QPushButton(tr("clicker.seq_up"))
+        self._seq_up_btn.setObjectName("ghostBtn")
+        self._seq_up_btn.clicked.connect(lambda: self._move_seq_step(-1))
+
+        self._seq_down_btn = QPushButton(tr("clicker.seq_down"))
+        self._seq_down_btn.setObjectName("ghostBtn")
+        self._seq_down_btn.clicked.connect(lambda: self._move_seq_step(1))
+
+        self._seq_remove_btn = QPushButton(tr("clicker.seq_remove"))
+        self._seq_remove_btn.setObjectName("ghostBtn")
+        self._seq_remove_btn.clicked.connect(self._on_seq_remove_clicked)
+
+        self._seq_clear_btn = QPushButton(tr("clicker.seq_clear"))
+        self._seq_clear_btn.setObjectName("ghostBtn")
+        self._seq_clear_btn.clicked.connect(self._on_seq_clear_clicked)
+
+        self._seq_controls_host.addWidget(self._seq_add_btn)
+        self._seq_controls_host.addWidget(
+            _inline_pair(self._seq_hold_lbl, self._seq_hold_spin)
+        )
+        self._seq_controls_host.addWidget(self._seq_up_btn)
+        self._seq_controls_host.addWidget(self._seq_down_btn)
+        self._seq_controls_host.addWidget(self._seq_remove_btn)
+        self._seq_controls_host.addWidget(self._seq_clear_btn)
+        seq_layout.addWidget(self._seq_controls_host)
+        root.addWidget(self._seq_card)
 
         # --- 3. Card Posição (FlowContainer na linha Fixa) ---
         self._pos_card = QFrame()
@@ -410,6 +503,10 @@ class AutoClickerTab(QWidget):
         ):
             fixed_host.addWidget(w)
         pos_layout.addWidget(fixed_host)
+
+        self._cursor_lock_cb = QCheckBox(tr("clicker.cursor_lock"))
+        self._cursor_lock_cb.setToolTip(tr("clicker.cursor_lock_tooltip"))
+        pos_layout.addWidget(self._cursor_lock_cb)
         root.addWidget(pos_card)
 
         # --- 4. Barra de Execução (botão único Iniciar / Parar) ---
@@ -440,6 +537,8 @@ class AutoClickerTab(QWidget):
             self._jitter_spin,
             self._hold_ms_spin,
             self._repeat_count_spin,
+            self._burst_count_spin,
+            self._burst_pause_spin,
             self._x_spin,
             self._y_spin,
             self._pos_jitter_spin,
@@ -452,8 +551,10 @@ class AutoClickerTab(QWidget):
         self._activation_combo.currentIndexChanged.connect(self._on_any_value_changed)
         self._rb_infinite.toggled.connect(self._on_any_value_changed)
         self._rb_count.toggled.connect(self._on_any_value_changed)
+        self._burst_enabled_cb.toggled.connect(self._on_any_value_changed)
         self._rb_current_pos.toggled.connect(self._on_any_value_changed)
         self._rb_fixed_pos.toggled.connect(self._on_any_value_changed)
+        self._cursor_lock_cb.toggled.connect(self._on_any_value_changed)
 
         self._apply_responsive_grids(compact=False)
         self.apply_theme(theme)
@@ -643,9 +744,25 @@ class AutoClickerTab(QWidget):
         self._pick_btn.setToolTip(tr("clicker.pick_tooltip"))
         self._capture_key_btn.setText(
             tr("keypresser.capturing_btn")
-            if self._capturing_key
+            if self._capture_mode == "single"
             else tr("keypresser.capture_btn")
         )
+        self._burst_enabled_cb.setText(tr("clicker.burst_enabled"))
+        self._burst_count_lbl.setText(tr("clicker.burst_count"))
+        self._burst_pause_lbl.setText(tr("clicker.burst_pause"))
+        self._seq_title.setText(tr("clicker.seq_title"))
+        self._seq_add_btn.setText(
+            tr("keypresser.capturing_btn")
+            if self._capture_mode == "sequence"
+            else tr("clicker.seq_add_key")
+        )
+        self._seq_hold_lbl.setText(tr("clicker.seq_hold_ms"))
+        self._seq_up_btn.setText(tr("clicker.seq_up"))
+        self._seq_down_btn.setText(tr("clicker.seq_down"))
+        self._seq_remove_btn.setText(tr("clicker.seq_remove"))
+        self._seq_clear_btn.setText(tr("clicker.seq_clear"))
+        self._cursor_lock_cb.setText(tr("clicker.cursor_lock"))
+        self._cursor_lock_cb.setToolTip(tr("clicker.cursor_lock_tooltip"))
         self._click_title.setText(
             tr("clicker.card_key") if is_kb else tr("clicker.card_click")
         )
@@ -730,8 +847,35 @@ class AutoClickerTab(QWidget):
         if self._state != "idle" or self._other_busy:
             self._capture_key_btn.setChecked(False)
             return
+        self._start_key_capture("single")
+
+    def _on_seq_add_toggled(self, checked: bool) -> None:
+        if not checked:
+            self.cancel_key_capture()
+            return
+        if (
+            self._state != "idle"
+            or self._other_busy
+            or len(self._key_sequence) >= MAX_KEY_SEQUENCE_STEPS
+        ):
+            self._seq_add_btn.setChecked(False)
+            return
+        self._start_key_capture("sequence")
+
+    def _start_key_capture(self, mode: Literal["single", "sequence"]) -> None:
+        self.cancel_key_capture()
         self._capturing_key = True
-        self._capture_key_btn.setText(tr("keypresser.capturing_btn"))
+        self._capture_mode = mode
+        if mode == "single":
+            self._capture_key_btn.blockSignals(True)
+            self._capture_key_btn.setChecked(True)
+            self._capture_key_btn.setText(tr("keypresser.capturing_btn"))
+            self._capture_key_btn.blockSignals(False)
+        else:
+            self._seq_add_btn.blockSignals(True)
+            self._seq_add_btn.setChecked(True)
+            self._seq_add_btn.setText(tr("keypresser.capturing_btn"))
+            self._seq_add_btn.blockSignals(False)
         if self._on_key_capture_state_changed is not None:
             self._on_key_capture_state_changed(True)
         if self._use_hook_capture and self._hotkey_manager is not None:
@@ -757,18 +901,44 @@ class AutoClickerTab(QWidget):
     def _apply_captured_key(
         self, vk_code: int, scan_code: int, extended: bool, key_name: str
     ) -> None:
+        mode = self._capture_mode
+        resolved_name = key_name or format_static_key_name(vk_code, extended=extended)
+        if mode == "sequence":
+            if len(self._key_sequence) < MAX_KEY_SEQUENCE_STEPS and (
+                int(vk_code) > 0 or int(scan_code) > 0
+            ):
+                step = KeySequenceStep(
+                    vk_code=int(vk_code),
+                    scan_code=int(scan_code),
+                    extended=bool(extended),
+                    key_name=resolved_name,
+                    hold_ms=int(self._seq_hold_spin.value()),
+                )
+                self._key_sequence.append(step)
+                self._rebuild_seq_list(select_row=len(self._key_sequence) - 1)
+                self.cancel_key_capture()
+                self._on_any_value_changed()
+                return
+            self.cancel_key_capture()
+            return
+
         self._key_vk_code = int(vk_code)
         self._key_scan_code = int(scan_code)
         self._key_extended = bool(extended)
-        self._key_name = key_name or format_static_key_name(vk_code, extended=extended)
+        self._key_name = resolved_name
         self._key_badge.setText(self._key_name)
         self.cancel_key_capture()
         self._on_any_value_changed()
 
     def cancel_key_capture(self) -> None:
-        if not self._capturing_key and not self._capture_key_btn.isChecked():
+        if (
+            not self._capturing_key
+            and not self._capture_key_btn.isChecked()
+            and not self._seq_add_btn.isChecked()
+        ):
             return
         self._capturing_key = False
+        self._capture_mode = "none"
         if self._capture_session_id is not None and self._hotkey_manager is not None:
             sid = self._capture_session_id
             self._capture_session_id = None
@@ -779,8 +949,82 @@ class AutoClickerTab(QWidget):
         self._capture_key_btn.setChecked(False)
         self._capture_key_btn.setText(tr("keypresser.capture_btn"))
         self._capture_key_btn.blockSignals(False)
+        self._seq_add_btn.blockSignals(True)
+        self._seq_add_btn.setChecked(False)
+        self._seq_add_btn.setText(tr("clicker.seq_add_key"))
+        self._seq_add_btn.blockSignals(False)
         if self._on_key_capture_state_changed is not None:
             self._on_key_capture_state_changed(False)
+
+    # --- Sequenciador Cíclico de Teclas ---
+
+    def _rebuild_seq_list(self, *, select_row: int = -1) -> None:
+        self._seq_list.blockSignals(True)
+        self._seq_list.clear()
+        for idx, step in enumerate(self._key_sequence, start=1):
+            self._seq_list.addItem(f"{idx}. {step.key_name}  ({step.hold_ms} ms)")
+        if 0 <= select_row < len(self._key_sequence):
+            self._seq_list.setCurrentRow(select_row)
+        elif self._key_sequence:
+            self._seq_list.setCurrentRow(0)
+        self._seq_list.blockSignals(False)
+        self._sync_seq_hold_spin()
+
+    def _sync_seq_hold_spin(self) -> None:
+        row = self._seq_list.currentRow()
+        self._seq_hold_spin.blockSignals(True)
+        if 0 <= row < len(self._key_sequence):
+            self._seq_hold_spin.setValue(self._key_sequence[row].hold_ms)
+        self._seq_hold_spin.blockSignals(False)
+
+    def _on_seq_row_changed(self, _row: int) -> None:
+        self._sync_seq_hold_spin()
+        self._update_dynamic_controls()
+
+    def _on_seq_hold_changed(self, value: int) -> None:
+        row = self._seq_list.currentRow()
+        if not (0 <= row < len(self._key_sequence)):
+            return
+        step = self._key_sequence[row]
+        if step.hold_ms == int(value):
+            return
+        step.hold_ms = int(value)
+        item = self._seq_list.item(row)
+        if item is not None:
+            item.setText(f"{row + 1}. {step.key_name}  ({step.hold_ms} ms)")
+        self._on_any_value_changed()
+
+    def _move_seq_step(self, delta: int) -> None:
+        if self._state != "idle" or self._other_busy:
+            return
+        row = self._seq_list.currentRow()
+        target = row + delta
+        if not (0 <= row < len(self._key_sequence) and 0 <= target < len(self._key_sequence)):
+            return
+        self._key_sequence[row], self._key_sequence[target] = (
+            self._key_sequence[target],
+            self._key_sequence[row],
+        )
+        self._rebuild_seq_list(select_row=target)
+        self._on_any_value_changed()
+
+    def _on_seq_remove_clicked(self) -> None:
+        if self._state != "idle" or self._other_busy:
+            return
+        row = self._seq_list.currentRow()
+        if not (0 <= row < len(self._key_sequence)):
+            return
+        self._key_sequence.pop(row)
+        next_row = min(row, len(self._key_sequence) - 1)
+        self._rebuild_seq_list(select_row=next_row)
+        self._on_any_value_changed()
+
+    def _on_seq_clear_clicked(self) -> None:
+        if self._state != "idle" or self._other_busy or not self._key_sequence:
+            return
+        self._key_sequence.clear()
+        self._rebuild_seq_list(select_row=-1)
+        self._on_any_value_changed()
 
     def hideEvent(self, event: QHideEvent) -> None:
         self.cancel_key_capture()
@@ -843,6 +1087,20 @@ class AutoClickerTab(QWidget):
             key_name=self._key_name,
             key_hold_ms=hold_val if is_kb else self._saved_key_hold_ms,
             activation_mode="hold" if self._activation_combo.currentData() == "hold" else "toggle",
+            burst_enabled=self._burst_enabled_cb.isChecked(),
+            burst_count=int(self._burst_count_spin.value()),
+            burst_pause_ms=int(self._burst_pause_spin.value()),
+            key_sequence=[
+                KeySequenceStep(
+                    vk_code=step.vk_code,
+                    scan_code=step.scan_code,
+                    extended=step.extended,
+                    key_name=step.key_name,
+                    hold_ms=step.hold_ms,
+                )
+                for step in self._key_sequence
+            ],
+            cursor_lock_enabled=self._cursor_lock_cb.isChecked(),
         )
 
     def set_config(self, config: AutoClickerConfig) -> None:
@@ -861,11 +1119,15 @@ class AutoClickerTab(QWidget):
             self._rb_infinite,
             self._rb_count,
             self._repeat_count_spin,
+            self._burst_enabled_cb,
+            self._burst_count_spin,
+            self._burst_pause_spin,
             self._rb_current_pos,
             self._rb_fixed_pos,
             self._x_spin,
             self._y_spin,
             self._pos_jitter_spin,
+            self._cursor_lock_cb,
         )
         for w in widgets:
             w.blockSignals(True)
@@ -877,6 +1139,16 @@ class AutoClickerTab(QWidget):
         self._key_extended = config.key_extended
         self._key_name = config.key_name
         self._key_badge.setText(self._key_name)
+        self._key_sequence = [
+            KeySequenceStep(
+                vk_code=step.vk_code,
+                scan_code=step.scan_code,
+                extended=step.extended,
+                key_name=step.key_name,
+                hold_ms=step.hold_ms,
+            )
+            for step in config.key_sequence
+        ]
 
         self._hours_spin.setValue(config.hours)
         self._minutes_spin.setValue(config.minutes)
@@ -907,16 +1179,25 @@ class AutoClickerTab(QWidget):
         self._rb_infinite.setChecked(config.repeat_mode != "count")
         self._repeat_count_spin.setValue(config.repeat_count)
 
+        self._burst_enabled_cb.setChecked(config.burst_enabled)
+        self._burst_count_spin.setValue(config.burst_count)
+        self._burst_pause_spin.setValue(config.burst_pause_ms)
+
         self._rb_fixed_pos.setChecked(config.position_mode == "fixed")
         self._rb_current_pos.setChecked(config.position_mode != "fixed")
         self._x_spin.setValue(config.fixed_x)
         self._y_spin.setValue(config.fixed_y)
         self._pos_jitter_spin.setValue(config.position_jitter_px)
+        self._cursor_lock_cb.setChecked(config.cursor_lock_enabled)
 
         for w in widgets:
             w.blockSignals(False)
+        self._rebuild_seq_list(select_row=0 if self._key_sequence else -1)
         self.set_click_count(self._last_click_count)
         self._update_dynamic_controls()
+
+    def set_operations_busy(self, busy: bool) -> None:
+        self.set_runtime_state(self._state, other_busy=bool(busy))
 
     def set_picked_position(self, x: int, y: int) -> None:
         self._rb_fixed_pos.setChecked(True)
@@ -956,11 +1237,22 @@ class AutoClickerTab(QWidget):
             self._rb_infinite,
             self._rb_count,
             self._repeat_count_spin,
+            self._burst_enabled_cb,
+            self._burst_count_spin,
+            self._burst_pause_spin,
+            self._seq_list,
+            self._seq_add_btn,
+            self._seq_hold_spin,
+            self._seq_up_btn,
+            self._seq_down_btn,
+            self._seq_remove_btn,
+            self._seq_clear_btn,
             self._rb_current_pos,
             self._rb_fixed_pos,
             self._x_spin,
             self._y_spin,
             self._pos_jitter_spin,
+            self._cursor_lock_cb,
         ):
             w.setEnabled(not active)
 
@@ -1001,20 +1293,50 @@ class AutoClickerTab(QWidget):
         self._button_combo.setVisible(not is_kb)
         self._key_label.setVisible(is_kb)
         self._key_row_widget.setVisible(is_kb)
+        self._seq_card.setVisible(is_kb)
         self._pos_card.setVisible(not is_kb)
+        self._cursor_lock_cb.setVisible(not is_kb)
+
+        is_hold = self._type_combo.currentData() == "hold"
+        if is_hold:
+            self._seq_hint_lbl.setText(tr("clicker.seq_hold_hint"))
+            self._seq_hint_lbl.setVisible(True)
+        elif not self._key_sequence:
+            self._seq_hint_lbl.setText(tr("clicker.seq_empty_hint"))
+            self._seq_hint_lbl.setVisible(True)
+        else:
+            self._seq_hint_lbl.setVisible(False)
 
         if self._state == "idle" and not self._other_busy:
-            is_hold = self._type_combo.currentData() == "hold"
             self._repeat_count_spin.setEnabled(
                 self._rb_count.isChecked() and not is_hold
             )
             self._rb_count.setEnabled(not is_hold)
             self._rb_infinite.setEnabled(not is_hold)
             self._hold_ms_spin.setEnabled(not is_hold)
+            self._burst_enabled_cb.setEnabled(not is_hold)
+            burst_on = self._burst_enabled_cb.isChecked() and not is_hold
+            self._burst_count_spin.setEnabled(burst_on)
+            self._burst_pause_spin.setEnabled(burst_on)
             fixed = self._rb_fixed_pos.isChecked() and not is_kb
             self._x_spin.setEnabled(fixed)
             self._y_spin.setEnabled(fixed)
             self._pos_jitter_spin.setEnabled(fixed)
+            self._cursor_lock_cb.setEnabled(not is_kb)
+
+            seq_row = self._seq_list.currentRow()
+            seq_len = len(self._key_sequence)
+            seq_has_sel = 0 <= seq_row < seq_len
+            self._seq_add_btn.setEnabled(
+                is_kb and not is_hold and seq_len < MAX_KEY_SEQUENCE_STEPS
+            )
+            self._seq_hold_spin.setEnabled(is_kb and not is_hold and seq_has_sel)
+            self._seq_up_btn.setEnabled(is_kb and not is_hold and seq_row > 0)
+            self._seq_down_btn.setEnabled(
+                is_kb and not is_hold and seq_has_sel and seq_row < seq_len - 1
+            )
+            self._seq_remove_btn.setEnabled(is_kb and not is_hold and seq_has_sel)
+            self._seq_clear_btn.setEnabled(is_kb and not is_hold and seq_len > 0)
 
         if int(self._hold_ms_spin.value()) == 0:
             self._hold_ms_spin.setToolTip(
@@ -1032,6 +1354,8 @@ class AutoClickerTab(QWidget):
         self._extras_host.sync_height()
         self._fixed_host.sync_height()
         self._activation_host.sync_height()
+        self._burst_host.sync_height()
+        self._seq_controls_host.sync_height()
         self._refresh_hold_warning()
 
         normal_ms_tip = tr("clicker.normal_ms_tooltip")

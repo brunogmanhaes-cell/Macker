@@ -42,6 +42,9 @@ WM_QUIT = 0x0012
 WM_USER = 0x0400
 PM_NOREMOVE = 0x0000
 
+# Códigos de erro Win32
+ERROR_ACCESS_DENIED = 5
+
 # Flags dos hooks de baixo nível
 LLKHF_EXTENDED = 0x0001
 LLKHF_LOWER_IL_INJECTED = 0x0002
@@ -224,6 +227,9 @@ user32.GetSystemMetrics.restype = ctypes.c_int
 
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+
+user32.ClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
+user32.ClipCursor.restype = wintypes.BOOL
 
 user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
 user32.MapVirtualKeyW.restype = wintypes.UINT

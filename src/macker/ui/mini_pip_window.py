@@ -44,13 +44,14 @@ def _repolish(widget: QWidget) -> None:
 class MiniPipWindow(QWidget):
     """Mini janela Always-on-Top arrastável que se adapta ao contexto (Macro ou Auto Clicker)."""
 
-    expand_requested = Signal(str)  # "macro" | "autoclicker"
-    mode_switched = Signal(str)     # "macro" | "autoclicker"
+    expand_requested = Signal(str)  # "macro" | "autoclicker" | "keyholder"
+    mode_switched = Signal(str)     # "macro" | "autoclicker" | "keyholder"
     record_requested = Signal()
     play_requested = Signal()
     infinity_toggled = Signal(bool)
     library_macro_selected = Signal(str)
     clicker_toggle_requested = Signal()
+    keyholder_toggle_all_requested = Signal()
     preset_selected = Signal(str)
     profile_selected = Signal(str)
     position_changed = Signal(int, int)
@@ -69,6 +70,9 @@ class MiniPipWindow(QWidget):
         self._recording = False
         self._playback_state: PlaybackState = "idle"
         self._clicker_state: ClickerState = "idle"
+        self._keyholder_state: str = "idle"
+        self._keyholder_active_count = 0
+        self._keyholder_total_slots = 0
         self._countdown_kind: str | None = None
         self._countdown_left = 0
         self._pending_macro_library: tuple[list[LibraryMacroEntry], str, str | None] | None = None
@@ -92,28 +96,52 @@ class MiniPipWindow(QWidget):
         self._frame = QFrame()
         self._frame.setObjectName("pipFrame")
         frame_layout = QVBoxLayout(self._frame)
-        frame_layout.setContentsMargins(10, 8, 10, 9)
+        frame_layout.setContentsMargins(8, 8, 8, 9)
         frame_layout.setSpacing(7)
         outer.addWidget(self._frame)
 
         # --- Cabeçalho compacto e arrastável ---
         top_row = QHBoxLayout()
-        top_row.setSpacing(6)
+        top_row.setSpacing(3)
 
         self._icon_lbl = QLabel()
         self._icon_lbl.setPixmap(load_app_icon().pixmap(16, 16))
         top_row.addWidget(self._icon_lbl)
 
-        self._btn_mode_macro = QPushButton("Macro")
+        compact_switch_qss = "padding: 2px 5px; font-size: 10px;"
+
+        self._btn_mode_macro = QPushButton(tr("pip.mode_macro"))
         self._btn_mode_macro.setObjectName("pipSwitchBtn")
         self._btn_mode_macro.setProperty("active", "true")
+        self._btn_mode_macro.setStyleSheet(compact_switch_qss)
+        self._btn_mode_macro.setMinimumWidth(0)
+        self._btn_mode_macro.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
         self._btn_mode_macro.clicked.connect(lambda: self._switch_mode("macro", emit=True))
 
-        self._btn_mode_clicker = QPushButton("Clicker")
+        self._btn_mode_clicker = QPushButton(tr("pip.mode_clicker"))
         self._btn_mode_clicker.setObjectName("pipSwitchBtn")
         self._btn_mode_clicker.setProperty("active", "false")
+        self._btn_mode_clicker.setStyleSheet(compact_switch_qss)
+        self._btn_mode_clicker.setMinimumWidth(0)
+        self._btn_mode_clicker.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
         self._btn_mode_clicker.clicked.connect(
             lambda: self._switch_mode("autoclicker", emit=True)
+        )
+
+        self._btn_mode_keyholder = QPushButton(tr("pip.mode_keyholder"))
+        self._btn_mode_keyholder.setObjectName("pipSwitchBtn")
+        self._btn_mode_keyholder.setProperty("active", "false")
+        self._btn_mode_keyholder.setStyleSheet(compact_switch_qss)
+        self._btn_mode_keyholder.setMinimumWidth(0)
+        self._btn_mode_keyholder.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        self._btn_mode_keyholder.clicked.connect(
+            lambda: self._switch_mode("keyholder", emit=True)
         )
 
         self._status_pill = QLabel("PRONTO")
@@ -125,8 +153,8 @@ class MiniPipWindow(QWidget):
         self._profile_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self._profile_combo.setMinimumContentsLength(6)
-        self._profile_combo.setMaximumWidth(120)
+        self._profile_combo.setMinimumContentsLength(5)
+        self._profile_combo.setMaximumWidth(86)
         self._profile_combo.setToolTip(tr("profiles.active_label"))
         self._profile_combo.addItem("Padrão", DEFAULT_PROFILE_ID)
         self._profile_combo.activated.connect(self._on_profile_activated)
@@ -143,6 +171,7 @@ class MiniPipWindow(QWidget):
 
         top_row.addWidget(self._btn_mode_macro)
         top_row.addWidget(self._btn_mode_clicker)
+        top_row.addWidget(self._btn_mode_keyholder)
         top_row.addWidget(self._profile_combo)
         top_row.addStretch(1)
         top_row.addWidget(self._status_pill)
@@ -257,6 +286,41 @@ class MiniPipWindow(QWidget):
         c_lay.addWidget(self._clicker_meta)
         self._stack.addWidget(clicker_page)
 
+        # Página 2: PiP do Key Holder
+        keyholder_page = QWidget()
+        k_lay = QVBoxLayout(keyholder_page)
+        k_lay.setContentsMargins(0, 0, 0, 0)
+        k_lay.setSpacing(6)
+
+        k_top = QHBoxLayout()
+        k_top.setSpacing(6)
+        self._keyholder_summary = QLabel(
+            tr("keyholder.active_count", active=0, total=0)
+        )
+        self._keyholder_summary.setObjectName("pipTitle")
+        self._keyholder_badge = QLabel("0/0")
+        self._keyholder_badge.setObjectName("counterBadge")
+        self._keyholder_badge.setMinimumWidth(52)
+        self._keyholder_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        k_top.addWidget(self._keyholder_summary, 1)
+        k_top.addWidget(self._keyholder_badge)
+        k_lay.addLayout(k_top)
+
+        self._keyholder_btn = QPushButton(tr("keyholder.start_all"))
+        self._keyholder_btn.setObjectName("clickerToggleBtn")
+        self._keyholder_btn.setProperty("state", "idle")
+        self._keyholder_btn.setIconSize(QSize(14, 14))
+        self._keyholder_btn.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._keyholder_btn.clicked.connect(self.keyholder_toggle_all_requested.emit)
+        k_lay.addWidget(self._keyholder_btn)
+
+        self._keyholder_meta = QLabel(tr("keyholder.status_idle"))
+        self._keyholder_meta.setObjectName("pipMeta")
+        k_lay.addWidget(self._keyholder_meta)
+        self._stack.addWidget(keyholder_page)
+
         self.apply_theme(theme)
         self._apply_opacity()
         self.adjustSize()
@@ -269,13 +333,22 @@ class MiniPipWindow(QWidget):
         self._switch_mode(mode, emit=False)
 
     def _switch_mode(self, mode: PipMode, *, emit: bool) -> None:
-        self._mode = "autoclicker" if mode == "autoclicker" else "macro"
-        is_macro = self._mode == "macro"
-        self._stack.setCurrentIndex(0 if is_macro else 1)
-        self._btn_mode_macro.setProperty("active", "true" if is_macro else "false")
-        self._btn_mode_clicker.setProperty("active", "false" if is_macro else "true")
+        if mode == "autoclicker":
+            self._mode = "autoclicker"
+            idx = 1
+        elif mode == "keyholder":
+            self._mode = "keyholder"
+            idx = 2
+        else:
+            self._mode = "macro"
+            idx = 0
+        self._stack.setCurrentIndex(idx)
+        self._btn_mode_macro.setProperty("active", "true" if idx == 0 else "false")
+        self._btn_mode_clicker.setProperty("active", "true" if idx == 1 else "false")
+        self._btn_mode_keyholder.setProperty("active", "true" if idx == 2 else "false")
         _repolish(self._btn_mode_macro)
         _repolish(self._btn_mode_clicker)
+        _repolish(self._btn_mode_keyholder)
         self.adjustSize()
         if emit:
             self.mode_switched.emit(self._mode)
@@ -585,10 +658,37 @@ class MiniPipWindow(QWidget):
     def set_clicker_clicks(self, clicks: int) -> None:
         self._clicks_badge.setText(str(clicks))
 
+    def update_keyholder_view(
+        self, *, active_count: int, total_slots: int, state: str
+    ) -> None:
+        self._keyholder_active_count = max(0, int(active_count))
+        self._keyholder_total_slots = max(0, int(total_slots))
+        self._keyholder_state = str(state or "idle")
+        self._keyholder_summary.setText(
+            tr(
+                "keyholder.active_count",
+                active=self._keyholder_active_count,
+                total=self._keyholder_total_slots,
+            )
+        )
+        self._keyholder_badge.setText(
+            f"{self._keyholder_active_count}/{self._keyholder_total_slots}"
+        )
+        if self._keyholder_state == "paused_focus":
+            self._keyholder_meta.setText(tr("keyholder.status_paused_focus"))
+        elif self._keyholder_state == "paused_user":
+            self._keyholder_meta.setText(tr("keyholder.status_paused_key"))
+        elif self._keyholder_state == "running" or self._keyholder_active_count > 0:
+            self._keyholder_meta.setText(tr("keyholder.status_holding"))
+        else:
+            self._keyholder_meta.setText(tr("keyholder.status_idle"))
+        self._refresh_buttons()
+
     def retranslate_ui(self) -> None:
         self.setWindowTitle(tr("pip.window_title"))
         self._btn_mode_macro.setText(tr("pip.mode_macro"))
         self._btn_mode_clicker.setText(tr("pip.mode_clicker"))
+        self._btn_mode_keyholder.setText(tr("pip.mode_keyholder"))
         self._expand_btn.setToolTip(tr("pip.expand_tooltip"))
         self._macro_lib_combo.setToolTip(tr("pip.macro_combo_tooltip"))
         self._profile_combo.setToolTip(tr("profiles.active_label"))
@@ -596,6 +696,11 @@ class MiniPipWindow(QWidget):
         if self._preset_combo.count() > 0:
             self._preset_combo.setItemText(0, tr("common.custom"))
         self._preset_combo.blockSignals(False)
+        self.update_keyholder_view(
+            active_count=self._keyholder_active_count,
+            total_slots=self._keyholder_total_slots,
+            state=self._keyholder_state,
+        )
         self._refresh_buttons()
 
     def _refresh_buttons(self) -> None:
@@ -661,6 +766,27 @@ class MiniPipWindow(QWidget):
             self._clicker_btn.setText(tr("clicker.start"))
             self._clicker_btn.setIcon(make_icon("play", t["accent_fg"], 14))
         _repolish(self._clicker_btn)
+
+        kh_active = (
+            self._keyholder_state != "idle" or self._keyholder_active_count > 0
+        )
+        if self._keyholder_state == "paused_focus":
+            self._keyholder_btn.setProperty("state", "paused_focus")
+            self._keyholder_btn.setText(tr("keyholder.stop_all"))
+            self._keyholder_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif self._keyholder_state == "paused_user":
+            self._keyholder_btn.setProperty("state", "paused_user")
+            self._keyholder_btn.setText(tr("keyholder.stop_all"))
+            self._keyholder_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        elif kh_active:
+            self._keyholder_btn.setProperty("state", "running")
+            self._keyholder_btn.setText(tr("keyholder.stop_all"))
+            self._keyholder_btn.setIcon(make_icon("stop", "#FFFFFF", 14))
+        else:
+            self._keyholder_btn.setProperty("state", "idle")
+            self._keyholder_btn.setText(tr("keyholder.start_all"))
+            self._keyholder_btn.setIcon(make_icon("play", t["accent_fg"], 14))
+        _repolish(self._keyholder_btn)
 
     # --- Handlers internos & Drag / Auto-fade ---
 

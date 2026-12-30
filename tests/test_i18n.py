@@ -109,7 +109,7 @@ def test_main_window_live_retranslate_pt_en_pt_and_680x480_geometry(
         win._on_language_changed("en_US")
         qt_app.processEvents()
         assert get_language() == "en_US"
-        assert win.PAGE_TITLES == ("Macro", "Auto Clicker", "Settings")
+        assert win.PAGE_TITLES == ("Macro", "Auto Clicker", "Key Holder", "Settings")
         assert win._macro_tab._record_btn.text() == "Record"
         assert win._macro_tab._play_btn.text() == "Play"
         assert win._clicker_tab._toggle_btn.text() == "Start"

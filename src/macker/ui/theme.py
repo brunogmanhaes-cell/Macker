@@ -1429,6 +1429,12 @@ def make_icon(name: str, color: str, size: int = 16) -> QIcon:
         p.drawLine(QPointF(s * 0.34, s * 0.36), QPointF(s * 0.50, s * 0.50))
         p.drawLine(QPointF(s * 0.34, s * 0.64), QPointF(s * 0.50, s * 0.50))
         p.drawLine(QPointF(s * 0.54, s * 0.64), QPointF(s * 0.70, s * 0.64))
+    elif name == "keyholder":
+        p.drawArc(QRectF(s * 0.30, s * 0.14, s * 0.40, s * 0.38), 0, 180 * 16)
+        p.drawLine(QPointF(s * 0.30, s * 0.33), QPointF(s * 0.30, s * 0.44))
+        p.drawLine(QPointF(s * 0.70, s * 0.33), QPointF(s * 0.70, s * 0.44))
+        p.drawRoundedRect(QRectF(s * 0.20, s * 0.44, s * 0.60, s * 0.42), 2.0, 2.0)
+        p.drawLine(QPointF(s * 0.50, s * 0.59), QPointF(s * 0.50, s * 0.72))
 
     p.end()
     return QIcon(pm)

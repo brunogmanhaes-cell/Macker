@@ -21,6 +21,7 @@ from .key_names import (
     MOUSE_TRIGGER_VKS,
     SHIFT_VKS,
     format_static_key_name,
+    format_trigger_name,
 )
 
 _logger = logging.getLogger(__name__)
@@ -57,12 +58,37 @@ VALID_THEMES: tuple[ThemeMode, ...] = (
     "obsidian_amber",
     "nord",
 )
-PipMode = Literal["macro", "autoclicker"]
+PipMode = Literal["macro", "autoclicker", "keyholder"]
+VALID_PIP_MODES: tuple[PipMode, ...] = ("macro", "autoclicker", "keyholder")
 TimelineViewMode = Literal["table", "timeline"]
 VALID_TIMELINE_VIEW_MODES: tuple[TimelineViewMode, ...] = ("table", "timeline")
+HotkeyTriggerKind = Literal["key", "mouse_x", "wheel_up", "wheel_down"]
+VALID_HOTKEY_TRIGGER_KINDS: tuple[HotkeyTriggerKind, ...] = (
+    "key",
+    "mouse_x",
+    "wheel_up",
+    "wheel_down",
+)
+DynamicHotkeyTargetKind = Literal["macro", "autoclicker_preset", "keyholder_slot"]
+VALID_DYNAMIC_HOTKEY_TARGET_KINDS: tuple[DynamicHotkeyTargetKind, ...] = (
+    "macro",
+    "autoclicker_preset",
+    "keyholder_slot",
+)
+TargetLostAction = Literal["pause", "stop", "alert"]
+VALID_TARGET_LOST_ACTIONS: tuple[TargetLostAction, ...] = ("pause", "stop", "alert")
+KeyHolderTargetKind = Literal["keyboard", "mouse"]
+VALID_KEY_HOLDER_TARGET_KINDS: tuple[KeyHolderTargetKind, ...] = ("keyboard", "mouse")
 
 DEFAULT_PROFILE_ID = "default"
 MIN_AUTOCLICKER_INTERVAL_MS = 10
+MIN_AUTO_REPRESS_MS = 50
+MAX_AUTO_REPRESS_MS = 60_000
+DEFAULT_DOUBLE_TAP_WINDOW_MS = 300
+DEFAULT_TARGET_LOST_TIMEOUT_S = 10
+MAX_KEY_HOLDER_SLOTS = 32
+MAX_KEY_SEQUENCE_STEPS = 32
+_MAX_PRESS_TO_RELEASE_VKS = 8
 
 
 def _strict_int(value: Any, field_name: str, min_val: int, max_val: int) -> int:
@@ -101,16 +127,72 @@ def _optional_int(value: Any, min_val: int, max_val: int) -> int | None:
     return max(min_val, min(max_val, num))
 
 
+def _sanitize_vk_list(raw: Any, *, max_items: int = _MAX_PRESS_TO_RELEASE_VKS) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    result: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool) or item is None:
+            continue
+        if isinstance(item, float) and not math.isfinite(item):
+            continue
+        try:
+            vk = int(item)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= vk <= 0xFF) or vk in seen:
+            continue
+        seen.add(vk)
+        result.append(vk)
+        if len(result) >= max_items:
+            break
+    return result
+
+
+def _normalize_auto_repress_ms(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    if num <= 0:
+        return 0
+    return max(MIN_AUTO_REPRESS_MS, min(MAX_AUTO_REPRESS_MS, num))
+
+
 @dataclass
 class HotkeyBinding:
-    """Combinação de atalho global (ex.: Ctrl+F1, Shift+Esc, ou tecla simples F8)."""
+    """Combinação de atalho global (ex.: Ctrl+F1, Shift+Esc, Wheel Up ou duplo-toque)."""
 
-    vk_code: int
+    vk_code: int = 0
     ctrl: bool = False
     shift: bool = False
     alt: bool = False
+    trigger_kind: HotkeyTriggerKind = "key"
+    double_tap: bool = False
+    double_tap_window_ms: int = DEFAULT_DOUBLE_TAP_WINDOW_MS
+    swallow: bool = False
 
     def __post_init__(self) -> None:
+        if self.trigger_kind not in VALID_HOTKEY_TRIGGER_KINDS:
+            raise ValueError(f"trigger_kind inválido: {self.trigger_kind!r}")
+        self.ctrl = bool(self.ctrl)
+        self.shift = bool(self.shift)
+        self.alt = bool(self.alt)
+        self.double_tap = bool(self.double_tap)
+        self.double_tap_window_ms = _safe_int(
+            self.double_tap_window_ms, DEFAULT_DOUBLE_TAP_WINDOW_MS, 100, 1000
+        )
+        self.swallow = bool(self.swallow)
+
+        if self.trigger_kind in ("wheel_up", "wheel_down"):
+            self.vk_code = 0
+            return
+
         if isinstance(self.vk_code, bool) or self.vk_code is None:
             raise ValueError(f"vk_code inválido: {self.vk_code!r}")
         if isinstance(self.vk_code, float) and not math.isfinite(self.vk_code):
@@ -122,9 +204,8 @@ class HotkeyBinding:
         if not (1 <= vk <= 0xFF):
             raise ValueError(f"vk_code deve estar entre 1 e 255: {vk}")
         self.vk_code = vk
-        self.ctrl = bool(self.ctrl)
-        self.shift = bool(self.shift)
-        self.alt = bool(self.alt)
+        if self.trigger_kind == "key" and vk in MOUSE_TRIGGER_VKS:
+            self.trigger_kind = "mouse_x"
 
         if vk in CTRL_VKS:
             self.ctrl = False
@@ -135,6 +216,22 @@ class HotkeyBinding:
 
     def signature(self) -> tuple[int, bool, bool, bool]:
         return (self.vk_code, self.ctrl, self.shift, self.alt)
+
+    def trigger_signature(
+        self,
+    ) -> tuple[HotkeyTriggerKind, int, bool, bool, bool, bool]:
+        return (
+            self.trigger_kind,
+            self.vk_code,
+            self.ctrl,
+            self.shift,
+            self.alt,
+            self.double_tap,
+        )
+
+    @property
+    def is_wheel_trigger(self) -> bool:
+        return self.trigger_kind in ("wheel_up", "wheel_down")
 
     @property
     def is_mouse_button(self) -> bool:
@@ -156,12 +253,47 @@ class HotkeyBinding:
         shift: bool = False,
         alt: bool = False,
     ) -> bool:
+        if self.is_wheel_trigger:
+            return False
+        if isinstance(vk_code, bool) or vk_code is None:
+            return False
+        try:
+            vk = int(vk_code)
+        except (TypeError, ValueError):
+            return False
         return (
-            self.vk_code == int(vk_code)
+            self.vk_code == vk
             and self.ctrl == bool(ctrl)
             and self.shift == bool(shift)
             and self.alt == bool(alt)
         )
+
+    def matches_trigger(
+        self,
+        trigger_kind: HotkeyTriggerKind,
+        vk_code: int,
+        *,
+        ctrl: bool = False,
+        shift: bool = False,
+        alt: bool = False,
+    ) -> bool:
+        if self.trigger_kind != trigger_kind:
+            return False
+        if (
+            self.ctrl != bool(ctrl)
+            or self.shift != bool(shift)
+            or self.alt != bool(alt)
+        ):
+            return False
+        if self.is_wheel_trigger:
+            return True
+        if isinstance(vk_code, bool) or vk_code is None:
+            return False
+        try:
+            vk = int(vk_code)
+        except (TypeError, ValueError):
+            return False
+        return self.vk_code == vk
 
     def format_label(
         self, key_name_resolver: Callable[[int], str] | None = None
@@ -173,26 +305,78 @@ class HotkeyBinding:
             parts.append("Shift")
         if self.alt:
             parts.append("Alt")
-        if key_name_resolver is None:
+        if self.is_wheel_trigger:
+            parts.append(format_trigger_name(self.trigger_kind, 0))
+        elif key_name_resolver is None:
             parts.append(format_static_key_name(self.vk_code))
         else:
             parts.append(key_name_resolver(self.vk_code))
-        return "+".join(parts)
+        label = "+".join(parts)
+        if self.double_tap:
+            label += " (2\u00d7)"
+        return label
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "vk_code": self.vk_code,
             "ctrl": self.ctrl,
             "shift": self.shift,
             "alt": self.alt,
         }
+        if self.trigger_kind != "key":
+            payload["trigger_kind"] = self.trigger_kind
+        if self.double_tap:
+            payload["double_tap"] = True
+        if self.double_tap or self.double_tap_window_ms != DEFAULT_DOUBLE_TAP_WINDOW_MS:
+            payload["double_tap_window_ms"] = self.double_tap_window_ms
+        if self.swallow:
+            payload["swallow"] = True
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> HotkeyBinding | None:
         if not data or not isinstance(data, dict):
             return None
+
+        raw_kind = data.get("trigger_kind", "key")
+        if raw_kind is None:
+            trigger_kind: HotkeyTriggerKind = "key"
+        elif isinstance(raw_kind, str) and raw_kind in VALID_HOTKEY_TRIGGER_KINDS:
+            trigger_kind = raw_kind  # type: ignore[assignment]
+        else:
+            _logger.warning("Ignorando HotkeyBinding com trigger_kind inválido: %r", raw_kind)
+            return None
+
+        double_tap = bool(data.get("double_tap", False))
+        double_tap_window_ms = _safe_int(
+            data.get("double_tap_window_ms", DEFAULT_DOUBLE_TAP_WINDOW_MS),
+            DEFAULT_DOUBLE_TAP_WINDOW_MS,
+            100,
+            1000,
+        )
+        swallow = bool(data.get("swallow", False))
+        ctrl = bool(data.get("ctrl", False))
+        shift = bool(data.get("shift", False))
+        alt = bool(data.get("alt", False))
+
+        if trigger_kind in ("wheel_up", "wheel_down"):
+            return cls(
+                vk_code=0,
+                ctrl=ctrl,
+                shift=shift,
+                alt=alt,
+                trigger_kind=trigger_kind,
+                double_tap=double_tap,
+                double_tap_window_ms=double_tap_window_ms,
+                swallow=swallow,
+            )
+
         raw_vk = data.get("vk_code")
-        if isinstance(raw_vk, bool) or raw_vk is None:
+        if (
+            isinstance(raw_vk, bool)
+            or raw_vk is None
+            or (isinstance(raw_vk, float) and not math.isfinite(raw_vk))
+        ):
             if raw_vk is not None:
                 _logger.warning("Ignorando HotkeyBinding com vk_code inválido: %r", raw_vk)
             return None
@@ -203,12 +387,297 @@ class HotkeyBinding:
                 return None
             return cls(
                 vk_code=vk,
-                ctrl=bool(data.get("ctrl", False)),
-                shift=bool(data.get("shift", False)),
-                alt=bool(data.get("alt", False)),
+                ctrl=ctrl,
+                shift=shift,
+                alt=alt,
+                trigger_kind=trigger_kind,
+                double_tap=double_tap,
+                double_tap_window_ms=double_tap_window_ms,
+                swallow=swallow,
             )
         except (TypeError, ValueError) as exc:
             _logger.warning("Ignorando HotkeyBinding inválido (%s): %r", exc, data)
+            return None
+
+
+@dataclass
+class DynamicHotkeyBinding:
+    """Atalho dinâmico vinculado a uma macro, preset de clicker ou slot de Key Holder."""
+
+    id: str
+    target_kind: DynamicHotkeyTargetKind
+    target_ref: str
+    binding: HotkeyBinding
+    enabled: bool = True
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        raw_id = str(self.id or "").strip()
+        if not raw_id:
+            raise ValueError("DynamicHotkeyBinding.id não pode ser vazio.")
+        if self.target_kind not in VALID_DYNAMIC_HOTKEY_TARGET_KINDS:
+            raise ValueError(f"target_kind inválido: {self.target_kind!r}")
+        raw_ref = str(self.target_ref or "").strip()
+        if not raw_ref:
+            raise ValueError("DynamicHotkeyBinding.target_ref não pode ser vazio.")
+        if not isinstance(self.binding, HotkeyBinding):
+            raise ValueError("DynamicHotkeyBinding.binding deve ser HotkeyBinding.")
+        self.id = raw_id
+        self.target_ref = raw_ref
+        self.enabled = bool(self.enabled)
+        self.label = str(self.label or "").strip()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "target_kind": self.target_kind,
+            "target_ref": self.target_ref,
+            "binding": self.binding.to_dict(),
+            "enabled": self.enabled,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> DynamicHotkeyBinding | None:
+        if not isinstance(data, dict):
+            if data is not None:
+                _logger.warning("Ignorando DynamicHotkeyBinding não-objeto: %r", data)
+            return None
+        raw_id = str(data.get("id") or "").strip()
+        raw_kind = data.get("target_kind")
+        raw_ref = str(data.get("target_ref") or "").strip()
+        if not raw_id or raw_kind not in VALID_DYNAMIC_HOTKEY_TARGET_KINDS or not raw_ref:
+            _logger.warning("Ignorando DynamicHotkeyBinding inválido: %r", data)
+            return None
+        binding = HotkeyBinding.from_dict(data.get("binding"))
+        if binding is None:
+            _logger.warning("Ignorando DynamicHotkeyBinding com binding inválido: %r", data)
+            return None
+        raw_enabled = data.get("enabled", True)
+        return cls(
+            id=raw_id,
+            target_kind=raw_kind,  # type: ignore[arg-type]
+            target_ref=raw_ref,
+            binding=binding,
+            enabled=True if raw_enabled is None else bool(raw_enabled),
+            label=str(data.get("label") or "").strip(),
+        )
+
+
+@dataclass
+class KeyHolderSlot:
+    """Slot individual do Key Holder (tecla ou botão de mouse mantido pressionado)."""
+
+    id: str
+    label: str = ""
+    enabled: bool = True
+    target_kind: KeyHolderTargetKind = "keyboard"
+    vk_code: int = 0x57
+    scan_code: int = 0
+    extended: bool = False
+    key_name: str = "W"
+    mouse_button: AutoClickerButton = "left"
+    activation_mode: ActivationMode = "toggle"
+    auto_repress_ms: int = 0
+    press_to_release_vks: list[int] = field(default_factory=list)
+    respect_target_window: bool = True
+
+    def __post_init__(self) -> None:
+        raw_id = str(self.id or "").strip()
+        if not raw_id:
+            raise ValueError("KeyHolderSlot.id não pode ser vazio.")
+        self.id = raw_id
+        self.label = str(self.label or "").strip()
+        self.enabled = bool(self.enabled)
+        if self.target_kind not in VALID_KEY_HOLDER_TARGET_KINDS:
+            self.target_kind = "keyboard"
+        self.vk_code = _safe_int(self.vk_code, 0x57, 0, 0xFF)
+        self.scan_code = _safe_int(self.scan_code, 0, 0, 0xFFFF)
+        self.extended = bool(self.extended)
+        raw_name = str(self.key_name or "").strip()
+        self.key_name = raw_name or format_static_key_name(
+            self.vk_code, extended=self.extended
+        )
+        if self.mouse_button not in _VALID_AUTOCLICKER_BUTTONS:
+            self.mouse_button = "left"
+        if self.activation_mode not in ("toggle", "hold"):
+            self.activation_mode = "toggle"
+        self.auto_repress_ms = _normalize_auto_repress_ms(self.auto_repress_ms)
+        self.press_to_release_vks = _sanitize_vk_list(
+            self.press_to_release_vks, max_items=_MAX_PRESS_TO_RELEASE_VKS
+        )
+        self.respect_target_window = bool(self.respect_target_window)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "enabled": self.enabled,
+            "target_kind": self.target_kind,
+            "vk_code": self.vk_code,
+            "scan_code": self.scan_code,
+            "extended": self.extended,
+            "key_name": self.key_name,
+            "mouse_button": self.mouse_button,
+            "activation_mode": self.activation_mode,
+            "auto_repress_ms": self.auto_repress_ms,
+            "press_to_release_vks": list(self.press_to_release_vks),
+            "respect_target_window": self.respect_target_window,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> KeyHolderSlot | None:
+        if not isinstance(data, dict):
+            if data is not None:
+                _logger.warning("Ignorando KeyHolderSlot não-objeto: %r", data)
+            return None
+        raw_id = str(data.get("id") or "").strip()
+        if not raw_id:
+            _logger.warning("Ignorando KeyHolderSlot sem id válido: %r", data)
+            return None
+        raw_enabled = data.get("enabled", True)
+        raw_respect = data.get("respect_target_window", True)
+        raw_target = data.get("target_kind", "keyboard")
+        if raw_target not in VALID_KEY_HOLDER_TARGET_KINDS:
+            _logger.warning(
+                "KeyHolderSlot '%s' com target_kind inválido (%r); usando 'keyboard'.",
+                raw_id,
+                raw_target,
+            )
+            raw_target = "keyboard"
+        raw_button = data.get("mouse_button", "left")
+        if raw_button not in _VALID_AUTOCLICKER_BUTTONS:
+            raw_button = "left"
+        raw_activation = data.get("activation_mode", "toggle")
+        if raw_activation not in ("toggle", "hold"):
+            raw_activation = "toggle"
+        return cls(
+            id=raw_id,
+            label=str(data.get("label") or "").strip(),
+            enabled=True if raw_enabled is None else bool(raw_enabled),
+            target_kind=raw_target,  # type: ignore[arg-type]
+            vk_code=_safe_int(data.get("vk_code", 0x57), 0x57, 0, 0xFF),
+            scan_code=_safe_int(data.get("scan_code", 0), 0, 0, 0xFFFF),
+            extended=bool(data.get("extended", False)),
+            key_name=str(data.get("key_name") or ""),
+            mouse_button=raw_button,  # type: ignore[arg-type]
+            activation_mode=raw_activation,  # type: ignore[arg-type]
+            auto_repress_ms=_normalize_auto_repress_ms(data.get("auto_repress_ms", 0)),
+            press_to_release_vks=_sanitize_vk_list(
+                data.get("press_to_release_vks"), max_items=_MAX_PRESS_TO_RELEASE_VKS
+            ),
+            respect_target_window=True if raw_respect is None else bool(raw_respect),
+        )
+
+
+@dataclass
+class KeyHolderConfig:
+    """Configuração global do serviço Key Holder."""
+
+    slots: list[KeyHolderSlot] = field(default_factory=list)
+    global_pause_vks: list[int] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        deduped: list[KeyHolderSlot] = []
+        seen_ids: set[str] = set()
+        if isinstance(self.slots, list):
+            for slot in self.slots:
+                if not isinstance(slot, KeyHolderSlot):
+                    continue
+                key = slot.id.strip().lower()
+                if not key or key in seen_ids:
+                    _logger.warning("Descartando KeyHolderSlot duplicado: %r", slot.id)
+                    continue
+                seen_ids.add(key)
+                deduped.append(slot)
+                if len(deduped) >= MAX_KEY_HOLDER_SLOTS:
+                    break
+        self.slots = deduped
+        self.global_pause_vks = _sanitize_vk_list(
+            self.global_pause_vks, max_items=_MAX_PRESS_TO_RELEASE_VKS
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slots": [s.to_dict() for s in self.slots],
+            "global_pause_vks": list(self.global_pause_vks),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> KeyHolderConfig:
+        if not isinstance(data, dict):
+            return cls()
+        raw_slots = data.get("slots")
+        slots: list[KeyHolderSlot] = []
+        seen_ids: set[str] = set()
+        if isinstance(raw_slots, list):
+            for item in raw_slots:
+                slot = KeyHolderSlot.from_dict(item)
+                if slot is None:
+                    continue
+                key = slot.id.strip().lower()
+                if key in seen_ids:
+                    _logger.warning("Descartando KeyHolderSlot duplicado em config.json: %s", slot.id)
+                    continue
+                seen_ids.add(key)
+                slots.append(slot)
+                if len(slots) >= MAX_KEY_HOLDER_SLOTS:
+                    break
+        return cls(
+            slots=slots,
+            global_pause_vks=_sanitize_vk_list(
+                data.get("global_pause_vks"), max_items=_MAX_PRESS_TO_RELEASE_VKS
+            ),
+        )
+
+
+@dataclass
+class KeySequenceStep:
+    """Etapa individual da sequência cíclica de teclas do Auto Clicker."""
+
+    vk_code: int
+    scan_code: int = 0
+    extended: bool = False
+    key_name: str = ""
+    hold_ms: int = 10
+
+    def __post_init__(self) -> None:
+        self.vk_code = _strict_int(self.vk_code, "vk_code", 0, 0xFF)
+        self.scan_code = _strict_int(self.scan_code, "scan_code", 0, 0xFFFF)
+        if self.vk_code == 0 and self.scan_code == 0:
+            raise ValueError("KeySequenceStep exige vk_code ou scan_code diferente de zero.")
+        self.extended = bool(self.extended)
+        self.hold_ms = _safe_int(self.hold_ms, 10, 0, 1_000)
+        raw_name = str(self.key_name or "").strip()
+        self.key_name = raw_name or format_static_key_name(
+            self.vk_code, extended=self.extended
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vk_code": self.vk_code,
+            "scan_code": self.scan_code,
+            "extended": self.extended,
+            "key_name": self.key_name,
+            "hold_ms": self.hold_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> KeySequenceStep | None:
+        if not isinstance(data, dict):
+            if data is not None:
+                _logger.warning("Ignorando KeySequenceStep não-objeto: %r", data)
+            return None
+        try:
+            return cls(
+                vk_code=data.get("vk_code", 0),  # type: ignore[arg-type]
+                scan_code=data.get("scan_code", 0),
+                extended=bool(data.get("extended", False)),
+                key_name=str(data.get("key_name") or ""),
+                hold_ms=_safe_int(data.get("hold_ms", 10), 10, 0, 1_000),
+            )
+        except (ValueError, TypeError) as exc:
+            _logger.warning("Ignorando KeySequenceStep inválido (%s): %r", exc, data)
             return None
 
 
@@ -222,7 +691,7 @@ class HotkeyConfig:
     emergency_stop: HotkeyBinding | None = None
 
     def __post_init__(self) -> None:
-        seen: set[tuple[int, bool, bool, bool]] = set()
+        seen: set[tuple[HotkeyTriggerKind, int, bool, bool, bool, bool]] = set()
         for slot_name in (
             "record_toggle",
             "play_toggle",
@@ -232,7 +701,7 @@ class HotkeyConfig:
             binding = getattr(self, slot_name)
             if binding is None:
                 continue
-            sig = binding.signature()
+            sig = binding.trigger_signature()
             if sig in seen:
                 _logger.warning(
                     "Atalho duplicado removido do slot '%s': %s",
@@ -256,7 +725,7 @@ class HotkeyConfig:
         ]
 
     def all_vks(self) -> set[int]:
-        return {b.vk_code for b in self.all_bindings()}
+        return {b.vk_code for b in self.all_bindings() if b.vk_code > 0}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -306,6 +775,8 @@ class TargetWindowConfig:
     process_name: str = ""
     window_title: str = ""
     resume_delay_ms: int = 200
+    on_target_lost_action: TargetLostAction = "pause"
+    target_lost_timeout_s: int = DEFAULT_TARGET_LOST_TIMEOUT_S
 
     def __post_init__(self) -> None:
         if self.mode not in ("any", "window"):
@@ -314,6 +785,11 @@ class TargetWindowConfig:
         self.process_name = str(self.process_name or "")
         self.window_title = str(self.window_title or "")
         self.resume_delay_ms = _safe_int(self.resume_delay_ms, 200, 0, 5000)
+        if self.on_target_lost_action not in VALID_TARGET_LOST_ACTIONS:
+            self.on_target_lost_action = "pause"
+        self.target_lost_timeout_s = _safe_int(
+            self.target_lost_timeout_s, DEFAULT_TARGET_LOST_TIMEOUT_S, 0, 300
+        )
 
     @property
     def is_window_targeted(self) -> bool:
@@ -339,18 +815,38 @@ class TargetWindowConfig:
             "process_name": self.process_name,
             "window_title": self.window_title,
             "resume_delay_ms": self.resume_delay_ms,
+            "on_target_lost_action": self.on_target_lost_action,
+            "target_lost_timeout_s": self.target_lost_timeout_s,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> TargetWindowConfig:
         if not isinstance(data, dict):
             return cls()
+        raw_action = data.get("on_target_lost_action", "pause")
+        if raw_action is None:
+            action: TargetLostAction = "pause"
+        elif isinstance(raw_action, str) and raw_action in VALID_TARGET_LOST_ACTIONS:
+            action = raw_action  # type: ignore[assignment]
+        else:
+            _logger.warning(
+                "TargetWindowConfig com on_target_lost_action inválido (%r); usando 'pause'.",
+                raw_action,
+            )
+            action = "pause"
         return cls(
             mode=data.get("mode", "any"),
             hwnd=_safe_int(data.get("hwnd", 0), 0, 0, 0x7FFF_FFFF_FFFF_FFFF),
             process_name=str(data.get("process_name") or ""),
             window_title=str(data.get("window_title") or ""),
             resume_delay_ms=_safe_int(data.get("resume_delay_ms", 200), 200, 0, 5000),
+            on_target_lost_action=action,
+            target_lost_timeout_s=_safe_int(
+                data.get("target_lost_timeout_s", DEFAULT_TARGET_LOST_TIMEOUT_S),
+                DEFAULT_TARGET_LOST_TIMEOUT_S,
+                0,
+                300,
+            ),
         )
 
 
@@ -379,6 +875,11 @@ class AutoClickerConfig:
     key_name: str = "Space"
     key_hold_ms: int = 10
     activation_mode: ActivationMode = "toggle"
+    burst_enabled: bool = False
+    burst_count: int = 5
+    burst_pause_ms: int = 250
+    key_sequence: list[KeySequenceStep] = field(default_factory=list)
+    cursor_lock_enabled: bool = False
 
     def __post_init__(self) -> None:
         if self.button not in _VALID_AUTOCLICKER_BUTTONS:
@@ -415,6 +916,18 @@ class AutoClickerConfig:
         self.key_name = raw_name or format_static_key_name(
             self.key_vk_code, extended=self.key_extended
         )
+        self.burst_enabled = bool(self.burst_enabled)
+        self.burst_count = _safe_int(self.burst_count, 5, 1, 1000)
+        self.burst_pause_ms = _safe_int(self.burst_pause_ms, 250, 0, 60_000)
+        cleaned_seq: list[KeySequenceStep] = []
+        if isinstance(self.key_sequence, list):
+            for step in self.key_sequence:
+                if isinstance(step, KeySequenceStep):
+                    cleaned_seq.append(step)
+                    if len(cleaned_seq) >= MAX_KEY_SEQUENCE_STEPS:
+                        break
+        self.key_sequence = cleaned_seq
+        self.cursor_lock_enabled = bool(self.cursor_lock_enabled)
 
     @property
     def raw_interval_ms(self) -> int:
@@ -476,6 +989,11 @@ class AutoClickerConfig:
             "key_name": self.key_name,
             "key_hold_ms": self.key_hold_ms,
             "activation_mode": self.activation_mode,
+            "burst_enabled": self.burst_enabled,
+            "burst_count": self.burst_count,
+            "burst_pause_ms": self.burst_pause_ms,
+            "key_sequence": [step.to_dict() for step in self.key_sequence],
+            "cursor_lock_enabled": self.cursor_lock_enabled,
         }
 
     @classmethod
@@ -484,6 +1002,16 @@ class AutoClickerConfig:
             return cls()
         if not isinstance(data, dict):
             raise ValueError("AutoClickerConfig deve ser um objeto JSON.")
+        raw_seq = data.get("key_sequence")
+        seq: list[KeySequenceStep] = []
+        if isinstance(raw_seq, list):
+            for item in raw_seq:
+                step = KeySequenceStep.from_dict(item)
+                if step is None:
+                    continue
+                seq.append(step)
+                if len(seq) >= MAX_KEY_SEQUENCE_STEPS:
+                    break
         return cls(
             button=data.get("button", "left"),
             click_type=data.get("click_type", "single"),
@@ -506,6 +1034,11 @@ class AutoClickerConfig:
             key_name=data.get("key_name", "Space"),
             key_hold_ms=data.get("key_hold_ms", 10),
             activation_mode=data.get("activation_mode", "toggle"),
+            burst_enabled=bool(data.get("burst_enabled", False)),
+            burst_count=_safe_int(data.get("burst_count", 5), 5, 1, 1000),
+            burst_pause_ms=_safe_int(data.get("burst_pause_ms", 250), 250, 0, 60_000),
+            key_sequence=seq,
+            cursor_lock_enabled=bool(data.get("cursor_lock_enabled", False)),
         )
 
 
@@ -654,6 +1187,8 @@ class AppConfig:
     custom_themes: list[CustomThemeSpec] = field(default_factory=list)
     timeline_view_mode: TimelineViewMode = "table"
     timeline_snap_ms: int = 10
+    key_holder: KeyHolderConfig = field(default_factory=KeyHolderConfig)
+    dynamic_hotkeys: list[DynamicHotkeyBinding] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         dedup_themes: list[CustomThemeSpec] = []
@@ -672,7 +1207,7 @@ class AppConfig:
             self.timeline_view_mode = "table"
         self.timeline_snap_ms = _safe_int(self.timeline_snap_ms, 10, 0, 1000)
         self.language = normalize_language(self.language)
-        if self.pip_last_mode not in ("macro", "autoclicker"):
+        if self.pip_last_mode not in VALID_PIP_MODES:
             self.pip_last_mode = "macro"
         self.config_version = _safe_int(self.config_version, 2, 1, 100)
         self.countdown_s = _safe_int(self.countdown_s, 0, 0, 10)
@@ -701,6 +1236,21 @@ class AppConfig:
                 and prof.theme not in seen_theme_ids
             ):
                 prof.theme = None
+        if not isinstance(self.key_holder, KeyHolderConfig):
+            self.key_holder = KeyHolderConfig()
+        dedup_dhk: list[DynamicHotkeyBinding] = []
+        seen_dhk_ids: set[str] = set()
+        if isinstance(self.dynamic_hotkeys, list):
+            for entry in self.dynamic_hotkeys:
+                if not isinstance(entry, DynamicHotkeyBinding):
+                    continue
+                key = entry.id.strip().lower()
+                if not key or key in seen_dhk_ids:
+                    _logger.warning("Descartando DynamicHotkeyBinding duplicado: %r", entry.id)
+                    continue
+                seen_dhk_ids.add(key)
+                dedup_dhk.append(entry)
+        self.dynamic_hotkeys = dedup_dhk
 
     def ensure_default_profile(self) -> None:
         deduped: list[AppProfile] = []
@@ -780,6 +1330,8 @@ class AppConfig:
             "custom_themes": [ct.to_dict() for ct in self.custom_themes],
             "timeline_view_mode": self.timeline_view_mode,
             "timeline_snap_ms": int(self.timeline_snap_ms),
+            "key_holder": self.key_holder.to_dict(),
+            "dynamic_hotkeys": [d.to_dict() for d in self.dynamic_hotkeys],
         }
 
     @classmethod
@@ -878,6 +1430,25 @@ class AppConfig:
             raw_view_mode if raw_view_mode in VALID_TIMELINE_VIEW_MODES else "table"  # type: ignore[assignment]
         )
 
+        key_holder = KeyHolderConfig.from_dict(data.get("key_holder"))
+        raw_dhk = data.get("dynamic_hotkeys")
+        dynamic_hotkeys: list[DynamicHotkeyBinding] = []
+        seen_dhk_ids: set[str] = set()
+        if isinstance(raw_dhk, list):
+            for item in raw_dhk:
+                entry = DynamicHotkeyBinding.from_dict(item)
+                if entry is None:
+                    continue
+                key = entry.id.strip().lower()
+                if key in seen_dhk_ids:
+                    _logger.warning(
+                        "Descartando DynamicHotkeyBinding duplicado em config.json: %s",
+                        entry.id,
+                    )
+                    continue
+                seen_dhk_ids.add(key)
+                dynamic_hotkeys.append(entry)
+
         return cls(
             config_version=_safe_int(data.get("config_version", 2), 2, 1, 100),
             theme=theme_val,
@@ -933,4 +1504,6 @@ class AppConfig:
             custom_themes=custom_themes,
             timeline_view_mode=view_mode,
             timeline_snap_ms=_safe_int(data.get("timeline_snap_ms", 10), 10, 0, 1000),
+            key_holder=key_holder,
+            dynamic_hotkeys=dynamic_hotkeys,
         )

@@ -1,8 +1,19 @@
 """Camada nativa Win32 via ctypes (hooks globais, SendInput, janelas, timer e DPI)."""
 
 from .high_res_timer import HighResolutionTimer, precise_sleep, wait_until
-from .win32_hooks import RawKeyboardEvent, RawMouseEvent, Win32HookManager
-from .win32_input import InputBackend, Win32InputSimulator
+from .win32_hooks import (
+    HookHealthStatus,
+    RawKeyboardEvent,
+    RawMouseEvent,
+    Win32HookManager,
+)
+from .win32_input import (
+    CursorLockManager,
+    InputBackend,
+    PanicFlushReport,
+    Win32InputSimulator,
+    panic_unstick_all,
+)
 from .win32_ipc import (
     MAX_IPC_PAYLOAD_BYTES,
     SingleInstanceIpcServer,
@@ -12,6 +23,7 @@ from .win32_ipc import (
 from .win32_types import (
     ALT_VKS,
     CTRL_VKS,
+    ERROR_ACCESS_DENIED,
     MACKER_EXTRA_INFO,
     MODIFIER_VKS,
     SHIFT_VKS,
@@ -23,16 +35,20 @@ from .win32_types import (
     is_extended_vk,
     is_modifier_vk,
     is_running_as_admin,
+    is_vk_physically_down,
     restart_as_admin,
     vk_to_scan_code,
 )
 from .win32_window import (
+    TargetWindowStatus,
     WindowInfo,
     apply_titlebar_theme,
     find_target_hwnd,
     focus_target_window,
     get_foreground_window_info,
+    inspect_target_window_status,
     is_point_in_pid,
+    is_window_minimized,
     is_window_valid,
     list_visible_windows,
     matches_target_window,
@@ -42,15 +58,20 @@ from .win32_window import (
 __all__ = [
     "ALT_VKS",
     "CTRL_VKS",
+    "CursorLockManager",
+    "ERROR_ACCESS_DENIED",
     "HighResolutionTimer",
+    "HookHealthStatus",
     "InputBackend",
     "MACKER_EXTRA_INFO",
     "MAX_IPC_PAYLOAD_BYTES",
     "MODIFIER_VKS",
+    "PanicFlushReport",
     "RawKeyboardEvent",
     "RawMouseEvent",
     "SHIFT_VKS",
     "SingleInstanceIpcServer",
+    "TargetWindowStatus",
     "VK_XBUTTON1",
     "VK_XBUTTON2",
     "Win32HookManager",
@@ -64,13 +85,17 @@ __all__ = [
     "get_default_pipe_name",
     "get_foreground_window_info",
     "get_key_name",
+    "inspect_target_window_status",
     "is_extended_vk",
     "is_modifier_vk",
     "is_point_in_pid",
     "is_running_as_admin",
+    "is_vk_physically_down",
+    "is_window_minimized",
     "is_window_valid",
     "list_visible_windows",
     "matches_target_window",
+    "panic_unstick_all",
     "precise_sleep",
     "restart_as_admin",
     "send_ipc_command",
