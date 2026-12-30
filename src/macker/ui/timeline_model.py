@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPersistentModelIndex, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from macker.core.editor import TimelineItem
@@ -13,6 +13,17 @@ from macker.ui.theme import ThemeName, get_tokens, normalize_theme
 
 ROLE_TIMELINE_ITEM = Qt.ItemDataRole.UserRole + 1
 ROLE_TOTAL_DURATION = Qt.ItemDataRole.UserRole + 2
+
+
+def _tr_fallback(translated: str, key: str, default: str, **kwargs: object) -> str:
+    """Usa fallback local apenas enquanto a chave ainda não constar no catálogo i18n."""
+    template = default if translated == key else translated
+    if not kwargs:
+        return template
+    try:
+        return template.format(**kwargs)
+    except (KeyError, ValueError, IndexError):
+        return template
 
 
 class TimelineTableModel(QAbstractTableModel):
@@ -246,11 +257,15 @@ class TimelineTableModel(QAbstractTableModel):
             if col == 0:
                 return str(index.row() + 1)
             if col == 1:
-                return (
-                    tr("timeline.type_kb")
-                    if item.category == "keyboard"
-                    else tr("timeline.type_ms")
-                )
+                if item.category == "keyboard":
+                    return tr("timeline.type_kb")
+                if item.category == "wait":
+                    return _tr_fallback(
+                        tr("timeline.type_wait"),
+                        "timeline.type_wait",
+                        "Pausa",
+                    )
+                return tr("timeline.type_ms")
             if col == 2:
                 return item.label
             if col == 3:
@@ -275,6 +290,8 @@ class TimelineTableModel(QAbstractTableModel):
             t = get_tokens(self._theme)
             if item.is_live:
                 return QColor(t["bar_live"])
+            if item.category == "wait":
+                return QColor(t["warning"])
             if item.category == "mouse":
                 return QColor(t["text_muted"])
             return QColor(t["text"])
@@ -289,6 +306,15 @@ class TimelineTableModel(QAbstractTableModel):
                 return tr("timeline.tooltip_mouse_ro")
             if item.is_live:
                 return tr("timeline.tooltip_live")
+            if item.category == "wait":
+                end_ms = item.start_ms + (item.duration_ms or 0)
+                return _tr_fallback(
+                    tr("timeline.tooltip_wait", start=item.start_ms, end=end_ms),
+                    "timeline.tooltip_wait",
+                    "Duplo clique para editar pausa ({start} ms .. {end} ms)",
+                    start=item.start_ms,
+                    end=end_ms,
+                )
             return tr(
                 "timeline.tooltip_edit",
                 start=item.start_ms,
@@ -358,6 +384,17 @@ class TimelineBarDelegate(QStyledItemDelegate):
                 width_px = max(4.0, rect.right() - x)
             color = QColor(t["bar_live"] if item.is_live else t["bar_kb"])
             painter.setBrush(color)
+            painter.drawRoundedRect(QRectF(x, track_y, width_px, track_h), 3.0, 3.0)
+        elif item.category == "wait":
+            dur = float(item.duration_ms or 1)
+            width_px = max(6.0, (dur / span) * rect.width())
+            if x + width_px > rect.right():
+                width_px = max(4.0, rect.right() - x)
+            warn_color = QColor(t["warning"])
+            fill_color = QColor(warn_color)
+            fill_color.setAlpha(64)
+            painter.setPen(QPen(warn_color, 1.2, Qt.PenStyle.DashLine))
+            painter.setBrush(fill_color)
             painter.drawRoundedRect(QRectF(x, track_y, width_px, track_h), 3.0, 3.0)
         else:
             # Evento pontual de mouse (marcador sutil somente leitura)

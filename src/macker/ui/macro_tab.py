@@ -25,6 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -47,16 +48,20 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from macker.core.backup_manager import list_backups
 from macker.core.editor import (
     EventNotFoundError,
+    LockedMacroError,
     MacroEditorService,
     ReadOnlyEventError,
     TimelineItem,
@@ -68,7 +73,12 @@ from macker.core.mouse_simplify import preview_simplify_mouse_movement
 from macker.core.player import PlaybackState
 from macker.core.playlist_player import detect_macro_cycles, resolve_call_macro_path
 from macker.core.recorder import LiveRecordingSnapshot
-from macker.core.storage import load_macro, load_playlist, save_playlist
+from macker.core.share_codec import (
+    ShareCodecError,
+    decode_macro_share_code,
+    encode_macro_share_code,
+)
+from macker.core.storage import load_macro, load_playlist, save_macro, save_playlist
 from macker.models import (
     MAX_COORD,
     MAX_EVENT_TIME_MS,
@@ -84,15 +94,24 @@ from macker.models import (
     PixelCondition,
     PixelWaitAction,
     PlaylistStep,
+    SubLoopBlock,
     TextAction,
+    TimelineMarker,
+    WaitAction,
     hex_to_rgb,
     rgb_to_hex,
 )
 from macker.models.events import MAX_CALL_REPEAT
 from macker.native.win32_pixel import PixelBackend, Win32PixelReader
+from macker.native.win32_types import get_key_name, is_extended_vk, vk_to_scan_code
+from macker.ui.action_inspector_panel import ActionInspectorPanel
+from macker.ui.backup_restore_dialog import BackupRestoreDialog
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.key_edit_dialog import KeyEditDialog
+from macker.ui.mouse_path_preview import MousePathPreview
+from macker.ui.pack_dialog import PackDialog
 from macker.ui.stable_combo import StableComboBox
+from macker.ui.templates_dialog import TemplatesDialog
 from macker.ui.theme import ThemeName, get_tokens, make_icon
 from macker.ui.timeline_canvas import TimelineCanvasWidget
 from macker.ui.timeline_model import TimelineBarDelegate, TimelineTableModel
@@ -261,7 +280,7 @@ class SimplifyMouseDialog(QDialog):
         self._mouse_events = mouse_events
         self.setWindowTitle(tr("macro.simplify_title"))
         self.setModal(True)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(460)
         t = get_tokens(theme)
 
         layout = QVBoxLayout(self)
@@ -290,6 +309,9 @@ class SimplifyMouseDialog(QDialog):
         ctrl_row.addWidget(self._slider, 1)
         ctrl_row.addWidget(self._spin)
         layout.addLayout(ctrl_row)
+
+        self._path_preview = MousePathPreview(theme=theme, parent=self)
+        layout.addWidget(self._path_preview)
 
         self._preview_lbl = QLabel("")
         self._preview_lbl.setStyleSheet(f"color: {t['text']}; font-size: 12px; font-weight: 600;")
@@ -320,7 +342,8 @@ class SimplifyMouseDialog(QDialog):
 
     def _update_preview(self) -> None:
         eps = float(self._spin.value())
-        _, before, after = preview_simplify_mouse_movement(self._mouse_events, eps)
+        simplified, before, after = preview_simplify_mouse_movement(self._mouse_events, eps)
+        self._path_preview.set_paths(self._mouse_events, simplified)
         pct = ((before - after) / before * 100.0) if before > 0 else 0.0
         self._preview_lbl.setText(
             tr("macro.simplify_preview", before=before, after=after, pct=f"{pct:.0f}")
@@ -1138,6 +1161,399 @@ class MacroPlaylistDialog(QDialog):
         self.accept()
 
 
+_CHORD_KEY_VKS: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "lctrl": 0xA2,
+    "rctrl": 0xA3,
+    "shift": 0x10,
+    "lshift": 0xA0,
+    "rshift": 0xA1,
+    "alt": 0x12,
+    "lalt": 0xA4,
+    "ralt": 0xA5,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "rwin": 0x5C,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "backspace": 0x08,
+    "bksp": 0x08,
+    "del": 0x2E,
+    "delete": 0x2E,
+    "ins": 0x2D,
+    "insert": 0x2D,
+    "home": 0x24,
+    "end": 0x23,
+    "pgup": 0x21,
+    "pageup": 0x21,
+    "pgdn": 0x22,
+    "pagedown": 0x22,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "capslock": 0x14,
+}
+
+
+def _parse_chord_spec(raw: str) -> list[tuple[int, int, bool, str]]:
+    """Converte expressão tipo 'Ctrl+Shift+S' em tuplas (vk, scan, extended, name)."""
+    tokens = [tok.strip() for tok in raw.split("+") if tok.strip()]
+    if not tokens:
+        raise ValueError("empty")
+    result: list[tuple[int, int, bool, str]] = []
+    for tok in tokens:
+        low = tok.lower()
+        vk: int | None = None
+        if low in _CHORD_KEY_VKS:
+            vk = _CHORD_KEY_VKS[low]
+        elif len(low) == 1 and "a" <= low <= "z":
+            vk = ord(low.upper())
+        elif len(low) == 1 and "0" <= low <= "9":
+            vk = ord(low)
+        elif low.startswith("f") and low[1:].isdigit():
+            fnum = int(low[1:])
+            if 1 <= fnum <= 24:
+                vk = 0x70 + (fnum - 1)
+        if vk is None:
+            raise ValueError(f"unknown key: {tok}")
+        scan = vk_to_scan_code(vk)
+        ext = is_extended_vk(vk)
+        name = get_key_name(vk, extended=ext) or tok.upper()
+        result.append((vk, scan, ext, name))
+    return result
+
+
+class WaitActionDialog(QDialog):
+    """Diálogo compacto para criar ou editar uma ação de espera (WaitAction)."""
+
+    def __init__(
+        self,
+        action: WaitAction | None = None,
+        *,
+        default_start_ms: int = 0,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._action_id = action.id if action is not None else None
+        self.setWindowTitle(tr("macro.wait_dialog_title"))
+        self.setModal(True)
+        self.setMinimumWidth(340)
+        _ = theme
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self._start_spin = QSpinBox()
+        self._start_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._start_spin.setSuffix(" ms")
+        self._start_spin.setValue(
+            action.start_ms if action is not None else max(0, int(default_start_ms))
+        )
+        self._duration_spin = QSpinBox()
+        self._duration_spin.setRange(1, MAX_EVENT_TIME_MS)
+        self._duration_spin.setSingleStep(50)
+        self._duration_spin.setSuffix(" ms")
+        self._duration_spin.setValue(action.duration_ms if action is not None else 500)
+        self._jitter_spin = QSpinBox()
+        self._jitter_spin.setRange(0, 60_000)
+        self._jitter_spin.setSuffix(" ms")
+        self._jitter_spin.setValue(action.jitter_ms if action is not None else 0)
+        self._label_edit = QLineEdit(action.label if action is not None else "")
+        self._label_edit.setPlaceholderText(tr("macro.wait_label_placeholder"))
+
+        form.addRow(tr("inspector.start_ms"), self._start_spin)
+        form.addRow(tr("inspector.duration_ms"), self._duration_spin)
+        form.addRow(tr("inspector.jitter_ms"), self._jitter_spin)
+        form.addRow(tr("inspector.label"), self._label_edit)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_action(self) -> WaitAction:
+        kwargs: dict[str, object] = {
+            "start_ms": int(self._start_spin.value()),
+            "duration_ms": int(self._duration_spin.value()),
+            "jitter_ms": int(self._jitter_spin.value()),
+            "label": self._label_edit.text().strip(),
+        }
+        if self._action_id is not None:
+            kwargs["id"] = self._action_id
+        return WaitAction(**kwargs)  # type: ignore[arg-type]
+
+
+class SubLoopDialog(QDialog):
+    """Diálogo compacto para adicionar um bloco Sub-Loop [início..fim]."""
+
+    def __init__(
+        self,
+        *,
+        default_start_ms: int = 0,
+        default_end_ms: int = 1000,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("macro.sub_loop_dialog_title"))
+        self.setModal(True)
+        self.setMinimumWidth(340)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self._start_spin = QSpinBox()
+        self._start_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._start_spin.setSuffix(" ms")
+        self._start_spin.setValue(max(0, int(default_start_ms)))
+        self._end_spin = QSpinBox()
+        self._end_spin.setRange(1, MAX_EVENT_TIME_MS)
+        self._end_spin.setSuffix(" ms")
+        self._end_spin.setValue(max(int(default_start_ms) + 100, int(default_end_ms)))
+        self._repeats_spin = QSpinBox()
+        self._repeats_spin.setRange(1, 1000)
+        self._repeats_spin.setValue(2)
+        self._label_edit = QLineEdit()
+        self._label_edit.setPlaceholderText(tr("macro.sub_loop_label_placeholder"))
+
+        form.addRow(tr("inspector.start_ms"), self._start_spin)
+        form.addRow(tr("inspector.end_ms"), self._end_spin)
+        form.addRow(tr("inspector.repeats"), self._repeats_spin)
+        form.addRow(tr("inspector.label"), self._label_edit)
+        layout.addLayout(form)
+
+        self._err_lbl = QLabel(tr("inspector.err_sub_loop_range"))
+        self._err_lbl.setStyleSheet(f"color: {t['danger']}; font-size: 11px;")
+        self._err_lbl.setVisible(False)
+        layout.addWidget(self._err_lbl)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _on_accept(self) -> None:
+        if self._end_spin.value() <= self._start_spin.value():
+            self._err_lbl.setVisible(True)
+            return
+        self.accept()
+
+    def get_block(self) -> SubLoopBlock:
+        return SubLoopBlock(
+            start_ms=int(self._start_spin.value()),
+            end_ms=int(self._end_spin.value()),
+            repeats=int(self._repeats_spin.value()),
+            label=self._label_edit.text().strip(),
+        )
+
+
+class ChordOrTextDialog(QDialog):
+    """Conversor rápido de acorde (Ctrl+Shift+S) ou texto em ações de teclado."""
+
+    def __init__(
+        self,
+        *,
+        default_start_ms: int = 0,
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("macro.chord_text_title"))
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        self._tabs = QTabWidget()
+
+        # Aba Acorde
+        chord_page = QWidget()
+        c_lay = QVBoxLayout(chord_page)
+        c_lay.setSpacing(8)
+        c_hint = QLabel(tr("macro.chord_hint"))
+        c_hint.setWordWrap(True)
+        c_hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        c_lay.addWidget(c_hint)
+        c_form = QFormLayout()
+        self._chord_edit = QLineEdit()
+        self._chord_edit.setPlaceholderText(tr("macro.chord_placeholder"))
+        self._chord_start_spin = QSpinBox()
+        self._chord_start_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._chord_start_spin.setSuffix(" ms")
+        self._chord_start_spin.setValue(max(0, int(default_start_ms)))
+        self._chord_dur_spin = QSpinBox()
+        self._chord_dur_spin.setRange(10, MAX_EVENT_TIME_MS)
+        self._chord_dur_spin.setSuffix(" ms")
+        self._chord_dur_spin.setValue(80)
+        c_form.addRow(tr("macro.chord_label"), self._chord_edit)
+        c_form.addRow(tr("inspector.start_ms"), self._chord_start_spin)
+        c_form.addRow(tr("inspector.duration_ms"), self._chord_dur_spin)
+        c_lay.addLayout(c_form)
+        self._tabs.addTab(chord_page, tr("macro.chord_tab"))
+
+        # Aba Texto
+        text_page = QWidget()
+        tx_lay = QVBoxLayout(text_page)
+        tx_lay.setSpacing(8)
+        tx_hint = QLabel(tr("macro.text_conv_hint"))
+        tx_hint.setWordWrap(True)
+        tx_hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        tx_lay.addWidget(tx_hint)
+        tx_form = QFormLayout()
+        self._text_edit = QLineEdit()
+        self._text_edit.setPlaceholderText(tr("macro.text_conv_placeholder"))
+        self._text_start_spin = QSpinBox()
+        self._text_start_spin.setRange(0, MAX_EVENT_TIME_MS)
+        self._text_start_spin.setSuffix(" ms")
+        self._text_start_spin.setValue(max(0, int(default_start_ms)))
+        self._text_dur_spin = QSpinBox()
+        self._text_dur_spin.setRange(10, 5000)
+        self._text_dur_spin.setSuffix(" ms")
+        self._text_dur_spin.setValue(40)
+        self._text_gap_spin = QSpinBox()
+        self._text_gap_spin.setRange(0, 5000)
+        self._text_gap_spin.setSuffix(" ms")
+        self._text_gap_spin.setValue(25)
+        tx_form.addRow(tr("macro.text_conv_label"), self._text_edit)
+        tx_form.addRow(tr("inspector.start_ms"), self._text_start_spin)
+        tx_form.addRow(tr("inspector.duration_ms"), self._text_dur_spin)
+        tx_form.addRow(tr("macro.gap_ms"), self._text_gap_spin)
+        tx_lay.addLayout(tx_form)
+        self._tabs.addTab(text_page, tr("macro.text_tab"))
+
+        layout.addWidget(self._tabs)
+
+        self._err_lbl = QLabel("")
+        self._err_lbl.setWordWrap(True)
+        self._err_lbl.setStyleSheet(f"color: {t['danger']}; font-size: 11px;")
+        self._err_lbl.setVisible(False)
+        layout.addWidget(self._err_lbl)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._parsed_chord: list[tuple[int, int, bool, str]] = []
+
+    def _on_accept(self) -> None:
+        self._err_lbl.setVisible(False)
+        if self._tabs.currentIndex() == 0:
+            try:
+                self._parsed_chord = _parse_chord_spec(self._chord_edit.text())
+            except ValueError:
+                self._err_lbl.setText(tr("macro.chord_invalid"))
+                self._err_lbl.setVisible(True)
+                return
+        else:
+            if not self._text_edit.text():
+                self._err_lbl.setText(tr("macro.text_conv_empty"))
+                self._err_lbl.setVisible(True)
+                return
+        self.accept()
+
+    def mode(self) -> str:
+        return "chord" if self._tabs.currentIndex() == 0 else "text"
+
+    def chord_payload(self) -> tuple[list[tuple[int, int, bool, str]], int, int]:
+        return (
+            list(self._parsed_chord),
+            int(self._chord_start_spin.value()),
+            int(self._chord_dur_spin.value()),
+        )
+
+    def text_payload(self) -> tuple[str, int, int, int]:
+        return (
+            self._text_edit.text(),
+            int(self._text_start_spin.value()),
+            int(self._text_dur_spin.value()),
+            int(self._text_gap_spin.value()),
+        )
+
+
+class ShareImportDialog(QDialog):
+    """Diálogo para colar e validar um código de compartilhamento MACKER1:."""
+
+    def __init__(
+        self,
+        *,
+        initial_code: str = "",
+        theme: ThemeName = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("macro.share_import_title"))
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        t = get_tokens(theme)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(tr("macro.share_import_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px;")
+        layout.addWidget(hint)
+
+        self._edit = QPlainTextEdit()
+        self._edit.setMinimumHeight(110)
+        self._edit.setPlainText(initial_code)
+        layout.addWidget(self._edit)
+
+        self._err_lbl = QLabel("")
+        self._err_lbl.setWordWrap(True)
+        self._err_lbl.setStyleSheet(f"color: {t['danger']}; font-size: 11px;")
+        self._err_lbl.setVisible(False)
+        layout.addWidget(self._err_lbl)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._decoded: MacroDocument | None = None
+
+    def _on_accept(self) -> None:
+        raw = self._edit.toPlainText().strip()
+        try:
+            self._decoded = decode_macro_share_code(raw)
+        except ShareCodecError as exc:
+            self._err_lbl.setText(tr("macro.share_import_error", error=str(exc)))
+            self._err_lbl.setVisible(True)
+            return
+        self.accept()
+
+    def decoded_document(self) -> MacroDocument | None:
+        return self._decoded
+
+
 def _inline_pair(*widgets: QWidget, spacing: int = 6) -> QWidget:
     """Agrupa rótulo + controle para quebrarem juntos no FlowLayout."""
     box = QWidget()
@@ -1174,6 +1590,8 @@ class MacroTab(QWidget):
     timeline_snap_changed = Signal(int)
     coord_mode_changed = Signal(str)
     playlist_play_requested = Signal(object)
+    play_from_requested = Signal(int)
+    inspector_visibility_changed = Signal(bool)
     filters_changed = Signal()
     document_changed = Signal()
     status_hint = Signal(str)
@@ -1212,7 +1630,13 @@ class MacroTab(QWidget):
         self._coord_mode: CoordMode = "absolute"
         self._macros_dir: Path | None = None
         self._current_macro_path: Path | None = None
+        self._config_path: Path | None = None
+        self._library_meta_path: Path | None = None
         self._last_playlist: MacroPlaylist | None = None
+        self._inspector_visible = False
+        self._range_selection: tuple[int, int] | None = None
+        self._selected_marker_id: str | None = None
+        self._selected_sub_loop_id: str | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1579,6 +2003,23 @@ class MacroTab(QWidget):
         self._apply_cards_layout(stacked=False)
         root.addWidget(self._cards_container)
 
+        # Banner sutil exibido somente quando a macro está bloqueada (somente leitura)
+        self._lock_banner = QFrame()
+        self._lock_banner.setObjectName("card")
+        lb_lay = QHBoxLayout(self._lock_banner)
+        lb_lay.setContentsMargins(12, 6, 12, 6)
+        lb_lay.setSpacing(8)
+        self._lock_banner_label = QLabel(tr("macro.lock_banner"))
+        self._lock_banner_label.setObjectName("mutedLabel")
+        self._lock_banner_btn = QPushButton(tr("macro.unlock_btn"))
+        self._lock_banner_btn.setObjectName("ghostBtn")
+        self._lock_banner_btn.setMinimumHeight(24)
+        self._lock_banner_btn.clicked.connect(self.toggle_lock)
+        lb_lay.addWidget(self._lock_banner_label, 1)
+        lb_lay.addWidget(self._lock_banner_btn)
+        self._lock_banner.setVisible(False)
+        root.addWidget(self._lock_banner)
+
         # --- 3. Card da Timeline Virtualizada (FlowContainer na toolbar + edição em lote [F3]) ---
         timeline_card = QFrame()
         timeline_card.setObjectName("card")
@@ -1605,6 +2046,27 @@ class MacroTab(QWidget):
         )
         self._act_add_call_macro = self._add_action_menu.addAction(
             tr("playlist.menu_call_macro"), self._on_add_call_macro
+        )
+        self._add_action_menu.addSeparator()
+        self._act_add_wait = self._add_action_menu.addAction(
+            tr("macro.menu_add_wait"), self.add_wait_dialog
+        )
+        self._act_add_sub_loop = self._add_action_menu.addAction(
+            tr("macro.menu_add_sub_loop"), self.add_sub_loop_dialog
+        )
+        self._act_add_marker = self._add_action_menu.addAction(
+            tr("macro.menu_add_marker"),
+            self._on_add_marker_at_playhead,
+        )
+        self._add_action_menu.addSeparator()
+        self._act_chord_text = self._add_action_menu.addAction(
+            tr("macro.menu_chord_text"), self.open_chord_text_dialog
+        )
+        self._act_staircase = self._add_action_menu.addAction(
+            tr("macro.menu_staircase"), self._on_staircase_dialog
+        )
+        self._act_stretch = self._add_action_menu.addAction(
+            tr("macro.menu_stretch"), self._on_stretch_dialog
         )
         self._add_action_btn.setMenu(self._add_action_menu)
 
@@ -1670,6 +2132,53 @@ class MacroTab(QWidget):
         self._delete_btn.setToolTip(tr("macro.delete_tooltip"))
         self._delete_btn.clicked.connect(self._on_delete_selected)
 
+        self._lock_btn = QPushButton(tr("macro.lock_btn"))
+        self._lock_btn.setObjectName("iconToolBtn")
+        self._lock_btn.setCheckable(True)
+        self._lock_btn.setToolTip(tr("macro.lock_tooltip"))
+        self._lock_btn.clicked.connect(self.toggle_lock)
+
+        self._inspector_btn = QPushButton(tr("macro.inspector_btn"))
+        self._inspector_btn.setObjectName("iconToolBtn")
+        self._inspector_btn.setCheckable(True)
+        self._inspector_btn.setToolTip(tr("macro.inspector_tooltip"))
+        self._inspector_btn.toggled.connect(self._on_inspector_toggle_clicked)
+
+        self._more_tools_btn = QPushButton(tr("macro.more_tools_btn"))
+        self._more_tools_btn.setObjectName("iconToolBtn")
+        self._more_tools_btn.setToolTip(tr("macro.more_tools_tooltip"))
+        self._more_tools_menu = QMenu(self)
+        self._act_share_copy = self._more_tools_menu.addAction(
+            tr("macro.menu_share_copy"), self.copy_share_code
+        )
+        self._act_share_import = self._more_tools_menu.addAction(
+            tr("macro.menu_share_import"), self.import_share_code
+        )
+        self._more_tools_menu.addSeparator()
+        self._act_templates = self._more_tools_menu.addAction(
+            tr("macro.menu_templates"), self.open_templates_dialog
+        )
+        self._act_pack = self._more_tools_menu.addAction(
+            tr("macro.menu_pack"), self.open_pack_dialog
+        )
+        self._act_backups = self._more_tools_menu.addAction(
+            tr("macro.menu_backups"), self.open_backup_dialog
+        )
+        self._more_tools_menu.addSeparator()
+        self._act_range_cut = self._more_tools_menu.addAction(
+            tr("macro.menu_range_cut"), self._on_cut_range
+        )
+        self._act_range_dup = self._more_tools_menu.addAction(
+            tr("macro.menu_range_duplicate"), self._on_duplicate_range
+        )
+        self._act_range_export = self._more_tools_menu.addAction(
+            tr("macro.menu_range_export"), self._on_export_range
+        )
+        self._act_range_cut.setEnabled(False)
+        self._act_range_dup.setEnabled(False)
+        self._act_range_export.setEnabled(False)
+        self._more_tools_btn.setMenu(self._more_tools_menu)
+
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("Filtrar tecla...")
         self._search_edit.setClearButtonEnabled(True)
@@ -1725,6 +2234,9 @@ class MacroTab(QWidget):
             self._shift_btn,
             self._remove_all_key_btn,
             self._delete_btn,
+            self._lock_btn,
+            self._inspector_btn,
+            self._more_tools_btn,
         ):
             btn.setIconSize(QSize(14, 14))
             btn.setMinimumHeight(28)
@@ -1786,10 +2298,15 @@ class MacroTab(QWidget):
         self._tl_snap_cb = QCheckBox(tr("timeline_canvas.snap_label"))
         self._tl_snap_cb.setChecked(True)
         self._tl_snap_cb.setToolTip(tr("timeline_canvas.snap_tooltip"))
+        self._tl_play_from_btn = QPushButton(tr("macro.play_from_btn"))
+        self._tl_play_from_btn.setObjectName("ghostBtn")
+        self._tl_play_from_btn.setToolTip(tr("macro.play_from_tooltip"))
+        self._tl_play_from_btn.clicked.connect(self._on_play_from_button_clicked)
         tp_bar.addWidget(self._tl_zoom_out_btn)
         tp_bar.addWidget(self._tl_zoom_in_btn)
         tp_bar.addWidget(self._tl_zoom_fit_btn)
         tp_bar.addWidget(self._tl_snap_cb)
+        tp_bar.addWidget(self._tl_play_from_btn)
         tp_bar.addStretch(1)
         tp_lay.addLayout(tp_bar)
 
@@ -1813,13 +2330,49 @@ class MacroTab(QWidget):
         )
         self._timeline_canvas.read_only_hint.connect(self.status_hint.emit)
         self._timeline_canvas.delete_requested.connect(self._on_delete_selected)
+        self._timeline_canvas.play_from_requested.connect(
+            self._on_canvas_play_from_requested
+        )
+        self._timeline_canvas.range_changed.connect(self._on_canvas_range_changed)
+        self._timeline_canvas.marker_selected.connect(self._on_canvas_marker_selected)
+        self._timeline_canvas.sub_loop_selected.connect(
+            self._on_canvas_sub_loop_selected
+        )
+        self._timeline_canvas.marker_add_requested.connect(self.add_marker_at)
         tp_lay.addWidget(self._timeline_canvas, 1)
 
         self._timeline_stack = QStackedWidget()
         self._timeline_stack.addWidget(self._table)
         self._timeline_stack.addWidget(self._timeline_page)
         self._syncing_selection = False
-        tl_layout.addWidget(self._timeline_stack, 1)
+
+        self._tl_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._tl_splitter.setChildrenCollapsible(False)
+        self._tl_splitter.addWidget(self._timeline_stack)
+        self._inspector_panel = ActionInspectorPanel(
+            theme=theme, parent=self._tl_splitter
+        )
+        self._inspector_panel.setVisible(False)
+        self._inspector_panel.notes_changed.connect(self._on_inspector_notes_changed)
+        self._inspector_panel.keyboard_updated.connect(
+            self._on_inspector_keyboard_updated
+        )
+        self._inspector_panel.wait_updated.connect(self._on_inspector_wait_updated)
+        self._inspector_panel.sub_loop_updated.connect(
+            self._on_inspector_sub_loop_updated
+        )
+        self._inspector_panel.sub_loop_deleted.connect(
+            self._on_inspector_sub_loop_deleted
+        )
+        self._inspector_panel.marker_updated.connect(self._on_inspector_marker_updated)
+        self._inspector_panel.marker_deleted.connect(self._on_inspector_marker_deleted)
+        self._inspector_panel.staircase_requested.connect(self._on_staircase_selected)
+        self._inspector_panel.stretch_requested.connect(self._on_stretch_selected)
+        self._inspector_panel.shift_requested.connect(self._on_shift_selected_delta)
+        self._tl_splitter.addWidget(self._inspector_panel)
+        self._tl_splitter.setStretchFactor(0, 1)
+        self._tl_splitter.setStretchFactor(1, 0)
+        tl_layout.addWidget(self._tl_splitter, 1)
 
         self._summary_label = QLabel("Teclado: 0  •  Mouse: 0  •  Duração: 0 ms")
         self._summary_label.setObjectName("mutedLabel")
@@ -1840,6 +2393,10 @@ class MacroTab(QWidget):
         self._delete_shortcut = QShortcut(QKeySequence("Delete"), self._table)
         self._delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._delete_shortcut.activated.connect(self._on_delete_shortcut)
+
+        self._chord_shortcut = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
+        self._chord_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._chord_shortcut.activated.connect(self._on_chord_shortcut)
 
         self.apply_theme(theme)
         self._refresh_action_buttons()
@@ -1925,6 +2482,7 @@ class MacroTab(QWidget):
         self._model.set_theme(theme)
         self._bar_delegate.set_theme(theme)
         self._timeline_canvas.set_theme(theme)
+        self._inspector_panel.apply_theme(theme)
 
         self._duplicate_macro_btn.setIcon(make_icon("copy", fg, 14))
         self._rename_macro_btn.setIcon(make_icon("edit", fg, 14))
@@ -1946,6 +2504,9 @@ class MacroTab(QWidget):
         self._shift_btn.setIcon(make_icon("shift_time", fg, 14))
         self._remove_all_key_btn.setIcon(make_icon("clear", fg, 14))
         self._delete_btn.setIcon(make_icon("trash", fg, 14))
+        self._inspector_btn.setIcon(make_icon("sidebar", fg, 14))
+        self._more_tools_btn.setIcon(make_icon("command", fg, 14))
+        self._update_lock_visuals()
         self._update_cards_toggle_visuals()
         self._update_infinity_icon()
         self._refresh_action_buttons()
@@ -2266,6 +2827,12 @@ class MacroTab(QWidget):
         self._act_add_pixel_wait.setText(tr("pixel.menu_add"))
         self._act_add_text_action.setText(tr("text_action.menu_add"))
         self._act_add_call_macro.setText(tr("playlist.menu_call_macro"))
+        self._act_add_wait.setText(tr("macro.menu_add_wait"))
+        self._act_add_sub_loop.setText(tr("macro.menu_add_sub_loop"))
+        self._act_add_marker.setText(tr("macro.menu_add_marker"))
+        self._act_chord_text.setText(tr("macro.menu_chord_text"))
+        self._act_staircase.setText(tr("macro.menu_staircase"))
+        self._act_stretch.setText(tr("macro.menu_stretch"))
         self._playlist_btn.setText(tr("playlist.open_btn"))
         self._playlist_btn.setToolTip(tr("playlist.open_tooltip"))
         self._refresh_coord_mode_badge()
@@ -2285,6 +2852,22 @@ class MacroTab(QWidget):
         self._remove_all_key_btn.setToolTip(tr("macro.remove_all_key_tooltip"))
         self._delete_btn.setText(tr("macro.delete"))
         self._delete_btn.setToolTip(tr("macro.delete_tooltip"))
+        self._inspector_btn.setText(tr("macro.inspector_btn"))
+        self._inspector_btn.setToolTip(tr("macro.inspector_tooltip"))
+        self._more_tools_btn.setText(tr("macro.more_tools_btn"))
+        self._more_tools_btn.setToolTip(tr("macro.more_tools_tooltip"))
+        self._act_share_copy.setText(tr("macro.menu_share_copy"))
+        self._act_share_import.setText(tr("macro.menu_share_import"))
+        self._act_templates.setText(tr("macro.menu_templates"))
+        self._act_pack.setText(tr("macro.menu_pack"))
+        self._act_backups.setText(tr("macro.menu_backups"))
+        self._act_range_cut.setText(tr("macro.menu_range_cut"))
+        self._act_range_dup.setText(tr("macro.menu_range_duplicate"))
+        self._act_range_export.setText(tr("macro.menu_range_export"))
+        self._lock_banner_label.setText(tr("macro.lock_banner"))
+        self._lock_banner_btn.setText(tr("macro.unlock_btn"))
+        self._lock_btn.setToolTip(tr("macro.lock_tooltip"))
+        self._update_lock_visuals()
         self._search_edit.setPlaceholderText(tr("macro.search_placeholder"))
         self._cb_keyboard_only.setText(tr("macro.keyboard_only"))
         self._humanize_btn.setText(tr("macro.humanize_btn"))
@@ -2323,6 +2906,9 @@ class MacroTab(QWidget):
         self._tl_zoom_fit_btn.setText(tr("timeline_canvas.zoom_fit"))
         self._tl_snap_cb.setText(tr("timeline_canvas.snap_label"))
         self._tl_snap_cb.setToolTip(tr("timeline_canvas.snap_tooltip"))
+        self._tl_play_from_btn.setText(tr("macro.play_from_btn"))
+        self._tl_play_from_btn.setToolTip(tr("macro.play_from_tooltip"))
+        self._inspector_panel.retranslate_ui()
         self._refresh_action_buttons()
         if not self._recording:
             self.refresh_timeline()
@@ -2431,7 +3017,10 @@ class MacroTab(QWidget):
         self._search_edit.clear()
         self._search_edit.blockSignals(False)
 
+        self._selected_marker_id = None
+        self._selected_sub_loop_id = None
         self.sync_metadata_from_document()
+        self._sync_lock_state()
         self.refresh_timeline()
 
     def set_runtime_state(
@@ -2454,14 +3043,17 @@ class MacroTab(QWidget):
         counting = countdown_kind is not None
         busy = recording or playing_active or counting or self._external_busy
         self._is_busy = busy
+        locked = bool(self._editor.document.locked)
+        can_edit = (not busy) and (not locked)
 
         self._record_btn.setEnabled(
             (not playing_active)
             and (not self._external_busy)
+            and (not locked)
             and (countdown_kind in (None, "record"))
         )
         self._append_record_btn.setEnabled(
-            (not busy) and (not self._editor.document.is_empty)
+            can_edit and (not self._editor.document.is_empty)
         )
         self._play_btn.setEnabled(
             (not recording)
@@ -2469,7 +3061,14 @@ class MacroTab(QWidget):
             and (countdown_kind in (None, "play"))
             and (playing_active or counting or not self._editor.document.is_empty)
         )
+        self._tl_play_from_btn.setEnabled(
+            (not recording)
+            and (not self._external_busy)
+            and (countdown_kind is None)
+            and (not self._editor.document.is_empty)
+        )
 
+        # Sempre disponíveis quando não busy (mesmo com macro locked=True)
         for widget in (
             self._library_combo,
             self._category_filter_combo,
@@ -2479,6 +3078,16 @@ class MacroTab(QWidget):
             self._new_btn,
             self._open_btn,
             self._save_btn,
+            self._playlist_btn,
+            self._search_edit,
+            self._lock_btn,
+            self._inspector_btn,
+            self._more_tools_btn,
+        ):
+            widget.setEnabled(not busy)
+
+        # Bloqueados quando busy OU locked=True
+        for edit_widget in (
             self._cb_keyboard,
             self._cb_mouse_buttons,
             self._cb_mouse_move,
@@ -2492,21 +3101,32 @@ class MacroTab(QWidget):
             self._humanize_btn,
             self._add_key_btn,
             self._add_action_btn,
-            self._playlist_btn,
             self._coord_mode_btn,
             self._trim_btn,
-            self._search_edit,
         ):
-            widget.setEnabled(not busy)
+            edit_widget.setEnabled(can_edit)
 
-        self._act_add_pixel_wait.setEnabled(not busy)
-        self._act_add_text_action.setEnabled(not busy)
-        self._act_add_call_macro.setEnabled(not busy)
+        self._act_add_pixel_wait.setEnabled(can_edit)
+        self._act_add_text_action.setEnabled(can_edit)
+        self._act_add_call_macro.setEnabled(can_edit)
+        self._act_add_wait.setEnabled(can_edit)
+        self._act_add_sub_loop.setEnabled(can_edit)
+        self._act_add_marker.setEnabled(can_edit)
+        self._act_chord_text.setEnabled(can_edit)
+        self._act_staircase.setEnabled(can_edit)
+        self._act_stretch.setEnabled(can_edit)
+        self._act_share_copy.setEnabled(not busy)
+        self._act_share_import.setEnabled(can_edit)
+        self._act_templates.setEnabled(can_edit)
+        self._act_pack.setEnabled(not busy)
+        self._act_backups.setEnabled(not busy)
+        self._sync_range_menu_enabled()
 
         self._update_library_action_buttons()
         self._sync_favorite_button_state()
-        self._throttle_spin.setEnabled(not busy and self._cb_mouse_move.isChecked())
-        self._repeat_spin.setEnabled(not busy and not self._infinity_btn.isChecked())
+        self._throttle_spin.setEnabled(can_edit and self._cb_mouse_move.isChecked())
+        self._repeat_spin.setEnabled(can_edit and not self._infinity_btn.isChecked())
+        self._sync_lock_state()
         self._refresh_action_buttons()
         self._update_edit_buttons()
         self._timeline_canvas.set_busy(busy)
@@ -2543,16 +3163,21 @@ class MacroTab(QWidget):
         if not self._syncing_selection:
             self._syncing_selection = True
             try:
+                self._selected_marker_id = None
+                self._selected_sub_loop_id = None
                 ids = [item.item_id for item in self._selected_items()]
                 self._timeline_canvas.set_selected_ids(ids, emit=False)
             finally:
                 self._syncing_selection = False
         self._update_edit_buttons()
+        self._sync_inspector_from_selection()
 
     def _on_canvas_selection_changed(self, item_ids: list) -> None:
         if not self._syncing_selection:
             self._syncing_selection = True
             try:
+                self._selected_marker_id = None
+                self._selected_sub_loop_id = None
                 sel = self._table.selectionModel()
                 if sel is not None:
                     sel.clearSelection()
@@ -2568,17 +3193,24 @@ class MacroTab(QWidget):
             finally:
                 self._syncing_selection = False
         self._update_edit_buttons()
+        self._sync_inspector_from_selection()
 
     def _on_canvas_timing_committed(
         self, action_id: str, start_ms: int, duration_ms: int
     ) -> None:
         if self._is_busy:
             return
+        wait_ids = {w.id for w in self._editor.document.wait_actions}
         try:
-            self._editor.update_timing(
-                action_id, start_ms=start_ms, duration_ms=duration_ms
-            )
-        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            if action_id in wait_ids:
+                self._editor.update_wait_action(
+                    action_id, start_ms=start_ms, duration_ms=duration_ms
+                )
+            else:
+                self._editor.update_timing(
+                    action_id, start_ms=start_ms, duration_ms=duration_ms
+                )
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
             self.status_hint.emit(str(exc))
             return
         self.refresh_timeline(select_item_id=action_id)
@@ -2589,13 +3221,19 @@ class MacroTab(QWidget):
     ) -> None:
         if self._is_busy or not action_ids or int(delta_ms) == 0:
             return
-        kb_ids = {a.id for a in self._editor.document.keyboard_actions}
-        editable_ids = [aid for aid in action_ids if aid in kb_ids]
+        kb_id_set = {a.id for a in self._editor.document.keyboard_actions}
+        wait_id_set = {w.id for w in self._editor.document.wait_actions}
+        kb_ids = [aid for aid in action_ids if aid in kb_id_set]
+        wait_ids = [aid for aid in action_ids if aid in wait_id_set]
+        editable_ids = [*kb_ids, *wait_ids]
         if not editable_ids:
             return
         try:
-            self._editor.shift_actions_timing(editable_ids, int(delta_ms))
-        except (ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
+            if kb_ids:
+                self._editor.shift_actions_timing(kb_ids, int(delta_ms))
+            if wait_ids:
+                self._editor.shift_wait_actions_timing(wait_ids, int(delta_ms))
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
             self.status_hint.emit(str(exc))
             return
         self.refresh_timeline()
@@ -2643,6 +3281,10 @@ class MacroTab(QWidget):
         total_ms = max(1, doc.total_duration_ms)
         self._model.set_items(items, total_duration_ms=total_ms)
         self._timeline_canvas.set_items(items, total_duration_ms=total_ms)
+        self._timeline_canvas.set_markers(doc.markers)
+        self._timeline_canvas.set_sub_loops(doc.sub_loops)
+        self._timeline_canvas.set_locked(doc.locked)
+        self._sync_lock_state()
 
         filter_suffix = (
             tr("macro.summary_showing", count=len(items))
@@ -2672,8 +3314,14 @@ class MacroTab(QWidget):
             and (self._countdown_kind in (None, "play"))
             and (self._playback_state != "idle" or not doc.is_empty)
         )
+        self._tl_play_from_btn.setEnabled(
+            (not self._recording)
+            and (not self._external_busy)
+            and (self._countdown_kind is None)
+            and (not doc.is_empty)
+        )
         self._append_record_btn.setEnabled(
-            (not self._is_busy) and (not doc.is_empty)
+            (not self._is_busy) and (not doc.locked) and (not doc.is_empty)
         )
 
         if select_item_id is not None:
@@ -2690,6 +3338,7 @@ class MacroTab(QWidget):
             self._timeline_canvas.set_selected_ids([select_item_id], emit=False)
 
         self._update_edit_buttons()
+        self._sync_inspector_from_selection()
 
     # --- Seleção & Botões do Editor ---
 
@@ -2708,27 +3357,43 @@ class MacroTab(QWidget):
     def _update_edit_buttons(self) -> None:
         selected = self._selected_items()
         editable_selected = [item for item in selected if item.editable]
-        all_kb_selected = bool(editable_selected) and len(editable_selected) == len(selected)
-        single_kb = editable_selected[0] if len(selected) == 1 and all_kb_selected else None
-
-        self._edit_key_btn.setEnabled((not self._is_busy) and (single_kb is not None))
-        self._delete_btn.setEnabled((not self._is_busy) and all_kb_selected)
-        self._shift_btn.setEnabled((not self._is_busy) and all_kb_selected)
-        self._remove_all_key_btn.setEnabled(
-            (not self._is_busy) and (single_kb is not None)
+        kb_selected = [
+            item for item in editable_selected if item.category == "keyboard"
+        ]
+        wait_selected = [
+            item for item in editable_selected if item.category == "wait"
+        ]
+        all_editable = bool(editable_selected) and len(editable_selected) == len(selected)
+        single_kb = (
+            kb_selected[0]
+            if len(selected) == 1 and len(kb_selected) == 1
+            else None
         )
-        self._undo_btn.setEnabled((not self._is_busy) and self._editor.can_undo)
-        self._redo_btn.setEnabled((not self._is_busy) and self._editor.can_redo)
+        single_wait = (
+            wait_selected[0]
+            if len(selected) == 1 and len(wait_selected) == 1
+            else None
+        )
+        can_edit = (not self._is_busy) and (not self._editor.document.locked)
+
+        self._edit_key_btn.setEnabled(
+            can_edit and (single_kb is not None or single_wait is not None)
+        )
+        self._delete_btn.setEnabled(can_edit and all_editable)
+        self._shift_btn.setEnabled(can_edit and all_editable)
+        self._remove_all_key_btn.setEnabled(can_edit and (single_kb is not None))
+        self._undo_btn.setEnabled(can_edit and self._editor.can_undo)
+        self._redo_btn.setEnabled(can_edit and self._editor.can_redo)
         self._trim_btn.setEnabled(
-            (not self._is_busy) and (not self._editor.document.is_empty)
+            can_edit and (not self._editor.document.is_empty)
         )
         move_count = sum(
             1 for ev in self._editor.document.mouse_events if ev.event_type == "move"
         )
-        self._simplify_mouse_btn.setEnabled((not self._is_busy) and move_count >= 3)
+        self._simplify_mouse_btn.setEnabled(can_edit and move_count >= 3)
 
         search_active = bool(self._search_edit.text().strip())
-        if (not self._is_busy) and (not search_active) and single_kb is not None:
+        if can_edit and (not search_active) and single_kb is not None:
             kb_ids = [a.id for a in self._editor.document.keyboard_actions]
             idx = kb_ids.index(single_kb.item_id) if single_kb.item_id in kb_ids else -1
             self._up_btn.setEnabled(idx > 0)
@@ -2736,6 +3401,7 @@ class MacroTab(QWidget):
         else:
             self._up_btn.setEnabled(False)
             self._down_btn.setEnabled(False)
+        self._sync_range_menu_enabled()
 
     # --- Handlers internos ---
 
@@ -2761,6 +3427,8 @@ class MacroTab(QWidget):
 
     def _on_macro_meta_changed(self) -> None:
         doc = self._editor.document
+        if doc.locked:
+            return
         doc.name = self._name_edit.text().strip() or "Nova Macro"
         doc.playback_speed = float(self._speed_spin.value())
         doc.playback_repeat = int(self._repeat_spin.value())
@@ -2779,12 +3447,18 @@ class MacroTab(QWidget):
         if item is None:
             return
         if not item.editable:
-            self.status_hint.emit("Eventos de mouse são somente leitura.")
+            self.status_hint.emit(tr("macro.mouse_read_only_hint"))
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
             return
         self._on_edit_selected()
 
     def _on_add_key(self) -> None:
         if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
             return
         dlg = KeyEditDialog(
             self,
@@ -2796,19 +3470,37 @@ class MacroTab(QWidget):
         )
         if dlg.exec() == KeyEditDialog.DialogCode.Accepted:
             vals = dlg.get_values()
-            action = self._editor.add_keyboard_action(
-                vk_code=int(vals["vk_code"]),
-                scan_code=int(vals["scan_code"]),
-                extended=bool(vals["extended"]),
-                key_name=str(vals["key_name"]),
-                start_ms=int(vals["start_ms"]),
-                duration_ms=int(vals["duration_ms"]),
-            )
+            try:
+                action = self._editor.add_keyboard_action(
+                    vk_code=int(vals["vk_code"]),
+                    scan_code=int(vals["scan_code"]),
+                    extended=bool(vals["extended"]),
+                    key_name=str(vals["key_name"]),
+                    start_ms=int(vals["start_ms"]),
+                    duration_ms=int(vals["duration_ms"]),
+                )
+            except (LockedMacroError, ValueError) as exc:
+                self.status_hint.emit(str(exc))
+                return
             self.refresh_timeline(select_item_id=action.id)
             self.document_changed.emit()
 
     def set_macros_dir(self, macros_dir: Path | None) -> None:
         self._macros_dir = Path(macros_dir) if macros_dir is not None else None
+
+    def set_pack_paths(
+        self,
+        *,
+        macros_dir: Path | None = None,
+        config_path: Path | None = None,
+        library_meta_path: Path | None = None,
+    ) -> None:
+        if macros_dir is not None:
+            self._macros_dir = Path(macros_dir)
+        self._config_path = Path(config_path) if config_path is not None else None
+        self._library_meta_path = (
+            Path(library_meta_path) if library_meta_path is not None else None
+        )
 
     def set_current_macro_path(self, path: Path | None) -> None:
         self._current_macro_path = Path(path) if path is not None else None
@@ -2847,6 +3539,9 @@ class MacroTab(QWidget):
     def _on_add_pixel_wait(self) -> None:
         if self._is_busy:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         dlg = PixelWaitDialog(
             default_coord_mode=self._coord_mode,
             default_timestamp_ms=self._editor.document.total_duration_ms,
@@ -2854,7 +3549,11 @@ class MacroTab(QWidget):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            action = self._editor.add_pixel_wait_action(dlg.get_action())
+            try:
+                action = self._editor.add_pixel_wait_action(dlg.get_action())
+            except (LockedMacroError, ValueError) as exc:
+                self.status_hint.emit(str(exc))
+                return
             self.refresh_timeline()
             self.document_changed.emit()
             self.status_hint.emit(
@@ -2864,13 +3563,20 @@ class MacroTab(QWidget):
     def _on_add_text_action(self) -> None:
         if self._is_busy:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         dlg = TextActionDialog(
             default_timestamp_ms=self._editor.document.total_duration_ms,
             theme=self._theme,
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            action = self._editor.add_text_action(dlg.get_action())
+            try:
+                action = self._editor.add_text_action(dlg.get_action())
+            except (LockedMacroError, ValueError) as exc:
+                self.status_hint.emit(str(exc))
+                return
             self.refresh_timeline()
             self.document_changed.emit()
             self.status_hint.emit(
@@ -2880,6 +3586,9 @@ class MacroTab(QWidget):
     def _on_add_call_macro(self) -> None:
         if self._is_busy:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         dlg = CallMacroDialog(
             macros_dir=self._macros_dir,
             current_macro_path=self._current_macro_path,
@@ -2888,7 +3597,11 @@ class MacroTab(QWidget):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            action = self._editor.add_call_macro_action(dlg.get_action())
+            try:
+                action = self._editor.add_call_macro_action(dlg.get_action())
+            except (LockedMacroError, ValueError) as exc:
+                self.status_hint.emit(str(exc))
+                return
             self.refresh_timeline()
             self.document_changed.emit()
             self.status_hint.emit(
@@ -2912,7 +3625,32 @@ class MacroTab(QWidget):
         selected = self._selected_items()
         if self._is_busy or len(selected) != 1:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         item = selected[0]
+        if item.category == "wait" and item.wait_action is not None:
+            wdlg = WaitActionDialog(
+                item.wait_action,
+                theme=self._theme,
+                parent=self,
+            )
+            if wdlg.exec() == QDialog.DialogCode.Accepted:
+                updated = wdlg.get_action()
+                try:
+                    self._editor.update_wait_action(
+                        item.item_id,
+                        start_ms=updated.start_ms,
+                        duration_ms=updated.duration_ms,
+                        jitter_ms=updated.jitter_ms,
+                        label=updated.label,
+                    )
+                except (LockedMacroError, EventNotFoundError, ValueError) as exc:
+                    self.status_hint.emit(str(exc))
+                    return
+                self.refresh_timeline(select_item_id=item.item_id)
+                self.document_changed.emit()
+            return
         if not item.editable or item.keyboard_action is None:
             return
         dlg = KeyEditDialog(
@@ -2935,7 +3673,7 @@ class MacroTab(QWidget):
                     start_ms=int(vals["start_ms"]),
                     duration_ms=int(vals["duration_ms"]),
                 )
-            except (ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
+            except (LockedMacroError, ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
                 self.status_hint.emit(str(exc))
                 return
             self.refresh_timeline(select_item_id=item.item_id)
@@ -2943,11 +3681,11 @@ class MacroTab(QWidget):
 
     def _on_move_up(self) -> None:
         selected = self._selected_items()
-        if self._is_busy or len(selected) != 1 or not selected[0].editable:
+        if self._is_busy or len(selected) != 1 or selected[0].category != "keyboard":
             return
         try:
             moved = self._editor.move_action_up(selected[0].item_id)
-        except (ReadOnlyEventError, EventNotFoundError) as exc:
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError) as exc:
             self.status_hint.emit(str(exc))
             return
         if moved:
@@ -2956,11 +3694,11 @@ class MacroTab(QWidget):
 
     def _on_move_down(self) -> None:
         selected = self._selected_items()
-        if self._is_busy or len(selected) != 1 or not selected[0].editable:
+        if self._is_busy or len(selected) != 1 or selected[0].category != "keyboard":
             return
         try:
             moved = self._editor.move_action_down(selected[0].item_id)
-        except (ReadOnlyEventError, EventNotFoundError) as exc:
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError) as exc:
             self.status_hint.emit(str(exc))
             return
         if moved:
@@ -2976,11 +3714,16 @@ class MacroTab(QWidget):
         if self._is_busy or not selected:
             return
         if any(not item.editable for item in selected):
-            self.status_hint.emit("Eventos de mouse são somente leitura.")
+            self.status_hint.emit(tr("macro.mouse_read_only_hint"))
             return
+        kb_ids = [item.item_id for item in selected if item.category == "keyboard"]
+        wait_ids = [item.item_id for item in selected if item.category == "wait"]
         try:
-            self._editor.delete_actions([item.item_id for item in selected])
-        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            if kb_ids:
+                self._editor.delete_actions(kb_ids)
+            for wid in wait_ids:
+                self._editor.delete_wait_action(wid)
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError) as exc:
             self.status_hint.emit(str(exc))
             return
         self.refresh_timeline()
@@ -2991,9 +3734,12 @@ class MacroTab(QWidget):
         if (
             self._is_busy
             or len(selected) != 1
-            or not selected[0].editable
+            or selected[0].category != "keyboard"
             or selected[0].keyboard_action is None
         ):
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
             return
         action = selected[0].keyboard_action
         ans = QMessageBox.question(
@@ -3005,9 +3751,13 @@ class MacroTab(QWidget):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        removed = self._editor.delete_actions_by_vk(
-            action.vk_code, extended=action.extended
-        )
+        try:
+            removed = self._editor.delete_actions_by_vk(
+                action.vk_code, extended=action.extended
+            )
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
         self.refresh_timeline()
         self.document_changed.emit()
         self.status_hint.emit(
@@ -3018,8 +3768,11 @@ class MacroTab(QWidget):
         selected = self._selected_items()
         if self._is_busy or not selected:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         if any(not item.editable for item in selected):
-            self.status_hint.emit("Eventos de mouse são somente leitura.")
+            self.status_hint.emit(tr("macro.mouse_read_only_hint"))
             return
         delta, ok = QInputDialog.getInt(
             self,
@@ -3032,16 +3785,28 @@ class MacroTab(QWidget):
         )
         if not ok or delta == 0:
             return
+        self._on_shift_selected_delta(delta)
+
+    def _on_shift_selected_delta(self, delta: int) -> None:
+        selected = self._selected_items()
+        if self._is_busy or not selected or delta == 0:
+            return
+        kb_ids = [item.item_id for item in selected if item.category == "keyboard"]
+        wait_ids = [item.item_id for item in selected if item.category == "wait"]
+        if not kb_ids and not wait_ids:
+            return
         try:
-            count = self._editor.shift_actions_timing(
-                [item.item_id for item in selected], delta
-            )
-        except (ReadOnlyEventError, EventNotFoundError) as exc:
+            count = 0
+            if kb_ids:
+                count += self._editor.shift_actions_timing(kb_ids, int(delta))
+            if wait_ids:
+                count += self._editor.shift_wait_actions_timing(wait_ids, int(delta))
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
             self.status_hint.emit(str(exc))
             return
         self.refresh_timeline()
         self.document_changed.emit()
-        self.status_hint.emit(f"{count} teclas deslocadas em {delta:+d} ms.")
+        self.status_hint.emit(f"{count} itens deslocados em {int(delta):+d} ms.")
 
     def _on_undo_shortcut(self) -> None:
         if self.isVisible():
@@ -3052,21 +3817,37 @@ class MacroTab(QWidget):
             self._on_redo()
 
     def _on_undo(self) -> None:
-        if not self._is_busy and self._editor.undo():
-            self.sync_metadata_from_document()
-            self.refresh_timeline()
-            self.document_changed.emit()
+        if self._is_busy or self._editor.document.locked:
+            return
+        try:
+            if self._editor.undo():
+                self.sync_metadata_from_document()
+                self._sync_lock_state()
+                self.refresh_timeline()
+                self.document_changed.emit()
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
 
     def _on_redo(self) -> None:
-        if not self._is_busy and self._editor.redo():
-            self.sync_metadata_from_document()
-            self.refresh_timeline()
-            self.document_changed.emit()
+        if self._is_busy or self._editor.document.locked:
+            return
+        try:
+            if self._editor.redo():
+                self.sync_metadata_from_document()
+                self._sync_lock_state()
+                self.refresh_timeline()
+                self.document_changed.emit()
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
 
     def _on_trim_silence(self) -> None:
         if self._is_busy:
             return
-        trimmed = self._editor.trim_leading_silence()
+        try:
+            trimmed = self._editor.trim_leading_silence()
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
         if trimmed > 0:
             self.refresh_timeline()
             self.document_changed.emit()
@@ -3077,13 +3858,20 @@ class MacroTab(QWidget):
     def _on_simplify_mouse(self) -> None:
         if self._is_busy:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         dlg = SimplifyMouseDialog(
             self._editor.document.mouse_events,
             theme=self._theme,
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            before, after = self._editor.simplify_mouse_movement(dlg.epsilon_px())
+            try:
+                before, after = self._editor.simplify_mouse_movement(dlg.epsilon_px())
+            except LockedMacroError as exc:
+                self.status_hint.emit(str(exc))
+                return
             if after < before:
                 self.refresh_timeline()
                 self.document_changed.emit()
@@ -3100,6 +3888,9 @@ class MacroTab(QWidget):
     def _on_open_humanization_dialog(self) -> None:
         if self._is_busy:
             return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
         dlg = HumanizationDialog(
             self._editor.document.humanization,
             theme=self._theme,
@@ -3110,6 +3901,624 @@ class MacroTab(QWidget):
             self._editor.mark_dirty()
             self._refresh_humanization_label()
             self.document_changed.emit()
+
+    # --- V3.7: Inspector, Playhead, Range, Lock, Waits, Sub-Loops, Markers, Share, Templates, Pack, Backups ---
+
+    def set_playhead_ms(self, ms: int | None) -> None:
+        self._timeline_canvas.set_playhead_ms(ms)
+
+    def _on_play_from_button_clicked(self) -> None:
+        if self._is_busy or self._editor.document.is_empty:
+            return
+        self.play_from_requested.emit(int(self._timeline_canvas.playhead_ms() or 0))
+
+    def _on_canvas_play_from_requested(self, ms: int) -> None:
+        if self._is_busy or self._editor.document.is_empty:
+            return
+        self.play_from_requested.emit(max(0, int(ms)))
+
+    def _on_canvas_range_changed(self, value: object) -> None:
+        if isinstance(value, tuple) and len(value) == 2:
+            a, b = int(value[0]), int(value[1])
+            self._range_selection = (min(a, b), max(a, b)) if a != b else None
+        else:
+            self._range_selection = None
+        self._sync_range_menu_enabled()
+
+    def _sync_range_menu_enabled(self) -> None:
+        has_range = self._range_selection is not None
+        locked = bool(self._editor.document.locked)
+        self._act_range_cut.setEnabled(has_range and not self._is_busy and not locked)
+        self._act_range_dup.setEnabled(has_range and not self._is_busy and not locked)
+        self._act_range_export.setEnabled(has_range and not self._is_busy)
+
+    def _on_cut_range(self) -> None:
+        if self._is_busy or self._range_selection is None:
+            return
+        a, b = self._range_selection
+        try:
+            count = self._editor.cut_range(a, b, close_gap=True)
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self._timeline_canvas.clear_range_selection()
+        self._range_selection = None
+        self._sync_range_menu_enabled()
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.range_cut_hint", count=count))
+
+    def _on_duplicate_range(self) -> None:
+        if self._is_busy or self._range_selection is None:
+            return
+        a, b = self._range_selection
+        try:
+            count = self._editor.duplicate_range(a, b)
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.range_dup_hint", count=count))
+
+    def _on_export_range(self) -> None:
+        if self._is_busy or self._range_selection is None:
+            return
+        a, b = self._range_selection
+        try:
+            extracted = self._editor.extract_range_document(
+                a, b, name=f"{self._editor.document.name} [{a}-{b}ms]"
+            )
+        except ValueError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        start_dir = str(self._macros_dir) if self._macros_dir is not None else ""
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("macro.range_export_title"),
+            start_dir,
+            "Macros (*.macker.json *.json)",
+        )
+        if not selected:
+            return
+        target = Path(selected)
+        if not target.name.lower().endswith((".macker.json", ".macker", ".json")):
+            target = target.with_name(f"{target.name}.macker.json")
+        try:
+            save_macro(extracted, target)
+        except Exception as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.status_hint.emit(tr("macro.range_export_ok", name=target.name))
+
+    def set_inspector_visible(self, visible: bool, *, emit: bool = False) -> None:
+        state = bool(visible)
+        self._inspector_visible = state
+        self._inspector_panel.setVisible(state)
+        self._inspector_btn.blockSignals(True)
+        self._inspector_btn.setChecked(state)
+        self._inspector_btn.blockSignals(False)
+        if state:
+            self._sync_inspector_from_selection()
+        if emit:
+            self.inspector_visibility_changed.emit(state)
+
+    def is_inspector_visible(self) -> bool:
+        return self._inspector_visible
+
+    def open_inspector_toggle(self) -> None:
+        self.set_inspector_visible(not self._inspector_visible, emit=True)
+
+    def _on_inspector_toggle_clicked(self, checked: bool) -> None:
+        self.set_inspector_visible(checked, emit=True)
+
+    def _sync_inspector_from_selection(self) -> None:
+        doc = self._editor.document
+        self._inspector_panel.set_read_only(self._is_busy or doc.locked)
+        if self._selected_marker_id is not None:
+            for mk in doc.markers:
+                if mk.id == self._selected_marker_id:
+                    self._inspector_panel.show_marker(mk)
+                    return
+            self._selected_marker_id = None
+        if self._selected_sub_loop_id is not None:
+            for sl in doc.sub_loops:
+                if sl.id == self._selected_sub_loop_id:
+                    self._inspector_panel.show_sub_loop(sl)
+                    return
+            self._selected_sub_loop_id = None
+        selected = self._selected_items()
+        if len(selected) == 0:
+            self._inspector_panel.show_notes(doc.notes)
+        elif len(selected) > 1:
+            self._inspector_panel.show_multi(len(selected))
+        else:
+            item = selected[0]
+            if item.category == "keyboard" and item.keyboard_action is not None:
+                self._inspector_panel.show_keyboard(item.keyboard_action)
+            elif item.category == "wait" and item.wait_action is not None:
+                self._inspector_panel.show_wait(item.wait_action)
+            elif item.category == "mouse" and item.mouse_event is not None:
+                self._inspector_panel.show_mouse(item.mouse_event)
+            else:
+                self._inspector_panel.show_notes(doc.notes)
+
+    def _on_canvas_marker_selected(self, marker_id: str) -> None:
+        self._selected_marker_id = marker_id
+        self._selected_sub_loop_id = None
+        self._sync_inspector_from_selection()
+
+    def _on_canvas_sub_loop_selected(self, block_id: str) -> None:
+        self._selected_sub_loop_id = block_id
+        self._selected_marker_id = None
+        self._sync_inspector_from_selection()
+
+    def _on_inspector_notes_changed(self, notes: str) -> None:
+        if self._is_busy:
+            return
+        try:
+            self._editor.set_notes(notes)
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.notes_updated"))
+
+    def _on_inspector_keyboard_updated(
+        self, action_id: str, start_ms: int, duration_ms: int
+    ) -> None:
+        if self._is_busy:
+            return
+        try:
+            self._editor.update_timing(
+                action_id, start_ms=start_ms, duration_ms=duration_ms
+            )
+        except (LockedMacroError, ReadOnlyEventError, EventNotFoundError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline(select_item_id=action_id)
+        self.document_changed.emit()
+
+    def _on_inspector_wait_updated(
+        self,
+        action_id: str,
+        start_ms: int,
+        duration_ms: int,
+        jitter_ms: int,
+        label: str,
+    ) -> None:
+        if self._is_busy:
+            return
+        try:
+            self._editor.update_wait_action(
+                action_id,
+                start_ms=start_ms,
+                duration_ms=duration_ms,
+                jitter_ms=jitter_ms,
+                label=label,
+            )
+        except (LockedMacroError, EventNotFoundError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline(select_item_id=action_id)
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.wait_updated"))
+
+    def _on_inspector_sub_loop_updated(
+        self,
+        block_id: str,
+        start_ms: int,
+        end_ms: int,
+        repeats: int,
+        label: str,
+    ) -> None:
+        if self._is_busy:
+            return
+        try:
+            self._editor.update_sub_loop(
+                block_id,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                repeats=repeats,
+                label=label,
+            )
+        except (LockedMacroError, EventNotFoundError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self._selected_sub_loop_id = block_id
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.sub_loop_updated"))
+
+    def _on_inspector_sub_loop_deleted(self, block_id: str) -> None:
+        if self._is_busy:
+            return
+        try:
+            deleted = self._editor.delete_sub_loop(block_id)
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        if deleted:
+            self._selected_sub_loop_id = None
+            self.refresh_timeline()
+            self.document_changed.emit()
+            self.status_hint.emit(tr("macro.sub_loop_deleted"))
+
+    def _on_inspector_marker_updated(
+        self, marker_id: str, time_ms: int, label: str, color: str
+    ) -> None:
+        if self._is_busy:
+            return
+        try:
+            self._editor.update_marker(
+                marker_id, time_ms=time_ms, label=label, color=color
+            )
+        except (LockedMacroError, EventNotFoundError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self._selected_marker_id = marker_id
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.marker_updated"))
+
+    def _on_inspector_marker_deleted(self, marker_id: str) -> None:
+        if self._is_busy:
+            return
+        try:
+            deleted = self._editor.delete_marker(marker_id)
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        if deleted:
+            self._selected_marker_id = None
+            self.refresh_timeline()
+            self.document_changed.emit()
+            self.status_hint.emit(tr("macro.marker_deleted"))
+
+    def _on_staircase_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        selected = [i for i in self._selected_items() if i.category == "keyboard"]
+        if not selected:
+            self.status_hint.emit(tr("macro.batch_need_selection"))
+            return
+        step, ok = QInputDialog.getInt(
+            self,
+            tr("macro.staircase_title"),
+            tr("macro.staircase_prompt"),
+            50,
+            0,
+            60_000,
+            10,
+        )
+        if not ok:
+            return
+        self._on_staircase_selected(step)
+
+    def _on_staircase_selected(self, step_ms: int) -> None:
+        if self._is_busy:
+            return
+        kb_ids = [i.item_id for i in self._selected_items() if i.category == "keyboard"]
+        if not kb_ids:
+            self.status_hint.emit(tr("macro.batch_need_selection"))
+            return
+        try:
+            count = self._editor.staircase_actions(kb_ids, step_ms=int(step_ms))
+        except (LockedMacroError, ReadOnlyEventError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(
+            tr("macro.staircase_hint", count=count, step=int(step_ms))
+        )
+
+    def _on_stretch_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        selected = [i for i in self._selected_items() if i.category == "keyboard"]
+        if not selected:
+            self.status_hint.emit(tr("macro.batch_need_selection"))
+            return
+        factor, ok = QInputDialog.getDouble(
+            self,
+            tr("macro.stretch_title"),
+            tr("macro.stretch_prompt"),
+            1.5,
+            0.1,
+            10.0,
+            2,
+        )
+        if not ok:
+            return
+        self._on_stretch_selected(factor)
+
+    def _on_stretch_selected(self, factor: float) -> None:
+        if self._is_busy:
+            return
+        kb_ids = [i.item_id for i in self._selected_items() if i.category == "keyboard"]
+        if not kb_ids:
+            self.status_hint.emit(tr("macro.batch_need_selection"))
+            return
+        try:
+            count = self._editor.stretch_actions(kb_ids, factor=float(factor))
+        except (LockedMacroError, ReadOnlyEventError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(
+            tr("macro.stretch_hint", count=count, factor=f"{float(factor):.2f}")
+        )
+
+    def _on_chord_shortcut(self) -> None:
+        if self.isVisible() and not self._is_busy:
+            self.open_chord_text_dialog()
+
+    def open_chord_text_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        default_ms = self._timeline_canvas.playhead_ms() or self._editor.document.total_duration_ms
+        dlg = ChordOrTextDialog(
+            default_start_ms=default_ms,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            if dlg.mode() == "chord":
+                keys, start_ms, dur_ms = dlg.chord_payload()
+                created = self._editor.insert_chord(
+                    keys, start_ms=start_ms, duration_ms=dur_ms
+                )
+                msg = tr("macro.chord_inserted", count=len(created))
+            else:
+                text, start_ms, dur_ms, gap_ms = dlg.text_payload()
+                created = self._editor.insert_text_actions(
+                    text,
+                    start_ms=start_ms,
+                    key_duration_ms=dur_ms,
+                    gap_ms=gap_ms,
+                )
+                msg = tr("macro.text_conv_inserted", count=len(created))
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(msg)
+
+    def add_wait_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        default_ms = self._timeline_canvas.playhead_ms() or self._editor.document.total_duration_ms
+        dlg = WaitActionDialog(
+            default_start_ms=default_ms,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            action = self._editor.add_wait_action(dlg.get_action())
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.refresh_timeline(select_item_id=action.id)
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.wait_added", duration=action.duration_ms))
+
+    def add_sub_loop_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        if self._range_selection is not None:
+            start_ms, end_ms = self._range_selection
+        else:
+            start_ms = 0
+            end_ms = max(1000, self._editor.document.total_duration_ms)
+        dlg = SubLoopDialog(
+            default_start_ms=start_ms,
+            default_end_ms=end_ms,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            block = self._editor.add_sub_loop(dlg.get_block())
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self._selected_sub_loop_id = block.id
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.sub_loop_added", repeats=block.repeats))
+
+    def _on_add_marker_at_playhead(self) -> None:
+        self.add_marker_at(self._timeline_canvas.playhead_ms() or 0)
+
+    def add_marker_at(self, ms: int) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        label, ok = QInputDialog.getText(
+            self,
+            tr("macro.marker_dialog_title"),
+            tr("macro.marker_dialog_prompt"),
+            text=tr("macro.marker_default_label"),
+        )
+        if not ok:
+            return
+        clean = label.strip()
+        if not clean:
+            return
+        try:
+            mk = self._editor.add_marker(
+                TimelineMarker(time_ms=max(0, int(ms)), label=clean)
+            )
+        except (LockedMacroError, ValueError) as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self._selected_marker_id = mk.id
+        self.refresh_timeline()
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.marker_added", label=mk.label, ms=mk.time_ms))
+
+    def copy_share_code(self) -> None:
+        if self._is_busy:
+            return
+        try:
+            code = encode_macro_share_code(self._editor.document)
+        except ShareCodecError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        app = QApplication.instance()
+        if app is not None and isinstance(app, QApplication):
+            app.clipboard().setText(code)
+        self.status_hint.emit(tr("macro.share_copied"))
+
+    def import_share_code(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        prefill = ""
+        app = QApplication.instance()
+        if app is not None and isinstance(app, QApplication):
+            clip = app.clipboard().text().strip()
+            if clip.startswith("MACKER1:"):
+                prefill = clip
+        dlg = ShareImportDialog(
+            initial_code=prefill,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        doc = dlg.decoded_document()
+        if doc is None:
+            return
+        try:
+            self.load_document_into_ui(doc, dirty=True, undoable=True)
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.share_import_ok"))
+
+    def open_templates_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._editor.document.locked:
+            self.status_hint.emit(tr("macro.locked_hint"))
+            return
+        dlg = TemplatesDialog(parent=self, theme=self._theme)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        doc = dlg.selected_document()
+        if doc is None:
+            return
+        try:
+            self.load_document_into_ui(doc, dirty=True, undoable=True)
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.template_loaded", name=doc.name))
+
+    def open_backup_dialog(self) -> None:
+        if self._is_busy:
+            return
+        if self._current_macro_path is None:
+            self.status_hint.emit(tr("macro.backup_need_saved"))
+            return
+        entries = list_backups(self._current_macro_path)
+        if not entries:
+            self.status_hint.emit(tr("macro.backup_none"))
+            return
+        dlg = BackupRestoreDialog(
+            parent=self,
+            entries=entries,
+            source_path=self._current_macro_path,
+            theme=self._theme,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        doc = dlg.restored_document()
+        if doc is None:
+            return
+        try:
+            self.load_document_into_ui(doc, dirty=True, undoable=True)
+        except LockedMacroError as exc:
+            self.status_hint.emit(str(exc))
+            return
+        self.document_changed.emit()
+        self.status_hint.emit(tr("macro.backup_restored"))
+
+    def open_pack_dialog(self) -> None:
+        if self._is_busy:
+            return
+        dlg = PackDialog(
+            parent=self,
+            macros_dir=self._macros_dir,
+            config_path=self._config_path,
+            library_meta_path=self._library_meta_path,
+            theme=self._theme,
+        )
+        dlg.exec()
+
+    def toggle_lock(self) -> None:
+        if self._is_busy:
+            return
+        new_locked = not bool(self._editor.document.locked)
+        self._editor.set_locked(new_locked)
+        self._sync_lock_state()
+        self.set_runtime_state(
+            recording=self._recording,
+            playback_state=self._playback_state,
+            countdown_kind=self._countdown_kind,
+            countdown_left=self._countdown_left,
+            external_busy=self._external_busy,
+        )
+        self.document_changed.emit()
+        self.status_hint.emit(
+            tr("macro.lock_on_hint") if new_locked else tr("macro.lock_off_hint")
+        )
+
+    def _update_lock_visuals(self) -> None:
+        locked = bool(self._editor.document.locked)
+        self._lock_btn.blockSignals(True)
+        self._lock_btn.setChecked(locked)
+        self._lock_btn.setText(
+            tr("macro.unlock_btn") if locked else tr("macro.lock_btn")
+        )
+        self._lock_btn.blockSignals(False)
+        self._lock_banner.setVisible(locked)
+
+    def _sync_lock_state(self) -> None:
+        locked = bool(self._editor.document.locked)
+        self._timeline_canvas.set_locked(locked)
+        self._inspector_panel.set_read_only(self._is_busy or locked)
+        self._update_lock_visuals()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Encaminha drag & drop de arquivos de macro para a MainWindow."""

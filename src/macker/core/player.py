@@ -9,7 +9,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -24,6 +24,7 @@ from macker.models import (
     HumanizationConfig,
     MacroDocument,
     PixelWaitAction,
+    SubLoopBlock,
     TargetWindowConfig,
     TextAction,
 )
@@ -47,10 +48,13 @@ ScheduledKind = Literal[
     "text_action",
     "pixel_wait",
     "call_macro",
+    "wait",
 ]
 PlaybackState = Literal["idle", "running", "paused_focus", "paused_user"]
 WaitFn = Callable[[float, threading.Event | None], bool]
 MIN_PLAYBACK_CYCLE_MS = 10
+MAX_SCHEDULED_EVENTS = 500_000
+PROGRESS_THROTTLE_S = 0.030
 
 
 def _sanitize_speed(speed: float) -> float:
@@ -83,6 +87,8 @@ class ScheduledInput:
     text_action: TextAction | None = None
     pixel_wait: PixelWaitAction | None = None
     call_macro: CallMacroAction | None = None
+    wait_duration_ms: int = 0
+    wait_jitter_ms: int = 0
 
 
 def _build_cubic_bezier_points(
@@ -119,17 +125,151 @@ def _build_cubic_bezier_points(
     return pts
 
 
+def _expand_sub_loops(
+    items: list[ScheduledInput],
+    sub_loops: list[SubLoopBlock],
+) -> list[ScheduledInput]:
+    """Valida sub-loops não-sobrepostos e expande repetições locais respeitando MAX_SCHEDULED_EVENTS."""
+    if not sub_loops:
+        if len(items) > MAX_SCHEDULED_EVENTS:
+            raise ValueError(
+                f"Agenda excede o limite máximo de {MAX_SCHEDULED_EVENTS} eventos."
+            )
+        return items
+
+    sorted_loops = sorted(sub_loops, key=lambda sl: (sl.start_ms, sl.end_ms))
+    prev_end = -1
+    for sl in sorted_loops:
+        if sl.end_ms <= sl.start_ms:
+            raise ValueError(
+                f"Sub-loop malformado: end_ms ({sl.end_ms}) <= start_ms ({sl.start_ms})."
+            )
+        if sl.start_ms < prev_end:
+            raise ValueError(
+                f"Sub-loops sobrepostos não são suportados: "
+                f"[{sl.start_ms}, {sl.end_ms}) sobrepõe término {prev_end}."
+            )
+        prev_end = sl.end_ms
+
+    items.sort(key=lambda entry: (entry.time_ms, entry.priority, entry.order))
+
+    expanded: list[ScheduledInput] = []
+    seq = 0
+    cumulative_shift = 0
+    idx = 0
+    n = len(items)
+
+    def _append_shifted(ev: ScheduledInput, time_offset: int) -> None:
+        nonlocal seq
+        if len(expanded) >= MAX_SCHEDULED_EVENTS:
+            raise ValueError(
+                f"Agenda excede o limite máximo de {MAX_SCHEDULED_EVENTS} eventos "
+                f"ao expandir sub-loops."
+            )
+        expanded.append(replace(ev, time_ms=ev.time_ms + time_offset, order=seq))
+        seq += 1
+
+    for sl in sorted_loops:
+        while idx < n and items[idx].time_ms < sl.start_ms:
+            _append_shifted(items[idx], cumulative_shift)
+            idx += 1
+
+        loop_items: list[ScheduledInput] = []
+        while idx < n and items[idx].time_ms < sl.end_ms:
+            loop_items.append(items[idx])
+            idx += 1
+
+        duration = sl.end_ms - sl.start_ms
+        if sl.repeats > 1 and loop_items:
+            projected = len(expanded) + len(loop_items) * sl.repeats
+            if projected > MAX_SCHEDULED_EVENTS:
+                raise ValueError(
+                    f"Agenda excede o limite máximo de {MAX_SCHEDULED_EVENTS} eventos "
+                    f"ao expandir sub-loop ({projected} eventos projetados)."
+                )
+        for k in range(sl.repeats):
+            offset = cumulative_shift + k * duration
+            for ev in loop_items:
+                _append_shifted(ev, offset)
+
+        cumulative_shift += (sl.repeats - 1) * duration
+
+    while idx < n:
+        _append_shifted(items[idx], cumulative_shift)
+        idx += 1
+
+    expanded.sort(key=lambda entry: (entry.time_ms, entry.priority, entry.order))
+    return expanded
+
+
+def _slice_schedule_from_offset(
+    schedule: list[ScheduledInput],
+    start_offset_ms: int,
+) -> list[ScheduledInput]:
+    """Recorta a agenda a partir de start_offset_ms suprimindo key_up/mouse_up órfãos."""
+    if start_offset_ms <= 0:
+        return schedule
+    seen_key_downs: dict[tuple[int, int, bool], int] = {}
+    seen_mouse_downs: dict[str, int] = {}
+    sliced: list[ScheduledInput] = []
+    for item in schedule:
+        if item.time_ms < start_offset_ms:
+            continue
+        if item.kind == "key_down":
+            key_sig = (item.vk_code, item.scan_code, item.extended)
+            seen_key_downs[key_sig] = seen_key_downs.get(key_sig, 0) + 1
+            sliced.append(item)
+        elif item.kind == "key_up":
+            key_sig = (item.vk_code, item.scan_code, item.extended)
+            count = seen_key_downs.get(key_sig, 0)
+            if count <= 0:
+                continue
+            if count == 1:
+                del seen_key_downs[key_sig]
+            else:
+                seen_key_downs[key_sig] = count - 1
+            sliced.append(item)
+        elif item.kind == "mouse_down" and item.button:
+            seen_mouse_downs[item.button] = seen_mouse_downs.get(item.button, 0) + 1
+            sliced.append(item)
+        elif item.kind == "mouse_up" and item.button:
+            count = seen_mouse_downs.get(item.button, 0)
+            if count <= 0:
+                continue
+            if count == 1:
+                del seen_mouse_downs[item.button]
+            else:
+                seen_mouse_downs[item.button] = count - 1
+            sliced.append(item)
+        else:
+            sliced.append(item)
+    return sliced
+
+
+def _validate_start_offset_ms(start_offset_ms: int) -> int:
+    if isinstance(start_offset_ms, bool) or not isinstance(start_offset_ms, int):
+        raise ValueError(f"start_offset_ms inválido: {start_offset_ms!r}")
+    if start_offset_ms < 0:
+        raise ValueError(f"start_offset_ms deve ser >= 0: {start_offset_ms}")
+    return start_offset_ms
+
+
 def build_schedule(
     document: MacroDocument,
     *,
     rng: random.Random | None = None,
 ) -> list[ScheduledInput]:
-    """Achata KeyboardAction (fundindo sobreposições da mesma tecla física) e MouseEvent em ordem cronológica."""
+    """Achata KeyboardAction (fundindo sobreposições da mesma tecla física), MouseEvent e WaitAction em ordem cronológica, expandindo sub-loops locais."""
     items: list[ScheduledInput] = []
     seq = 0
     hum = document.humanization
     use_hum = hum.is_active
-    r = rng if rng is not None else (random.Random() if use_hum else None)
+    has_wait_jitter = any(w.jitter_ms > 0 for w in document.wait_actions)
+    r = (
+        rng
+        if rng is not None
+        else (random.Random() if (use_hum or has_wait_jitter) else None)
+    )
 
     grouped_keys: dict[tuple[int, int, bool], list[tuple[int, int]]] = {}
     for action in document.keyboard_actions:
@@ -276,8 +416,24 @@ def build_schedule(
         )
         seq += 1
 
+    for w in sorted(document.wait_actions, key=lambda item: item.start_ms):
+        eff_duration = w.duration_ms
+        if w.jitter_ms > 0 and r is not None:
+            eff_duration = max(1, w.duration_ms + r.randint(-w.jitter_ms, w.jitter_ms))
+        items.append(
+            ScheduledInput(
+                time_ms=w.start_ms,
+                priority=1,
+                order=seq,
+                kind="wait",
+                wait_duration_ms=eff_duration,
+                wait_jitter_ms=w.jitter_ms,
+            )
+        )
+        seq += 1
+
     items.sort(key=lambda entry: (entry.time_ms, entry.priority, entry.order))
-    return items
+    return _expand_sub_loops(items, document.sub_loops)
 
 
 class MacroPlayerService:
@@ -292,6 +448,7 @@ class MacroPlayerService:
         use_high_res_timer: bool = True,
         on_state_changed: Callable[[PlaybackState], None] | None = None,
         on_app_mouse_move: Callable[[int, int], None] | None = None,
+        on_progress_ms: Callable[[int | None], None] | None = None,
         rng: random.Random | None = None,
         pixel_reader: PixelBackend | None = None,
         client_origin_fn: Callable[[int], tuple[int, int] | None] | None = None,
@@ -309,6 +466,7 @@ class MacroPlayerService:
         self._use_high_res_timer = use_high_res_timer
         self._on_state_changed = on_state_changed
         self._on_app_mouse_move = on_app_mouse_move
+        self._on_progress_ms = on_progress_ms
         self._rng = rng or random.Random()
         self._pixel_reader = pixel_reader
         self._client_origin_fn = client_origin_fn
@@ -323,6 +481,7 @@ class MacroPlayerService:
         self._state: PlaybackState = "idle"
         self._current_cycle = 0
         self._total_cycles = 0
+        self._last_progress_emit_clock: float | None = None
 
     @staticmethod
     def _default_focus_check(target: TargetWindowConfig) -> bool:
@@ -384,6 +543,33 @@ class MacroPlayerService:
         if self._on_state_changed is not None:
             self._on_state_changed(new_state)
 
+    def _emit_progress_ms(
+        self,
+        run_id: int,
+        progress_ms: int | None,
+        *,
+        force: bool = False,
+    ) -> None:
+        callback = self._on_progress_ms
+        if callback is None:
+            return
+        with self._lock:
+            if run_id != self._run_id:
+                return
+            if progress_ms is None:
+                self._last_progress_emit_clock = None
+            else:
+                now = self._clock()
+                last = self._last_progress_emit_clock
+                if (
+                    not force
+                    and last is not None
+                    and 0.0 <= (now - last) < PROGRESS_THROTTLE_S
+                ):
+                    return
+                self._last_progress_emit_clock = now
+        callback(progress_ms)
+
     def play(
         self,
         document: MacroDocument,
@@ -392,8 +578,10 @@ class MacroPlayerService:
         speed: float | None = None,
         cycle_delay_ms: int | None = None,
         target_window: TargetWindowConfig | None = None,
+        start_offset_ms: int = 0,
     ) -> bool:
         """Inicia a reprodução da macro em thread dedicada sem bloquear a UI."""
+        offset_ms = _validate_start_offset_ms(start_offset_ms)
         if document.is_empty:
             return False
 
@@ -410,11 +598,14 @@ class MacroPlayerService:
             else TargetWindowConfig()
         )
         doc_copy = MacroDocument.from_dict(document.to_dict())
-        schedule = (
-            build_schedule(doc_copy)
-            if not doc_copy.humanization.is_active
-            else []
-        )
+        has_wait_jitter = any(w.jitter_ms > 0 for w in doc_copy.wait_actions)
+        is_dynamic = doc_copy.humanization.is_active or has_wait_jitter
+        if is_dynamic:
+            schedule: list[ScheduledInput] = []
+        else:
+            schedule = _slice_schedule_from_offset(build_schedule(doc_copy), offset_ms)
+            if not schedule:
+                return False
 
         with self._lock:
             if self._state != "idle":
@@ -427,6 +618,7 @@ class MacroPlayerService:
             self._wait_interrupt_event.clear()
             self._current_cycle = 0
             self._total_cycles = cycles
+            self._last_progress_emit_clock = None
             self._state = "running"
 
         if self._on_state_changed is not None:
@@ -434,7 +626,17 @@ class MacroPlayerService:
 
         self._thread = threading.Thread(
             target=self._run_worker,
-            args=(run_id, stop_event, schedule, cycles, rate, delay_ms, target, doc_copy),
+            args=(
+                run_id,
+                stop_event,
+                schedule,
+                cycles,
+                rate,
+                delay_ms,
+                target,
+                doc_copy,
+                offset_ms,
+            ),
             name=f"MackerMacroPlayer-{run_id}",
             daemon=True,
         )
@@ -449,8 +651,10 @@ class MacroPlayerService:
         speed: float | None = None,
         cycle_delay_ms: int | None = None,
         target_window: TargetWindowConfig | None = None,
+        start_offset_ms: int = 0,
     ) -> None:
         """Executa a reprodução de forma síncrona (ideal para testes unitários)."""
+        offset_ms = _validate_start_offset_ms(start_offset_ms)
         if document.is_empty:
             return
         cycles = document.effective_cycles if repeat is None else max(0, int(repeat))
@@ -466,11 +670,14 @@ class MacroPlayerService:
             else TargetWindowConfig()
         )
         doc_copy = MacroDocument.from_dict(document.to_dict())
-        schedule = (
-            build_schedule(doc_copy)
-            if not doc_copy.humanization.is_active
-            else []
-        )
+        has_wait_jitter = any(w.jitter_ms > 0 for w in doc_copy.wait_actions)
+        is_dynamic = doc_copy.humanization.is_active or has_wait_jitter
+        if is_dynamic:
+            schedule: list[ScheduledInput] = []
+        else:
+            schedule = _slice_schedule_from_offset(build_schedule(doc_copy), offset_ms)
+            if not schedule:
+                return
 
         with self._lock:
             if self._state != "idle":
@@ -483,12 +690,23 @@ class MacroPlayerService:
             self._wait_interrupt_event.clear()
             self._current_cycle = 0
             self._total_cycles = cycles
+            self._last_progress_emit_clock = None
             self._state = "running"
 
         if self._on_state_changed is not None:
             self._on_state_changed("running")
 
-        self._run_worker(run_id, stop_event, schedule, cycles, rate, delay_ms, target, doc_copy)
+        self._run_worker(
+            run_id,
+            stop_event,
+            schedule,
+            cycles,
+            rate,
+            delay_ms,
+            target,
+            doc_copy,
+            offset_ms,
+        )
 
     def stop(self, *, wait: bool = False) -> None:
         """Sinaliza parada imediata sem travar a thread da UI (join opcional no shutdown)."""
@@ -841,9 +1059,15 @@ class MacroPlayerService:
         is_root: bool,
         base_dir: Path | None,
         call_stack: set[Path],
+        start_offset_ms: int = 0,
     ) -> bool:
         hum = document_snapshot.humanization if document_snapshot is not None else None
         use_hum = bool(hum is not None and hum.is_active)
+        has_wait_jitter = bool(
+            document_snapshot is not None
+            and any(w.jitter_ms > 0 for w in document_snapshot.wait_actions)
+        )
+        effective_offset_ms = start_offset_ms if is_root else 0
 
         cycle = 0
         while not stop_event.is_set():
@@ -865,11 +1089,15 @@ class MacroPlayerService:
             if is_root:
                 with self._lock:
                     self._current_cycle = cycle
+                self._emit_progress_ms(run_id, effective_offset_ms, force=True)
             cycle_start = self._clock()
 
-            if use_hum and document_snapshot is not None and hum is not None:
-                cycle_schedule = build_schedule(document_snapshot, rng=self._rng)
-                if hum.speed_variance_pct > 0.0:
+            if (use_hum or has_wait_jitter) and document_snapshot is not None:
+                cycle_schedule = _slice_schedule_from_offset(
+                    build_schedule(document_snapshot, rng=self._rng),
+                    effective_offset_ms,
+                )
+                if use_hum and hum is not None and hum.speed_variance_pct > 0.0:
                     frac = hum.speed_variance_pct / 100.0
                     eff_speed = _sanitize_speed(
                         speed * (1.0 + self._rng.uniform(-frac, frac))
@@ -886,7 +1114,8 @@ class MacroPlayerService:
                     skip_next_action = False
                     continue
 
-                desired_time = cycle_start + ((item.time_ms / 1000.0) / eff_speed)
+                rel_ms = max(0, item.time_ms - effective_offset_ms)
+                desired_time = cycle_start + ((rel_ms / 1000.0) / eff_speed)
                 ok, paused_s = self._wait_until_with_focus(
                     run_id,
                     stop_event,
@@ -913,7 +1142,33 @@ class MacroPlayerService:
                 if not ok or stop_event.is_set():
                     return False
 
-                if item.kind == "text_action" and item.text_action is not None:
+                if is_root:
+                    self._emit_progress_ms(run_id, item.time_ms)
+
+                if item.kind == "wait":
+                    dur_ms = max(0, item.wait_duration_ms)
+                    if dur_ms > 0:
+                        wait_duration_s = (dur_ms / 1000.0) / eff_speed
+                        wait_start = self._clock()
+                        ok, paused_s = self._wait_until_with_focus(
+                            run_id,
+                            stop_event,
+                            wait_start + wait_duration_s,
+                            target_window,
+                            active_keys,
+                            active_mouse_buttons,
+                            last_mouse_pos,
+                        )
+                        elapsed = max(0.0, self._clock() - wait_start)
+                        if self._custom_wait_fn and elapsed == 0.0:
+                            cycle_start += max(paused_s, wait_duration_s)
+                        else:
+                            cycle_start += max(paused_s, elapsed)
+                        if not ok or stop_event.is_set():
+                            return False
+                        if is_root:
+                            self._emit_progress_ms(run_id, item.time_ms + dur_ms)
+                elif item.kind == "text_action" and item.text_action is not None:
                     action_start = self._clock()
                     ok = self._execute_text_action(
                         item.text_action,
@@ -1084,9 +1339,10 @@ class MacroPlayerService:
         if sub_doc.is_empty:
             return True
 
+        sub_has_wait_jitter = any(w.jitter_ms > 0 for w in sub_doc.wait_actions)
         sub_schedule = (
             build_schedule(sub_doc)
-            if not sub_doc.humanization.is_active
+            if not sub_doc.humanization.is_active and not sub_has_wait_jitter
             else []
         )
         sub_speed = _sanitize_speed(parent_speed * action.speed)
@@ -1121,6 +1377,7 @@ class MacroPlayerService:
         cycle_delay_ms: int,
         target_window: TargetWindowConfig,
         document_snapshot: MacroDocument | None = None,
+        start_offset_ms: int = 0,
     ) -> None:
         active_keys: list[tuple[int, int, bool]] = []
         active_mouse_buttons: set[str] = set()
@@ -1153,9 +1410,11 @@ class MacroPlayerService:
                     is_root=True,
                     base_dir=None,
                     call_stack=set(),
+                    start_offset_ms=start_offset_ms,
                 )
         finally:
             self._safety_release(active_keys, active_mouse_buttons)
+            self._emit_progress_ms(run_id, None, force=True)
             self._emit_state(run_id, "idle")
 
     def _dispatch(

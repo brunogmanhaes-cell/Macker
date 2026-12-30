@@ -107,7 +107,11 @@ from macker.core.library import (
     is_supported_macro_file,
     sanitize_macro_filename,
 )
-from macker.core.storage import get_default_library_meta_path, save_macro
+from macker.core.storage import (
+    get_default_config_path,
+    get_default_library_meta_path,
+    save_macro,
+)
 from macker.models import (
     DEFAULT_PROFILE_ID,
     AntiAfkConfig,
@@ -191,6 +195,7 @@ class _SignalBridge(QObject):
     autoclicker_toggle_requested = Signal()
     emergency_stop_requested = Signal()
     player_state_changed = Signal(str)
+    playback_progress_ms = Signal(object)
     autoclicker_state_changed = Signal(str)
     ipc_command_requested = Signal(str, str)
     user_input_triggered = Signal(str, str)
@@ -317,6 +322,7 @@ class MainWindow(QMainWindow):
             input_backend=self._input_simulator,
             on_state_changed=self._bridge.player_state_changed.emit,
             on_app_mouse_move=self._user_input_guard.notify_app_mouse_move,
+            on_progress_ms=self._bridge.playback_progress_ms.emit,
             pixel_reader=self._pixel_reader,
             client_origin_fn=self._client_origin_fn,
             macros_dir=self._macros_dir,
@@ -474,6 +480,11 @@ class MainWindow(QMainWindow):
         self._clicker_tab.set_client_origin_fn(self._raw_client_origin_fn)
         self._clicker_tab.set_target_window(self._config.target_window)
         self._macro_tab.set_macros_dir(self._macros_dir)
+        self._macro_tab.set_pack_paths(
+            macros_dir=self._macros_dir,
+            config_path=get_default_config_path(),
+            library_meta_path=get_default_library_meta_path(),
+        )
         self._macro_tab.set_current_macro_path(self._current_macro_path)
         self._settings_tab.set_anti_afk_running(self._anti_afk.is_running)
         self._refresh_sleep_timer_ui()
@@ -869,6 +880,7 @@ class MainWindow(QMainWindow):
         self._bridge.anti_afk_state_changed.connect(self._on_anti_afk_state_changed)
         self._bridge.sleep_timer_triggered.connect(self._on_sleep_timer_triggered)
         self._bridge.ipc_request_queued.connect(self._on_ipc_request_queued)
+        self._bridge.playback_progress_ms.connect(self._macro_tab.set_playhead_ms)
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
@@ -898,6 +910,10 @@ class MainWindow(QMainWindow):
             self._on_timeline_view_mode_changed
         )
         self._macro_tab.timeline_snap_changed.connect(self._on_timeline_snap_changed)
+        self._macro_tab.inspector_visibility_changed.connect(
+            self._on_inspector_visibility_changed
+        )
+        self._macro_tab.play_from_requested.connect(self._on_play_from_requested)
         self._macro_tab.playlist_play_requested.connect(self._on_playlist_play_requested)
         self._macro_tab.filters_changed.connect(self._schedule_config_save)
         self._macro_tab.document_changed.connect(self._on_document_changed)
@@ -1215,6 +1231,9 @@ class MainWindow(QMainWindow):
             self._config.timeline_view_mode, emit=False
         )
         self._macro_tab.set_timeline_snap_ms(self._config.timeline_snap_ms)
+        self._macro_tab.set_inspector_visible(
+            self._config.inspector_visible, emit=False
+        )
         self._macro_tab.set_hotkey_labels(self._config.hotkeys)
 
         self._clicker_tab.set_config(self._config.autoclicker)
@@ -1249,6 +1268,10 @@ class MainWindow(QMainWindow):
 
     def _on_timeline_snap_changed(self, snap_ms: int) -> None:
         self._config.timeline_snap_ms = max(0, int(snap_ms))
+        self._schedule_config_save()
+
+    def _on_inspector_visibility_changed(self, visible: bool) -> None:
+        self._config.inspector_visible = bool(visible)
         self._schedule_config_save()
 
     def open_theme_editor(self) -> bool:
@@ -1343,6 +1366,11 @@ class MainWindow(QMainWindow):
         self._playlist_player._macros_dir = self._macros_dir
         if hasattr(self, "_macro_tab"):
             self._macro_tab.set_macros_dir(self._macros_dir)
+            self._macro_tab.set_pack_paths(
+                macros_dir=self._macros_dir,
+                config_path=get_default_config_path(),
+                library_meta_path=get_default_library_meta_path(),
+            )
         self._library_meta = load_library_meta()
         migrated: list[Path] = []
         if not self._config.legacy_macros_migrated:
@@ -2264,9 +2292,13 @@ class MainWindow(QMainWindow):
         else:
             self._begin_playback_now()
 
-    def _begin_playback_now(self) -> None:
+    def _begin_playback_now(self, *, start_offset_ms: int = 0) -> None:
         doc = self._editor.document
-        if not self._player.play(doc, target_window=self._config.target_window):
+        if not self._player.play(
+            doc,
+            target_window=self._config.target_window,
+            start_offset_ms=max(0, int(start_offset_ms)),
+        ):
             self._sync_busy_states()
             self._set_status_pill("PRONTO", "idle")
             self._hud.hide()
@@ -2275,6 +2307,21 @@ class MainWindow(QMainWindow):
             return
         self._sync_busy_states()
         self._sync_polling_timer()
+
+    def _on_play_from_requested(self, start_ms: int) -> None:
+        if (
+            self._recorder.is_recording
+            or self._player.is_playing
+            or self._autoclicker.is_running
+            or self._countdown_kind is not None
+            or self._picker_overlay.isVisible()
+        ):
+            self.statusBar().showMessage("Pare a operação atual antes de reproduzir.", 3000)
+            return
+        if self._editor.document.is_empty:
+            self.statusBar().showMessage("A macro atual está vazia.", 3000)
+            return
+        self._begin_playback_now(start_offset_ms=max(0, int(start_ms)))
 
     def _on_player_state_changed(self, state_str: str) -> None:
         state: PlaybackState = state_str  # type: ignore[assignment]
@@ -3225,6 +3272,13 @@ class MainWindow(QMainWindow):
             )
         return items
 
+    def _macro_tab_action(self, fn: Callable[[], None]) -> Callable[[], None]:
+        def _invoke() -> None:
+            self._switch_page(0)
+            fn()
+
+        return _invoke
+
     def _palette_quick_action_items(self) -> list[CommandItem]:
         busy = self._is_any_operation_active()
         act_lbl = tr("palette.cat_action")
@@ -3479,6 +3533,150 @@ class MainWindow(QMainWindow):
                 enabled=True,
                 priority=4,
                 action=self._toggle_auto_profile_from_palette,
+            ),
+            CommandItem(
+                id="action.play_from_playhead",
+                title=tr("palette.cmd_play_from_playhead"),
+                category=act_lbl,
+                keywords=("play", "playhead", "daqui", "offset", "cursor"),
+                icon_name="play",
+                enabled=(not busy) and (not self._editor.document.is_empty),
+                priority=6,
+                action=self._macro_tab_action(
+                    self._macro_tab._on_play_from_button_clicked
+                ),
+            ),
+            CommandItem(
+                id="action.toggle_inspector",
+                title=tr("palette.cmd_toggle_inspector"),
+                category=act_lbl,
+                keywords=("inspector", "inspetor", "notas", "notes", "detalhes"),
+                icon_name="sidebar",
+                enabled=True,
+                priority=5,
+                action=self._macro_tab_action(self._macro_tab.open_inspector_toggle),
+            ),
+            CommandItem(
+                id="action.chord_text_dialog",
+                title=tr("palette.cmd_chord_text_dialog"),
+                category=act_lbl,
+                keywords=("chord", "acorde", "text", "texto", "atalho", "converter"),
+                icon_name="edit",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.open_chord_text_dialog),
+            ),
+            CommandItem(
+                id="action.add_wait",
+                title=tr("palette.cmd_add_wait"),
+                category=act_lbl,
+                keywords=("wait", "espera", "pausa", "delay", "sleep"),
+                icon_name="plus",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.add_wait_dialog),
+            ),
+            CommandItem(
+                id="action.add_sub_loop",
+                title=tr("palette.cmd_add_sub_loop"),
+                category=act_lbl,
+                keywords=("subloop", "sub-loop", "loop", "repetir", "bloco"),
+                icon_name="refresh",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.add_sub_loop_dialog),
+            ),
+            CommandItem(
+                id="action.add_marker",
+                title=tr("palette.cmd_add_marker"),
+                category=act_lbl,
+                keywords=("marker", "marcador", "nota", "ponto", "bookmark"),
+                icon_name="pin",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=4,
+                action=self._macro_tab_action(
+                    self._macro_tab._on_add_marker_at_playhead
+                ),
+            ),
+            CommandItem(
+                id="action.staircase_selected",
+                title=tr("palette.cmd_staircase_selected"),
+                category=act_lbl,
+                keywords=("staircase", "escada", "alinhar", "batch", "lote"),
+                icon_name="shift_time",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=3,
+                action=self._macro_tab_action(self._macro_tab._on_staircase_dialog),
+            ),
+            CommandItem(
+                id="action.stretch_selected",
+                title=tr("palette.cmd_stretch_selected"),
+                category=act_lbl,
+                keywords=("stretch", "esticar", "velocidade", "escala", "lote"),
+                icon_name="shift_time",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=3,
+                action=self._macro_tab_action(self._macro_tab._on_stretch_dialog),
+            ),
+            CommandItem(
+                id="action.share_copy_code",
+                title=tr("palette.cmd_share_copy_code"),
+                category=act_lbl,
+                keywords=("share", "compartilhar", "macker1", "copiar", "export"),
+                icon_name="copy",
+                enabled=not busy,
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.copy_share_code),
+            ),
+            CommandItem(
+                id="action.share_import_code",
+                title=tr("palette.cmd_share_import_code"),
+                category=act_lbl,
+                keywords=("share", "importar", "macker1", "colar", "import"),
+                icon_name="copy",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.import_share_code),
+            ),
+            CommandItem(
+                id="action.open_templates",
+                title=tr("palette.cmd_open_templates"),
+                category=act_lbl,
+                keywords=("template", "templates", "modelo", "modelos", "starter"),
+                icon_name="library",
+                enabled=(not busy) and (not self._editor.document.locked),
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.open_templates_dialog),
+            ),
+            CommandItem(
+                id="action.open_pack_dialog",
+                title=tr("palette.cmd_open_pack_dialog"),
+                category=act_lbl,
+                keywords=("pack", "pacote", "zip", "mackerpack", "backup", "export"),
+                icon_name="folder_open",
+                enabled=not busy,
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.open_pack_dialog),
+            ),
+            CommandItem(
+                id="action.open_backups",
+                title=tr("palette.cmd_open_backups"),
+                category=act_lbl,
+                keywords=("backup", "backups", "historico", "restaurar", "restore"),
+                icon_name="refresh",
+                enabled=not busy,
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.open_backup_dialog),
+            ),
+            CommandItem(
+                id="action.toggle_lock",
+                title=tr("palette.cmd_toggle_lock"),
+                category=act_lbl,
+                keywords=("lock", "unlock", "bloquear", "desbloquear", "readonly"),
+                icon_name="pin",
+                enabled=not busy,
+                priority=4,
+                action=self._macro_tab_action(self._macro_tab.toggle_lock),
             ),
             CommandItem(
                 id="nav.macro",

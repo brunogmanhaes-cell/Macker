@@ -1,4 +1,4 @@
-"""Modelos de dados de eventos, documentos de macro e configurações do Macker v3.6."""
+"""Modelos de dados de eventos, documentos de macro e configurações do Macker v3.7."""
 
 from .config import (
     DEFAULT_DOUBLE_TAP_WINDOW_MS,
@@ -65,8 +65,11 @@ from .custom_theme import (
 from .events import (
     MAX_COORD,
     MAX_EVENT_TIME_MS,
+    MAX_MARKER_LABEL_LENGTH,
+    MAX_NOTES_LENGTH,
     MAX_PLAYBACK_REPEAT,
     MAX_PLAYLIST_STEPS,
+    MAX_SUB_LOOP_REPEATS,
     MAX_TEXT_ACTION_CHARS,
     MAX_WHEEL_DELTA,
     MIN_COORD,
@@ -87,7 +90,10 @@ from .events import (
     PixelTimeoutAction,
     PixelWaitAction,
     PlaylistStep,
+    SubLoopBlock,
     TextAction,
+    TimelineMarker,
+    WaitAction,
     hex_to_rgb,
     rgb_to_hex,
 )
@@ -115,8 +121,11 @@ __all__ = [
     "MAX_EVENT_TIME_MS",
     "MAX_KEY_HOLDER_SLOTS",
     "MAX_KEY_SEQUENCE_STEPS",
+    "MAX_MARKER_LABEL_LENGTH",
+    "MAX_NOTES_LENGTH",
     "MAX_PLAYBACK_REPEAT",
     "MAX_PLAYLIST_STEPS",
+    "MAX_SUB_LOOP_REPEATS",
     "MAX_TEXT_ACTION_CHARS",
     "MAX_WHEEL_DELTA",
     "MIN_AUTO_REPRESS_MS",
@@ -177,12 +186,15 @@ __all__ = [
     "SleepTimerAction",
     "SleepTimerConfig",
     "SleepTimerMode",
+    "SubLoopBlock",
     "TargetLostAction",
     "TargetWindowConfig",
     "TextAction",
     "ThemeMode",
+    "TimelineMarker",
     "TimelineViewMode",
     "UserInputAction",
+    "WaitAction",
     "check_theme_contrast",
     "contrast_ratio",
     "export_theme_json",

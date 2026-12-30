@@ -2,6 +2,22 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.7.0] — 2026-12-30
+
+### Adicionado
+- **Playhead ao Vivo & Tocar Daqui (`3.1`):** agulha vertical sincronizada durante reprodução (`on_progress_ms` com throttle `>= 30 ms`), clique/scrub na régua e execução parcial via `start_offset_ms` suprimindo eventos `key_up`/`mouse_up` órfãos.
+- **Seleção por Marquee e Trecho `[A..B]` (`3.2`):** arraste em caixa na área vazia da timeline (`Ctrl` aditivo) e operações estruturais atômicas de trecho (`Recortar`, `Duplicar` e `Exportar como nova macro`).
+- **Inspetor Contextual de Ação (`3.3`):** painel retrátil `ActionInspectorPanel` em `QSplitter` (notas, teclado, espera, sub-loop, marcador, mouse somente leitura e seleção múltipla), com visibilidade persistida em `config.json`.
+- **Prévia 2D de Simplificação de Mouse (`3.4`):** widget puro `QPainter` (`MousePathPreview`) integrado ao `SimplifyMouseDialog` comparando trajetória original translúcida e simplificada RDP.
+- **Atalho Rápido de Acordes & Conversor de Texto (`3.5`):** diálogo `Ctrl+Shift+S` para inserir acordes simultâneos ou texto em ações de teclado com Shift automático (`insert_chord` / `insert_text_actions`).
+- **Alinhamento em Lote (`3.6`):** `Escada (Staircase)` e `Esticar/Comprimir (Stretch 0.25x..4.0x)` em 1 único passo de `Undo`, rejeitando eventos de mouse (`ReadOnlyEventError`).
+- **Marcadores e Notas da Macro (`3.7`):** bandeiras coloridas `TimelineMarker` na régua (`validate_hex_color`) e campo de notas `<= 8.000` caracteres persistido no documento.
+- **Sub-Loops e Pausas Explícitas (`3.8`):** blocos `SubLoopBlock` não-sobrepostos (teto `MAX_SCHEDULED_EVENTS = 500.000`) e raia `WaitAction` editável com `jitter_ms` cooperativo.
+- **Código Compacto `MACKER1:` (`6.4`):** exportação/importação via área de transferência com descompressão `zlib.decompressobj()` estritamente limitada (`2 MB`, anti-zip-bomb; sem QR Code).
+- **Pacotes `.mackerpack.zip` (`6.5`):** exportação e restauração seletiva (`PackDialog`) com manifesto SHA-256, bloqueio estrito anti-zip-slip/symlinks/duplicatas e leitura em streaming limitada (`16 MB`/arquivo, `64 MB`/total).
+- **Galeria de Templates Offline (`6.6`):** 7 templates prontos em `TemplatesDialog` com filtros por categoria e pré-visualização.
+- **Backups Versionados e Trava de Edição (`6.7`):** até 10 cópias atômicas automáticas em `<user_data_dir>/backups/` (fora de `macros/`), diálogo `BackupRestoreDialog` e modo somente leitura (`locked=True` / `LockedMacroError`).
+
 ## [3.6.0] — 2026-12-30
 
 ### Adicionado

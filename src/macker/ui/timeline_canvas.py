@@ -19,14 +19,16 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QPen,
+    QPolygonF,
     QResizeEvent,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QAbstractScrollArea, QToolTip
+from PySide6.QtWidgets import QAbstractScrollArea, QMenu, QToolTip
 
 from macker.core.editor import TimelineItem
 from macker.core.i18n import tr
 from macker.core.recorder import LiveRecordingSnapshot
+from macker.models import SubLoopBlock, TimelineMarker
 from macker.ui.theme import get_tokens, normalize_theme
 
 DragMode = Literal["move", "resize_left", "resize_right"]
@@ -63,6 +65,24 @@ _MOUSE_EVENT_PRIORITY: dict[str, int] = {
     "up": 2,
     "down": 3,
 }
+
+_WAIT_LANE_IDX = -1
+_WAIT_LANE_KEY: LaneKey = (-1, False)
+_SUB_LOOP_BADGE_HEIGHT = 16.0
+_SUB_LOOP_BADGE_TOP_PAD = 2.0
+_MARKER_FLAG_HEIGHT = 14.0
+_MARKER_FLAG_TOP_PAD = 2.0
+
+
+def _tr_fallback(translated: str, key: str, default: str, **kwargs: object) -> str:
+    """Usa fallback local apenas enquanto a chave ainda não constar no catálogo i18n."""
+    template = default if translated == key else translated
+    if not kwargs:
+        return template
+    try:
+        return template.format(**kwargs)
+    except (KeyError, ValueError, IndexError):
+        return template
 
 
 def _tr_or(key: str, default: str, **kwargs: object) -> str:
@@ -175,6 +195,13 @@ class TimelineCanvasWidget(QAbstractScrollArea):
     read_only_hint = Signal(str)  # mensagem para MouseEvent somente leitura
     delete_requested = Signal()
 
+    playhead_changed = Signal(int)  # ms
+    play_from_requested = Signal(int)  # ms
+    range_changed = Signal(object)  # tuple[int, int] | None
+    marker_selected = Signal(str)  # marker_id
+    sub_loop_selected = Signal(str)  # sub_loop_id
+    marker_add_requested = Signal(int)  # ms
+
     ruler_height: int = RULER_HEIGHT
     lane_header_width: int = LANE_HEADER_WIDTH
     lane_height: int = LANE_HEIGHT
@@ -185,6 +212,7 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         super().__init__(parent)
         self._theme: str = normalize_theme(theme)
         self._busy: bool = False
+        self._locked: bool = False
         self._snap_ms: int = 10
         self._px_per_ms: float = DEFAULT_PX_PER_MS
         self._total_duration_ms: int = 1_000
@@ -192,11 +220,18 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         self._items: list[TimelineItem] = []
         self._live_hold_meta: dict[str, tuple[int, bool, str]] = {}
         self._kb_lanes: list[_KeyboardLane] = []
+        self._wait_lane: _KeyboardLane | None = None
         self._entry_by_id: dict[str, _BarEntry] = {}
         self._mouse_items: list[TimelineItem] = []
         self._mouse_times: list[int] = []
         self._mouse_y_top: float = 0.0
         self._total_lanes_height: float = 0.0
+
+        self._playhead_ms: int | None = None
+        self._scrubbing_playhead: bool = False
+        self._range_selection: tuple[int, int] | None = None
+        self._markers: list[TimelineMarker] = []
+        self._sub_loops: list[SubLoopBlock] = []
 
         self._h_scroll_scale: float = 1.0
         self._v_scroll_scale: float = 1.0
@@ -216,6 +251,14 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         self._multi_drag_origins: dict[str, int] = {}
         self._multi_drag_delta_ms: int = 0
         self._pending_collapse_id: str | None = None
+
+        self._marquee_armed: bool = False
+        self._marquee_active: bool = False
+        self._marquee_origin: QPointF = QPointF()
+        self._marquee_current: QPointF = QPointF()
+        self._marquee_additive: bool = False
+        self._marquee_base_selection: list[str] = []
+        self._marquee_initial_selection: list[str] = []
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -322,9 +365,65 @@ class TimelineCanvasWidget(QAbstractScrollArea):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        if self._busy and self._drag_item_id is not None:
-            self._cancel_drag()
+        if self._busy:
+            self._cancel_all_drags()
         self.viewport().unsetCursor()
+        self.viewport().update()
+
+    def set_locked(self, locked: bool) -> None:
+        self._locked = bool(locked)
+        if self._locked:
+            self._cancel_all_drags()
+        self.viewport().unsetCursor()
+        self.viewport().update()
+
+    def is_locked(self) -> bool:
+        return self._locked
+
+    def set_playhead_ms(self, ms: int | None, *, auto_scroll: bool = False) -> None:
+        if ms is None:
+            self._playhead_ms = None
+            self.viewport().update()
+            return
+        clamped = max(0, int(ms))
+        self._playhead_ms = clamped
+        if auto_scroll:
+            header_w = float(self.lane_header_width)
+            vp_w = float(self.viewport().width())
+            content_w = max(1.0, vp_w - header_w)
+            px = self._ms_to_x(float(clamped))
+            if px < header_w or px > vp_w - 8.0:
+                target_scroll = float(clamped) * self._px_per_ms - content_w * 0.25
+                self._set_scroll_x_px(target_scroll)
+        self.viewport().update()
+
+    def playhead_ms(self) -> int | None:
+        return self._playhead_ms
+
+    def set_range_selection(self, start_ms: int, end_ms: int) -> None:
+        a = max(0, int(start_ms))
+        b = max(0, int(end_ms))
+        if a > b:
+            a, b = b, a
+        if a == b:
+            self._range_selection = None
+        else:
+            self._range_selection = (a, b)
+        self.viewport().update()
+
+    def clear_range_selection(self) -> None:
+        self._range_selection = None
+        self.viewport().update()
+
+    def range_selection(self) -> tuple[int, int] | None:
+        return self._range_selection
+
+    def set_markers(self, markers: Sequence[TimelineMarker]) -> None:
+        self._markers = sorted(markers, key=lambda m: (m.time_ms, m.id))
+        self.viewport().update()
+
+    def set_sub_loops(self, sub_loops: Sequence[SubLoopBlock]) -> None:
+        self._sub_loops = sorted(sub_loops, key=lambda s: (s.start_ms, s.end_ms, s.id))
         self.viewport().update()
 
     def set_snap_ms(self, snap_ms: int) -> None:
@@ -364,10 +463,17 @@ class TimelineCanvasWidget(QAbstractScrollArea):
     # ------------------------------------------------------------------
 
     def lane_count(self) -> int:
-        return len(self._kb_lanes) + (1 if self._mouse_items else 0)
+        return (
+            len(self._kb_lanes)
+            + (1 if self._wait_lane is not None else 0)
+            + (1 if self._mouse_items else 0)
+        )
 
     def lane_keys(self) -> list[LaneKey]:
         return [lane.key for lane in self._kb_lanes]
+
+    def has_wait_lane(self) -> bool:
+        return self._wait_lane is not None
 
     def has_mouse_lane(self) -> bool:
         return bool(self._mouse_items)
@@ -410,6 +516,7 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         kb_grouped: dict[LaneKey, list[TimelineItem]] = {}
         lane_labels: dict[LaneKey, str] = {}
         lane_first_ms: dict[LaneKey, int] = {}
+        wait_items: list[TimelineItem] = []
         mouse_items: list[TimelineItem] = []
 
         max_end = 1
@@ -429,6 +536,13 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                 elif start < lane_first_ms[key]:
                     lane_first_ms[key] = start
                 kb_grouped[key].append(item)
+            elif item.category == "wait":
+                start = max(0, int(item.start_ms))
+                dur = max(1, int(item.duration_ms or 1))
+                end = start + dur
+                if end > max_end:
+                    max_end = end
+                wait_items.append(item)
             else:
                 t = max(0, int(item.start_ms))
                 if t > max_end:
@@ -450,68 +564,37 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         y_cursor = 0.0
 
         for lane_idx, key in enumerate(ordered_keys):
-            raw_items = sorted(
-                kb_grouped[key],
-                key=lambda it: (
-                    max(0, int(it.start_ms)),
-                    max(0, int(it.start_ms)) + max(1, int(it.duration_ms or 1)),
-                    it.item_id,
-                ),
+            lane = self._build_duration_lane(
+                lane_idx=lane_idx,
+                key=key,
+                label=lane_labels[key],
+                raw_items=kb_grouped[key],
+                y_top=y_cursor,
+                entry_by_id=entry_by_id,
             )
-            sub_row_ends: list[int] = []
-            entries: list[_BarEntry] = []
-            starts: list[int] = []
-            max_ends: list[int] = []
-            running_max_end = 0
+            lanes.append(lane)
+            y_cursor += lane.height
 
-            for it in raw_items:
-                start = max(0, int(it.start_ms))
-                dur = max(1, int(it.duration_ms or 1))
-                end = start + dur
-
-                assigned_row = -1
-                for r_idx, r_end in enumerate(sub_row_ends):
-                    if r_end <= start:
-                        assigned_row = r_idx
-                        sub_row_ends[r_idx] = end
-                        break
-                if assigned_row < 0:
-                    assigned_row = len(sub_row_ends)
-                    sub_row_ends.append(end)
-
-                entry = _BarEntry(
-                    item=it,
-                    lane_idx=lane_idx,
-                    sub_row=assigned_row,
-                    start_ms=start,
-                    duration_ms=dur,
-                    end_ms=end,
-                )
-                entries.append(entry)
-                starts.append(start)
-                if end > running_max_end:
-                    running_max_end = end
-                max_ends.append(running_max_end)
-                entry_by_id[it.item_id] = entry
-
-            sub_row_count = max(1, len(sub_row_ends))
-            lane_h = float(sub_row_count * self.lane_height)
-            lanes.append(
-                _KeyboardLane(
-                    key=key,
-                    label=lane_labels[key],
-                    sub_row_count=sub_row_count,
-                    y_top=y_cursor,
-                    height=lane_h,
-                    entries=entries,
-                    starts=starts,
-                    max_ends=max_ends,
-                )
+        wait_lane: _KeyboardLane | None = None
+        if wait_items:
+            wait_label = _tr_fallback(
+                tr("timeline_canvas.wait_lane"),
+                "timeline_canvas.wait_lane",
+                "Pausas",
             )
-            y_cursor += lane_h
+            wait_lane = self._build_duration_lane(
+                lane_idx=_WAIT_LANE_IDX,
+                key=_WAIT_LANE_KEY,
+                label=wait_label,
+                raw_items=wait_items,
+                y_top=y_cursor,
+                entry_by_id=entry_by_id,
+            )
+            y_cursor += wait_lane.height
 
         mouse_items.sort(key=lambda it: (max(0, int(it.start_ms)), it.item_id))
         self._kb_lanes = lanes
+        self._wait_lane = wait_lane
         self._entry_by_id = entry_by_id
         self._mouse_items = mouse_items
         self._mouse_times = [max(0, int(it.start_ms)) for it in mouse_items]
@@ -520,6 +603,73 @@ class TimelineCanvasWidget(QAbstractScrollArea):
 
         self._update_scrollbars()
         self.viewport().update()
+
+    def _build_duration_lane(
+        self,
+        *,
+        lane_idx: int,
+        key: LaneKey,
+        label: str,
+        raw_items: Sequence[TimelineItem],
+        y_top: float,
+        entry_by_id: dict[str, _BarEntry],
+    ) -> _KeyboardLane:
+        sorted_items = sorted(
+            raw_items,
+            key=lambda it: (
+                max(0, int(it.start_ms)),
+                max(0, int(it.start_ms)) + max(1, int(it.duration_ms or 1)),
+                it.item_id,
+            ),
+        )
+        sub_row_ends: list[int] = []
+        entries: list[_BarEntry] = []
+        starts: list[int] = []
+        max_ends: list[int] = []
+        running_max_end = 0
+
+        for it in sorted_items:
+            start = max(0, int(it.start_ms))
+            dur = max(1, int(it.duration_ms or 1))
+            end = start + dur
+
+            assigned_row = -1
+            for r_idx, r_end in enumerate(sub_row_ends):
+                if r_end <= start:
+                    assigned_row = r_idx
+                    sub_row_ends[r_idx] = end
+                    break
+            if assigned_row < 0:
+                assigned_row = len(sub_row_ends)
+                sub_row_ends.append(end)
+
+            entry = _BarEntry(
+                item=it,
+                lane_idx=lane_idx,
+                sub_row=assigned_row,
+                start_ms=start,
+                duration_ms=dur,
+                end_ms=end,
+            )
+            entries.append(entry)
+            starts.append(start)
+            if end > running_max_end:
+                running_max_end = end
+            max_ends.append(running_max_end)
+            entry_by_id[it.item_id] = entry
+
+        sub_row_count = max(1, len(sub_row_ends))
+        lane_h = float(sub_row_count * self.lane_height)
+        return _KeyboardLane(
+            key=key,
+            label=label,
+            sub_row_count=sub_row_count,
+            y_top=y_top,
+            height=lane_h,
+            entries=entries,
+            starts=starts,
+            max_ends=max_ends,
+        )
 
     # ------------------------------------------------------------------
     # Conversão de coordenadas e scroll seguro contra overflow int32
@@ -616,7 +766,12 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         else:
             start_ms = entry.start_ms
             dur_ms = entry.duration_ms
-        lane = self._kb_lanes[entry.lane_idx]
+        if entry.lane_idx == _WAIT_LANE_IDX:
+            if self._wait_lane is None:
+                return QRectF()
+            lane = self._wait_lane
+        else:
+            lane = self._kb_lanes[entry.lane_idx]
         x = self._ms_to_x(float(start_ms))
         w = max(self.min_bar_width, float(dur_ms) * self._px_per_ms)
         y = (
@@ -648,6 +803,59 @@ class TimelineCanvasWidget(QAbstractScrollArea):
     # Hit testing
     # ------------------------------------------------------------------
 
+    def _is_in_ruler(self, pos: QPointF) -> bool:
+        return (
+            pos.x() >= float(self.lane_header_width)
+            and 0.0 <= pos.y() < float(self.ruler_height)
+        )
+
+    def _marker_flag_rect(self, marker: TimelineMarker) -> QRectF:
+        fm = QFontMetricsF(QFont("Segoe UI", 8))
+        text_w = fm.horizontalAdvance(marker.label)
+        flag_w = max(18.0, min(116.0, text_w + 10.0))
+        mx = self._ms_to_x(float(marker.time_ms))
+        return QRectF(mx, _MARKER_FLAG_TOP_PAD, flag_w, _MARKER_FLAG_HEIGHT)
+
+    def _sub_loop_badge_text(self, block: SubLoopBlock) -> str:
+        if block.label:
+            return f"{block.label} ({block.repeats}x)"
+        return f"{block.repeats}x"
+
+    def _sub_loop_badge_rect(self, block: SubLoopBlock) -> QRectF:
+        x1 = self._ms_to_x(float(block.start_ms))
+        x2 = self._ms_to_x(float(block.end_ms))
+        span_w = max(0.0, x2 - x1)
+        fm = QFontMetricsF(QFont("Segoe UI", 8))
+        text_w = fm.horizontalAdvance(self._sub_loop_badge_text(block))
+        max_w = max(24.0, min(140.0, span_w - 4.0)) if span_w > 28.0 else max(24.0, text_w + 10.0)
+        badge_w = min(max_w, max(24.0, text_w + 10.0))
+        return QRectF(
+            x1 + 2.0,
+            float(self.ruler_height) + _SUB_LOOP_BADGE_TOP_PAD,
+            badge_w,
+            _SUB_LOOP_BADGE_HEIGHT,
+        )
+
+    def _hit_test_marker(self, pos: QPointF) -> TimelineMarker | None:
+        if not self._markers or not self._is_in_ruler(pos):
+            return None
+        for marker in reversed(self._markers):
+            rect = self._marker_flag_rect(marker)
+            if rect.contains(pos):
+                return marker
+        return None
+
+    def _hit_test_sub_loop_badge(self, pos: QPointF) -> SubLoopBlock | None:
+        if not self._sub_loops:
+            return None
+        if pos.x() < float(self.lane_header_width) or pos.y() < float(self.ruler_height):
+            return None
+        for block in reversed(self._sub_loops):
+            rect = self._sub_loop_badge_rect(block)
+            if rect.contains(pos):
+                return block
+        return None
+
     def _hit_test_keyboard(self, pos: QPointF) -> tuple[_BarEntry, DragMode] | None:
         if pos.x() < self.lane_header_width or pos.y() < self.ruler_height:
             return None
@@ -657,6 +865,12 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             if lane.y_top <= doc_y < lane.y_top + lane.height:
                 target_lane = lane
                 break
+        if (
+            target_lane is None
+            and self._wait_lane is not None
+            and self._wait_lane.y_top <= doc_y < self._wait_lane.y_top + self._wait_lane.height
+        ):
+            target_lane = self._wait_lane
         if target_lane is None:
             return None
 
@@ -730,6 +944,160 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         self.viewport().unsetCursor()
         self.viewport().update()
 
+    def _clear_marquee(self) -> None:
+        self._marquee_armed = False
+        self._marquee_active = False
+        self._marquee_origin = QPointF()
+        self._marquee_current = QPointF()
+        self._marquee_additive = False
+        self._marquee_base_selection = []
+        self._marquee_initial_selection = []
+
+    def _cancel_marquee(self) -> None:
+        if not self._marquee_armed and not self._marquee_active:
+            return
+        restore_sel = list(self._marquee_initial_selection)
+        was_active = self._marquee_active
+        self._clear_marquee()
+        if was_active:
+            self.set_selected_ids(restore_sel, emit=False)
+        self.viewport().update()
+
+    def _cancel_all_drags(self) -> None:
+        if self._drag_item_id is not None:
+            self._cancel_drag()
+        if self._marquee_armed or self._marquee_active:
+            self._cancel_marquee()
+        if self._scrubbing_playhead:
+            self._scrubbing_playhead = False
+            self.viewport().unsetCursor()
+            self.viewport().update()
+
+    def _has_active_gesture(self) -> bool:
+        return (
+            self._drag_item_id is not None
+            or self._marquee_armed
+            or self._marquee_active
+            or self._scrubbing_playhead
+        )
+
+    def _set_range_start_a(self, ms: int) -> None:
+        start = max(0, int(ms))
+        if self._range_selection is not None:
+            cur_end = self._range_selection[1]
+            if start < cur_end:
+                self._range_selection = (start, cur_end)
+            elif start > cur_end:
+                self._range_selection = (cur_end, start)
+            else:
+                self._range_selection = (start, start + 1)
+        else:
+            fallback_end = max(start + 1, self._total_duration_ms)
+            self._range_selection = (start, fallback_end)
+        self.viewport().update()
+        self.range_changed.emit(self._range_selection)
+
+    def _set_range_end_b(self, ms: int) -> None:
+        end = max(0, int(ms))
+        if self._range_selection is not None:
+            cur_start = self._range_selection[0]
+            if end > cur_start:
+                self._range_selection = (cur_start, end)
+            elif end < cur_start:
+                self._range_selection = (end, cur_start)
+            else:
+                self._range_selection = (max(0, end - 1), end if end > 0 else 1)
+        else:
+            self._range_selection = (0, max(1, end))
+        self.viewport().update()
+        self.range_changed.emit(self._range_selection)
+
+    def _build_ruler_context_menu(self, ms: int) -> QMenu:
+        menu = QMenu(self)
+        act_play = menu.addAction(
+            _tr_fallback(
+                tr("timeline_canvas.ctx_play_from"),
+                "timeline_canvas.ctx_play_from",
+                "Tocar daqui",
+            )
+        )
+        act_play.setEnabled(not self._busy)
+        act_play.triggered.connect(lambda: self.play_from_requested.emit(ms))
+
+        menu.addSeparator()
+        act_a = menu.addAction(
+            _tr_fallback(
+                tr("timeline_canvas.ctx_set_start_a"),
+                "timeline_canvas.ctx_set_start_a",
+                "Definir início A",
+            )
+        )
+        act_a.triggered.connect(lambda: self._set_range_start_a(ms))
+
+        act_b = menu.addAction(
+            _tr_fallback(
+                tr("timeline_canvas.ctx_set_end_b"),
+                "timeline_canvas.ctx_set_end_b",
+                "Definir fim B",
+            )
+        )
+        act_b.triggered.connect(lambda: self._set_range_end_b(ms))
+
+        act_clear = menu.addAction(
+            _tr_fallback(
+                tr("timeline_canvas.ctx_clear_range"),
+                "timeline_canvas.ctx_clear_range",
+                "Limpar trecho [A..B]",
+            )
+        )
+        act_clear.setEnabled(self._range_selection is not None)
+        act_clear.triggered.connect(self._on_ctx_clear_range)
+
+        menu.addSeparator()
+        act_marker = menu.addAction(
+            _tr_fallback(
+                tr("timeline_canvas.ctx_add_marker"),
+                "timeline_canvas.ctx_add_marker",
+                "Adicionar marcador aqui",
+            )
+        )
+        act_marker.setEnabled(not self._busy and not self._locked)
+        act_marker.triggered.connect(lambda: self.marker_add_requested.emit(ms))
+        return menu
+
+    def _on_ctx_clear_range(self) -> None:
+        self.clear_range_selection()
+        self.range_changed.emit(None)
+
+    def _marquee_rect(self) -> QRectF:
+        return QRectF(self._marquee_origin, self._marquee_current).normalized()
+
+    def _collect_marquee_hits(self, rect: QRectF) -> list[str]:
+        vis_start_ms = max(0.0, self._x_to_ms(rect.left() - 2.0))
+        vis_end_ms = self._x_to_ms(rect.right() + 2.0)
+        ruler_h = float(self.ruler_height)
+        scroll_y = self._scroll_y_px()
+        hits: list[str] = []
+
+        lanes: list[_KeyboardLane] = list(self._kb_lanes)
+        if self._wait_lane is not None:
+            lanes.append(self._wait_lane)
+
+        for lane in lanes:
+            y_top = ruler_h + lane.y_top - scroll_y
+            y_bot = y_top + lane.height
+            if y_bot < rect.top() or y_top > rect.bottom():
+                continue
+            start_idx, end_idx = self._visible_entry_slice(lane, vis_start_ms, vis_end_ms)
+            for idx in range(start_idx, end_idx):
+                entry = lane.entries[idx]
+                item = entry.item
+                if not item.editable or item.is_live:
+                    continue
+                if self._entry_rect(entry).intersects(rect):
+                    hits.append(item.item_id)
+        return hits
+
     # ------------------------------------------------------------------
     # Eventos Qt
     # ------------------------------------------------------------------
@@ -762,9 +1130,17 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+
         if event.button() == Qt.MouseButton.RightButton:
-            if self._drag_item_id is not None:
-                self._cancel_drag()
+            if self._has_active_gesture():
+                self._cancel_all_drags()
+                event.accept()
+                return
+            if self._is_in_ruler(pos):
+                ms = max(0, int(round(self._x_to_ms(pos.x()))))
+                menu = self._build_ruler_context_menu(ms)
+                menu.exec(event.globalPosition().toPoint())
             event.accept()
             return
 
@@ -772,8 +1148,29 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             super().mousePressEvent(event)
             return
 
-        pos = event.position()
         self.setFocus(Qt.FocusReason.MouseFocusReason)
+
+        # Cliques na régua: marcador ou posicionamento/scrubbing do playhead
+        if self._is_in_ruler(pos):
+            marker_hit = self._hit_test_marker(pos)
+            if marker_hit is not None:
+                self.marker_selected.emit(marker_hit.id)
+                event.accept()
+                return
+            ms = max(0, int(round(self._x_to_ms(pos.x()))))
+            self._playhead_ms = ms
+            self._scrubbing_playhead = True
+            self.playhead_changed.emit(ms)
+            self.viewport().update()
+            event.accept()
+            return
+
+        # Clique no selo Nx do sub-loop
+        sub_loop_hit = self._hit_test_sub_loop_badge(pos)
+        if sub_loop_hit is not None:
+            self.sub_loop_selected.emit(sub_loop_hit.id)
+            event.accept()
+            return
 
         kb_hit = self._hit_test_keyboard(pos)
         if kb_hit is not None:
@@ -798,7 +1195,13 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             else:
                 self.set_selected_ids([item.item_id], emit=True)
 
-            if not deselected and not self._busy and item.editable and not item.is_live:
+            if (
+                not deselected
+                and not self._busy
+                and not self._locked
+                and item.editable
+                and not item.is_live
+            ):
                 self._drag_item_id = item.item_id
                 self._drag_mode = mode
                 self._drag_origin_x = pos.x()
@@ -838,15 +1241,55 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             return
 
         if pos.x() >= self.lane_header_width and pos.y() >= self.ruler_height:
-            if self._selected_ids:
-                self.set_selected_ids([], emit=True)
+            additive = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self._marquee_armed = True
+            self._marquee_active = False
+            self._marquee_origin = QPointF(pos)
+            self._marquee_current = QPointF(pos)
+            self._marquee_additive = additive
+            self._marquee_base_selection = list(self._selected_ids) if additive else []
+            self._marquee_initial_selection = list(self._selected_ids)
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
 
+        if self._scrubbing_playhead:
+            ms = max(0, int(round(self._x_to_ms(pos.x()))))
+            if ms != self._playhead_ms:
+                self._playhead_ms = ms
+                self.playhead_changed.emit(ms)
+                self.viewport().update()
+            event.accept()
+            return
+
+        if self._marquee_armed:
+            dist = math.hypot(
+                pos.x() - self._marquee_origin.x(),
+                pos.y() - self._marquee_origin.y(),
+            )
+            if not self._marquee_active and dist < DRAG_THRESHOLD_PX:
+                event.accept()
+                return
+            self._marquee_active = True
+            self._marquee_current = QPointF(pos)
+            hits = self._collect_marquee_hits(self._marquee_rect())
+            if self._marquee_additive:
+                merged: list[str] = list(self._marquee_base_selection)
+                seen = set(merged)
+                for hid in hits:
+                    if hid not in seen:
+                        seen.add(hid)
+                        merged.append(hid)
+                self.set_selected_ids(merged, emit=False)
+            else:
+                self.set_selected_ids(hits, emit=False)
+            self.viewport().update()
+            event.accept()
+            return
+
         if self._drag_item_id is not None and self._drag_mode is not None:
-            if self._busy:
+            if self._busy or self._locked:
                 self._cancel_drag()
                 event.accept()
                 return
@@ -871,11 +1314,41 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             event.accept()
             return
 
+        marker_hit = self._hit_test_marker(pos)
+        if marker_hit is not None:
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            tip = _tr_fallback(
+                tr(
+                    "timeline_canvas.marker_tooltip",
+                    label=marker_hit.label,
+                    ms=marker_hit.time_ms,
+                ),
+                "timeline_canvas.marker_tooltip",
+                "{label} • {ms} ms",
+                label=marker_hit.label,
+                ms=marker_hit.time_ms,
+            )
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self.viewport())
+            event.accept()
+            return
+
+        sub_loop_hit = self._hit_test_sub_loop_badge(pos)
+        if sub_loop_hit is not None:
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            QToolTip.hideText()
+            event.accept()
+            return
+
         kb_hit = self._hit_test_keyboard(pos)
         if kb_hit is not None:
             entry, mode = kb_hit
             self._hovered_id = entry.item.item_id
-            if not self._busy and entry.item.editable and not entry.item.is_live:
+            if (
+                not self._busy
+                and not self._locked
+                and entry.item.editable
+                and not entry.item.is_live
+            ):
                 if mode in ("resize_left", "resize_right"):
                     self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
                 else:
@@ -915,8 +1388,15 @@ class TimelineCanvasWidget(QAbstractScrollArea):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.RightButton:
-            if self._drag_item_id is not None:
-                self._cancel_drag()
+            if self._has_active_gesture():
+                self._cancel_all_drags()
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._scrubbing_playhead:
+            self._scrubbing_playhead = False
+            self.viewport().unsetCursor()
+            self.viewport().update()
             event.accept()
             return
 
@@ -927,20 +1407,34 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             new_start = self._drag_preview_start_ms
             new_dur = self._drag_preview_duration_ms
             moved = self._drag_moved
-            busy = self._busy
+            blocked = self._busy or self._locked
             multi_ids = list(self._multi_drag_origins.keys())
             multi_delta = self._multi_drag_delta_ms
             pending_collapse = self._pending_collapse_id
             self._clear_drag()
             self.viewport().unsetCursor()
             self.viewport().update()
-            if moved and not busy:
+            if moved and not blocked:
                 if len(multi_ids) > 1 and multi_delta != 0:
                     self.multi_shift_committed.emit(multi_ids, multi_delta)
                 elif new_start != orig_start or new_dur != orig_dur:
                     self.timing_committed.emit(item_id, new_start, new_dur)
             elif not moved and pending_collapse is not None:
                 self.set_selected_ids([pending_collapse], emit=True)
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._marquee_armed:
+            was_active = self._marquee_active
+            additive = self._marquee_additive
+            initial_sel = list(self._marquee_initial_selection)
+            self._clear_marquee()
+            if was_active:
+                if self._selected_ids != initial_sel:
+                    self.selection_changed.emit(list(self._selected_ids))
+            elif not additive and self._selected_ids:
+                self.set_selected_ids([], emit=True)
+            self.viewport().update()
             event.accept()
             return
 
@@ -952,11 +1446,23 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             return
 
         pos = event.position()
+        if self._is_in_ruler(pos):
+            if not self._busy and not self._locked:
+                ms = max(0, int(round(self._x_to_ms(pos.x()))))
+                self.marker_add_requested.emit(ms)
+            event.accept()
+            return
+
         kb_hit = self._hit_test_keyboard(pos)
         if kb_hit is not None:
             entry, _ = kb_hit
             self.set_selected_ids([entry.item.item_id], emit=True)
-            if not self._busy and entry.item.editable and not entry.item.is_live:
+            if (
+                not self._busy
+                and not self._locked
+                and entry.item.editable
+                and not entry.item.is_live
+            ):
                 self.action_activated.emit(entry.item.item_id)
             event.accept()
             return
@@ -976,20 +1482,25 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and self._drag_item_id is not None:
-            self._cancel_drag()
+        if event.key() == Qt.Key.Key_Escape and self._has_active_gesture():
+            self._cancel_all_drags()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Delete:
-            if self.isVisible() and not self._busy and self._selected_ids:
+            if (
+                self.isVisible()
+                and not self._busy
+                and not self._locked
+                and self._selected_ids
+            ):
                 self.delete_requested.emit()
                 event.accept()
                 return
         super().keyPressEvent(event)
 
     def focusOutEvent(self, event: QFocusEvent) -> None:
-        if self._drag_item_id is not None:
-            self._cancel_drag()
+        if self._has_active_gesture():
+            self._cancel_all_drags()
         super().focusOutEvent(event)
 
     def leaveEvent(self, event) -> None:
@@ -1022,6 +1533,7 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         text_color = QColor(t["text"])
         text_muted = QColor(t["text_muted"])
         accent = QColor(t["accent"])
+        warning = QColor(t["warning"])
         bar_kb = QColor(t["bar_kb"])
         bar_live = QColor(t["bar_live"])
         bar_mouse = QColor(t["bar_mouse"])
@@ -1064,11 +1576,24 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             painter.setPen(QPen(border, 1.0))
             painter.drawLine(QPointF(header_w, y_bot), QPointF(float(vp_w), y_bot))
 
+        if self._wait_lane is not None:
+            wy_top = ruler_h + self._wait_lane.y_top - scroll_y
+            wy_bot = wy_top + self._wait_lane.height
+            if wy_bot >= ruler_h and wy_top <= float(vp_h):
+                if len(self._kb_lanes) % 2 == 1:
+                    painter.fillRect(
+                        QRectF(header_w, wy_top, content_w, self._wait_lane.height),
+                        table_alt,
+                    )
+                painter.setPen(QPen(border, 1.0))
+                painter.drawLine(QPointF(header_w, wy_bot), QPointF(float(vp_w), wy_bot))
+
         if self._mouse_items:
             my_top = ruler_h + self._mouse_y_top - scroll_y
             my_bot = my_top + float(self.lane_height)
+            mouse_stripe_idx = len(self._kb_lanes) + (1 if self._wait_lane is not None else 0)
             if my_bot >= ruler_h and my_top <= float(vp_h):
-                if len(self._kb_lanes) % 2 == 1:
+                if mouse_stripe_idx % 2 == 1:
                     painter.fillRect(
                         QRectF(header_w, my_top, content_w, float(self.lane_height)),
                         table_alt,
@@ -1088,6 +1613,20 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             if tx >= header_w - 1.0:
                 painter.drawLine(QPointF(tx, ruler_h), QPointF(tx, float(vp_h)))
             tick_ms += tick_step
+
+        # Sub-loops sombreados [start_ms, end_ms] atrás das barras
+        if self._sub_loops:
+            self._paint_sub_loops(
+                painter,
+                small_font=small_font,
+                header_w=header_w,
+                ruler_h=ruler_h,
+                vp_w=float(vp_w),
+                vp_h=float(vp_h),
+                vis_start_ms=vis_start_ms,
+                vis_end_ms=vis_end_ms,
+                accent=accent,
+            )
 
         # Barras de teclado (com culling O(log N + K))
         bar_fm = QFontMetricsF(bold_font)
@@ -1138,6 +1677,49 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                             border_strong=border_strong,
                         )
 
+        # Raia dedicada de pausas explícitas (WaitAction) com culling O(log N + K)
+        if self._wait_lane is not None:
+            wy_top = ruler_h + self._wait_lane.y_top - scroll_y
+            wy_bot = wy_top + self._wait_lane.height
+            if wy_bot >= ruler_h and wy_top <= float(vp_h):
+                w_start, w_end = self._visible_entry_slice(
+                    self._wait_lane, vis_start_ms, vis_end_ms
+                )
+                drawn_wait_ids: set[str] = set()
+                for idx in range(w_start, w_end):
+                    w_entry = self._wait_lane.entries[idx]
+                    drawn_wait_ids.add(w_entry.item.item_id)
+                    self._paint_wait_bar(
+                        painter,
+                        w_entry,
+                        bar_fm,
+                        warning=warning,
+                        accent=accent,
+                        table_sel=table_sel,
+                        text_color=text_color,
+                    )
+                extra_wait_drag_ids = (
+                    self._multi_drag_origins.keys()
+                    if self._multi_drag_origins
+                    else ([self._drag_item_id] if self._drag_item_id is not None else ())
+                )
+                for drag_id in extra_wait_drag_ids:
+                    if drag_id in drawn_wait_ids:
+                        continue
+                    drag_entry = self._entry_by_id.get(drag_id)
+                    if drag_entry is not None and drag_entry.lane_idx == _WAIT_LANE_IDX:
+                        drag_rect = self._entry_rect(drag_entry)
+                        if drag_rect.right() >= header_w and drag_rect.left() <= float(vp_w):
+                            self._paint_wait_bar(
+                                painter,
+                                drag_entry,
+                                bar_fm,
+                                warning=warning,
+                                accent=accent,
+                                table_sel=table_sel,
+                                text_color=text_color,
+                            )
+
         # Faixa de mouse (decimação por pixel x priorizando down/up/wheel sobre move)
         if self._mouse_items:
             self._paint_mouse_lane(
@@ -1155,7 +1737,7 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             )
 
         # Estado vazio
-        if not self._kb_lanes and not self._mouse_items:
+        if not self._kb_lanes and self._wait_lane is None and not self._mouse_items:
             painter.setFont(base_font)
             painter.setPen(text_muted)
             empty_msg = _tr_or(
@@ -1168,12 +1750,70 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                 empty_msg,
             )
 
+        # Linhas-guia verticais sutis dos marcadores
+        if self._markers:
+            for marker in self._markers:
+                if marker.time_ms < vis_start_ms - 1.0 or marker.time_ms > vis_end_ms + 1.0:
+                    continue
+                mx = self._ms_to_x(float(marker.time_ms))
+                if mx < header_w - 1.0 or mx > float(vp_w) + 1.0:
+                    continue
+                guide_col = QColor(marker.color)
+                guide_col.setAlpha(95)
+                painter.setPen(QPen(guide_col, 1.0, Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(mx, ruler_h), QPointF(mx, float(vp_h)))
+
+        # Banda vertical translúcida do trecho [A..B] no conteúdo
+        if self._range_selection is not None:
+            ra, rb = self._range_selection
+            rx1 = self._ms_to_x(float(ra))
+            rx2 = self._ms_to_x(float(rb))
+            if rx2 >= header_w and rx1 <= float(vp_w):
+                band_fill = QColor(accent)
+                band_fill.setAlpha(38)
+                painter.fillRect(QRectF(rx1, ruler_h, max(1.0, rx2 - rx1), content_h), band_fill)
+                edge_col = QColor(accent)
+                edge_col.setAlpha(190)
+                painter.setPen(QPen(edge_col, 1.5))
+                painter.drawLine(QPointF(rx1, ruler_h), QPointF(rx1, float(vp_h)))
+                painter.drawLine(QPointF(rx2, ruler_h), QPointF(rx2, float(vp_h)))
+
+        # Caixa de seleção por laço (marquee) acima das barras
+        if self._marquee_active:
+            mrect = self._marquee_rect()
+            mfill = QColor(accent)
+            mfill.setAlpha(45)
+            painter.setPen(QPen(accent, 1.2, Qt.PenStyle.DashLine))
+            painter.setBrush(mfill)
+            painter.drawRect(mrect)
+
+        # Agulha vertical do playhead acima do conteúdo
+        if self._playhead_ms is not None:
+            px = self._ms_to_x(float(self._playhead_ms))
+            if header_w - 1.0 <= px <= float(vp_w) + 1.0:
+                painter.setPen(QPen(bar_live, 1.8))
+                painter.drawLine(QPointF(px, ruler_h), QPointF(px, float(vp_h)))
+
         painter.restore()
 
         # Régua superior fixa
         painter.save()
         painter.fillRect(QRectF(header_w, 0.0, content_w, ruler_h), bg_surface)
         painter.setClipRect(QRectF(header_w, 0.0, content_w, ruler_h))
+
+        # Banda do trecho [A..B] na régua
+        if self._range_selection is not None:
+            ra, rb = self._range_selection
+            rx1 = self._ms_to_x(float(ra))
+            rx2 = self._ms_to_x(float(rb))
+            if rx2 >= header_w and rx1 <= float(vp_w):
+                rfill = QColor(accent)
+                rfill.setAlpha(58)
+                painter.fillRect(QRectF(rx1, 0.0, max(1.0, rx2 - rx1), ruler_h), rfill)
+                painter.setPen(QPen(accent, 1.5))
+                painter.drawLine(QPointF(rx1, 0.0), QPointF(rx1, ruler_h))
+                painter.drawLine(QPointF(rx2, 0.0), QPointF(rx2, ruler_h))
+
         painter.setFont(small_font)
         tick_ms = first_tick
         while True:
@@ -1190,6 +1830,51 @@ class TimelineCanvasWidget(QAbstractScrollArea):
                     _format_tick_label(tick_ms),
                 )
             tick_ms += tick_step
+
+        # Bandeiras de marcadores na régua
+        if self._markers:
+            mk_fm = QFontMetricsF(small_font)
+            painter.setFont(small_font)
+            for marker in self._markers:
+                flag_rect = self._marker_flag_rect(marker)
+                if flag_rect.right() < header_w - 1.0 or flag_rect.left() > float(vp_w) + 1.0:
+                    continue
+                mk_col = QColor(marker.color)
+                painter.setPen(QPen(mk_col, 1.4))
+                painter.drawLine(
+                    QPointF(flag_rect.left(), flag_rect.top()),
+                    QPointF(flag_rect.left(), ruler_h),
+                )
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(mk_col)
+                painter.drawRoundedRect(flag_rect, 3.0, 3.0)
+                painter.setPen(_contrast_text_color(mk_col))
+                elided_mk = mk_fm.elidedText(
+                    marker.label,
+                    Qt.TextElideMode.ElideRight,
+                    max(6.0, flag_rect.width() - 8.0),
+                )
+                painter.drawText(
+                    flag_rect.adjusted(4.0, 0.0, -4.0, 0.0),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    elided_mk,
+                )
+
+        # Triângulo do playhead na régua
+        if self._playhead_ms is not None:
+            px = self._ms_to_x(float(self._playhead_ms))
+            if header_w - 8.0 <= px <= float(vp_w) + 8.0:
+                tri = QPolygonF(
+                    [
+                        QPointF(px - 6.0, ruler_h - 10.0),
+                        QPointF(px + 6.0, ruler_h - 10.0),
+                        QPointF(px, ruler_h),
+                    ]
+                )
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bar_live)
+                painter.drawPolygon(tri)
+
         painter.restore()
 
         # Cabeçalhos fixos à esquerda
@@ -1220,6 +1905,26 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             )
             painter.setPen(QPen(border, 1.0))
             painter.drawLine(QPointF(0.0, y_bot), QPointF(header_w, y_bot))
+
+        if self._wait_lane is not None:
+            wy_top = ruler_h + self._wait_lane.y_top - scroll_y
+            wy_bot = wy_top + self._wait_lane.height
+            if wy_bot >= ruler_h and wy_top <= float(vp_h):
+                if len(self._kb_lanes) % 2 == 1:
+                    alt_hdr = QColor(table_alt)
+                    alt_hdr.setAlpha(90)
+                    painter.fillRect(
+                        QRectF(0.0, wy_top, header_w, self._wait_lane.height),
+                        alt_hdr,
+                    )
+                painter.setPen(warning)
+                painter.drawText(
+                    QRectF(10.0, wy_top, header_w - 16.0, self._wait_lane.height),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    self._wait_lane.label,
+                )
+                painter.setPen(QPen(border, 1.0))
+                painter.drawLine(QPointF(0.0, wy_bot), QPointF(header_w, wy_bot))
 
         if self._mouse_items:
             my_top = ruler_h + self._mouse_y_top - scroll_y
@@ -1294,6 +1999,7 @@ class TimelineCanvasWidget(QAbstractScrollArea):
             and item.editable
             and not item.is_live
             and not self._busy
+            and not self._locked
         ):
             handle_col = _contrast_text_color(fill)
             handle_col.setAlpha(155)
@@ -1308,6 +2014,117 @@ class TimelineCanvasWidget(QAbstractScrollArea):
         if text_avail >= 14.0:
             painter.setPen(_contrast_text_color(fill))
             label = fm.elidedText(item.label, Qt.TextElideMode.ElideRight, text_avail)
+            painter.drawText(
+                rect.adjusted(5.0, 0.0, -5.0, 0.0),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                label,
+            )
+
+    def _paint_sub_loops(
+        self,
+        painter: QPainter,
+        *,
+        small_font: QFont,
+        header_w: float,
+        ruler_h: float,
+        vp_w: float,
+        vp_h: float,
+        vis_start_ms: float,
+        vis_end_ms: float,
+        accent: QColor,
+    ) -> None:
+        badge_fm = QFontMetricsF(small_font)
+        content_h = max(0.0, vp_h - ruler_h)
+        for block in self._sub_loops:
+            if block.end_ms < vis_start_ms or block.start_ms > vis_end_ms:
+                continue
+            x1 = self._ms_to_x(float(block.start_ms))
+            x2 = self._ms_to_x(float(block.end_ms))
+            if x2 < header_w or x1 > vp_w:
+                continue
+            span_fill = QColor(accent)
+            span_fill.setAlpha(24)
+            painter.fillRect(
+                QRectF(x1, ruler_h, max(1.0, x2 - x1), content_h),
+                span_fill,
+            )
+            edge_col = QColor(accent)
+            edge_col.setAlpha(125)
+            painter.setPen(QPen(edge_col, 1.0, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(x1, ruler_h), QPointF(x1, vp_h))
+            painter.drawLine(QPointF(x2, ruler_h), QPointF(x2, vp_h))
+
+            badge_rect = self._sub_loop_badge_rect(block)
+            badge_bg = QColor(accent)
+            badge_bg.setAlpha(210)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(badge_bg)
+            painter.drawRoundedRect(badge_rect, 4.0, 4.0)
+            painter.setFont(small_font)
+            painter.setPen(_contrast_text_color(accent))
+            badge_text = badge_fm.elidedText(
+                self._sub_loop_badge_text(block),
+                Qt.TextElideMode.ElideRight,
+                max(8.0, badge_rect.width() - 8.0),
+            )
+            painter.drawText(
+                badge_rect.adjusted(4.0, 0.0, -4.0, 0.0),
+                int(Qt.AlignmentFlag.AlignCenter),
+                badge_text,
+            )
+
+    def _paint_wait_bar(
+        self,
+        painter: QPainter,
+        entry: _BarEntry,
+        fm: QFontMetricsF,
+        *,
+        warning: QColor,
+        accent: QColor,
+        table_sel: QColor,
+        text_color: QColor,
+    ) -> None:
+        rect = self._entry_rect(entry)
+        item = entry.item
+        is_selected = item.item_id in self._selected_set
+        is_dragging = self._drag_item_id == item.item_id
+        is_hovered = self._hovered_id == item.item_id
+
+        if is_selected:
+            glow_rect = rect.adjusted(-1.5, -1.5, 1.5, 1.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(table_sel)
+            painter.drawRoundedRect(glow_rect, 5.5, 5.5)
+
+        fill = QColor(warning)
+        fill.setAlpha(72 if not is_selected else 108)
+        pen_color = accent if (is_selected or is_dragging) else warning
+        pen_width = 2.0 if (is_selected or is_dragging) else 1.4
+        painter.setPen(QPen(pen_color, pen_width, Qt.PenStyle.DashLine))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, 4.0, 4.0)
+
+        if (
+            (is_selected or is_hovered)
+            and rect.width() >= RESIZE_ENABLE_MIN_WIDTH
+            and item.editable
+            and not item.is_live
+            and not self._busy
+            and not self._locked
+        ):
+            handle_col = QColor(warning)
+            handle_col.setAlpha(210)
+            painter.setPen(QPen(handle_col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            y1 = rect.top() + 5.0
+            y2 = rect.bottom() - 5.0
+            painter.drawLine(QPointF(rect.left() + 4.0, y1), QPointF(rect.left() + 4.0, y2))
+            painter.drawLine(QPointF(rect.right() - 4.0, y1), QPointF(rect.right() - 4.0, y2))
+
+        text_avail = rect.width() - 10.0
+        if text_avail >= 16.0:
+            raw_label = item.label.strip() or f"{entry.duration_ms} ms"
+            painter.setPen(text_color)
+            label = fm.elidedText(raw_label, Qt.TextElideMode.ElideRight, text_avail)
             painter.drawText(
                 rect.adjusted(5.0, 0.0, -5.0, 0.0),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),

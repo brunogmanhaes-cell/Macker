@@ -263,12 +263,15 @@ function Assert-NoPersonalMacrosInStage {
         Get-ChildItem -Path $StageDir -Recurse -File -Force -ErrorAction SilentlyContinue |
             Where-Object {
                 $n = $_.Name.ToLower()
+                $full = $_.FullName.ToLower()
                 $n.EndsWith(".macker.json") -or
                 $n.EndsWith(".macker") -or
+                $n.EndsWith(".mackerpack.zip") -or
                 $n -eq "config.json" -or
                 $n -eq "library_meta.json" -or
                 $n.EndsWith(".log") -or
-                $n -eq ".macker_initialized"
+                $n -eq ".macker_initialized" -or
+                ($full -match '[\\/]backups([\\/]|$)')
             }
     )
     if ($leaked.Count -gt 0) {
@@ -566,7 +569,8 @@ try {
             $InstallerStage = Join-Path $BuildRoot ("_installer_stage_" + [guid]::NewGuid().ToString("N"))
             New-Item -ItemType Directory -Path $InstallerStage -Force | Out-Null
             foreach ($entry in (Get-ChildItem -Path $OneDirBundle -Force)) {
-                if ($entry.Name.ToLower() -eq "macros") { continue }
+                $entryName = $entry.Name.ToLower()
+                if ($entryName -eq "macros" -or $entryName -eq "backups") { continue }
                 Copy-Item -Path $entry.FullName -Destination $InstallerStage -Recurse -Force
             }
             Copy-LegalFilesToStage -StageDir $InstallerStage

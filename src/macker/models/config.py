@@ -1340,6 +1340,7 @@ class AppConfig:
     sleep_timer: SleepTimerConfig = field(default_factory=SleepTimerConfig)
     start_with_windows: bool = False
     start_minimized: bool = False
+    inspector_visible: bool = False
 
     def __post_init__(self) -> None:
         dedup_themes: list[CustomThemeSpec] = []
@@ -1412,6 +1413,7 @@ class AppConfig:
             self.sleep_timer = SleepTimerConfig()
         self.start_with_windows = bool(self.start_with_windows)
         self.start_minimized = bool(self.start_minimized)
+        self.inspector_visible = bool(self.inspector_visible)
 
     def ensure_default_profile(self) -> None:
         deduped: list[AppProfile] = []
@@ -1499,6 +1501,7 @@ class AppConfig:
             "sleep_timer": self.sleep_timer.to_dict(),
             "start_with_windows": bool(self.start_with_windows),
             "start_minimized": bool(self.start_minimized),
+            "inspector_visible": bool(self.inspector_visible),
         }
 
     @classmethod
@@ -1683,4 +1686,5 @@ class AppConfig:
             sleep_timer=SleepTimerConfig.from_dict(data.get("sleep_timer")),
             start_with_windows=bool(data.get("start_with_windows", False)),
             start_minimized=bool(data.get("start_minimized", False)),
+            inspector_visible=bool(data.get("inspector_visible", False)),
         )

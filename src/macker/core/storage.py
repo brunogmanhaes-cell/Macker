@@ -20,6 +20,7 @@ MAX_MACRO_FILE_BYTES = 16 * 1024 * 1024
 _VALID_MACRO_ROOT_KEYS: tuple[str, ...] = (
     "keyboard_actions",
     "mouse_events",
+    "wait_actions",
     "text_actions",
     "pixel_wait_actions",
     "call_macro_actions",
@@ -64,9 +65,22 @@ def write_json_atomic(target: Path, payload: dict[str, Any]) -> Path:
 _write_json_atomic = write_json_atomic
 
 
-def save_macro(document: MacroDocument, path: str | Path) -> Path:
+def save_macro(
+    document: MacroDocument,
+    path: str | Path,
+    *,
+    create_backup: bool = True,
+) -> Path:
     """Salva uma macro em formato .macker / .macker.json de forma atômica."""
-    return _write_json_atomic(Path(path), document.to_dict())
+    target = Path(path)
+    if create_backup and target.is_file():
+        try:
+            from macker.core.backup_manager import create_backup as create_macro_backup
+
+            create_macro_backup(target)
+        except OSError as exc:
+            logger.warning("Falha ao criar backup de %s antes de salvar: %s", target, exc)
+    return _write_json_atomic(target, document.to_dict())
 
 
 def load_macro(path: str | Path) -> MacroDocument:
@@ -82,8 +96,8 @@ def load_macro(path: str | Path) -> MacroDocument:
     if not any(key in raw for key in _VALID_MACRO_ROOT_KEYS):
         raise ValueError(
             "Arquivo de macro inválido: esperado ao menos uma seção de ações válida "
-            "('keyboard_actions', 'mouse_events', 'text_actions', 'pixel_wait_actions' "
-            "ou 'call_macro_actions')."
+            "('keyboard_actions', 'mouse_events', 'wait_actions', 'text_actions', "
+            "'pixel_wait_actions' ou 'call_macro_actions')."
         )
     return MacroDocument.from_dict(raw)
 

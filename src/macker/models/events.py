@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
+from .custom_theme import validate_hex_color
 from macker.models.language import translate_model_text
 
 MouseEventType = Literal["move", "down", "up", "wheel"]
@@ -27,6 +28,9 @@ MAX_PLAYBACK_REPEAT = 10_000_000
 MAX_CALL_REPEAT = 10_000
 MAX_TEXT_ACTION_CHARS = 10_000
 MAX_PLAYLIST_STEPS = 500
+MAX_SUB_LOOP_REPEATS = 1_000
+MAX_NOTES_LENGTH = 8_000
+MAX_MARKER_LABEL_LENGTH = 80
 MIN_COORD = -32_768
 MAX_COORD = 32_767
 MIN_WHEEL_DELTA = -32_768
@@ -954,6 +958,253 @@ class HumanizationConfig:
 
 
 @dataclass
+class TimelineMarker:
+    """Marcador nomeado posicionado na régua da timeline."""
+
+    time_ms: int
+    label: str
+    color: str = "#3B82F6"
+    id: str = field(default_factory=lambda: _new_id("mk"))
+
+    def __post_init__(self) -> None:
+        self.time_ms = _require_int(self.time_ms, "time_ms")
+        if not (0 <= self.time_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"time_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.time_ms}"
+            )
+        if not isinstance(self.label, str):
+            raise ValueError(f"label deve ser uma string: {self.label!r}")
+        cleaned_label = self.label.strip()
+        if not cleaned_label:
+            raise ValueError("label não pode ser vazio.")
+        if len(cleaned_label) > MAX_MARKER_LABEL_LENGTH:
+            raise ValueError(
+                f"label excede o limite de {MAX_MARKER_LABEL_LENGTH} caracteres."
+            )
+        self.label = cleaned_label
+        self.color = validate_hex_color(self.color)
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("mk")
+
+    def clone(self, *, new_id: bool = False) -> TimelineMarker:
+        return TimelineMarker(
+            time_ms=self.time_ms,
+            label=self.label,
+            color=self.color,
+            id=_new_id("mk") if new_id else self.id,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "time_ms": self.time_ms,
+            "label": self.label,
+            "color": self.color,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TimelineMarker:
+        if not isinstance(data, dict):
+            raise ValueError("TimelineMarker deve ser um objeto JSON.")
+        try:
+            time_ms = _require_int(data["time_ms"], "time_ms")
+            raw_label = data["label"]
+            if not isinstance(raw_label, str):
+                raise ValueError(f"label inválido: {raw_label!r}")
+            raw_color = data.get("color")
+            color = "#3B82F6" if raw_color is None else raw_color
+            return cls(
+                id=str(data.get("id") or _new_id("mk")),
+                time_ms=time_ms,
+                label=raw_label,
+                color=color,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"TimelineMarker inválido: {exc}") from exc
+
+
+@dataclass
+class WaitAction:
+    """Pausa explícita e editável posicionada na timeline."""
+
+    start_ms: int
+    duration_ms: int
+    jitter_ms: int = 0
+    label: str = ""
+    id: str = field(default_factory=lambda: _new_id("wt"))
+    editable: bool = True
+
+    def __post_init__(self) -> None:
+        self.start_ms = _require_int(self.start_ms, "start_ms")
+        if not (0 <= self.start_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"start_ms fora do intervalo [0..{MAX_EVENT_TIME_MS}]: {self.start_ms}"
+            )
+        self.duration_ms = _require_int(self.duration_ms, "duration_ms")
+        if not (1 <= self.duration_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"duration_ms fora do intervalo [1..{MAX_EVENT_TIME_MS}]: {self.duration_ms}"
+            )
+        self.jitter_ms = _require_int(self.jitter_ms, "jitter_ms")
+        if not (0 <= self.jitter_ms <= 60_000):
+            raise ValueError(
+                f"jitter_ms fora do intervalo [0..60000]: {self.jitter_ms}"
+            )
+        if not isinstance(self.label, str):
+            raise ValueError(f"label deve ser uma string: {self.label!r}")
+        cleaned_label = self.label.strip()
+        if len(cleaned_label) > MAX_MARKER_LABEL_LENGTH:
+            raise ValueError(
+                f"label excede o limite de {MAX_MARKER_LABEL_LENGTH} caracteres."
+            )
+        self.label = cleaned_label
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("wt")
+        self.editable = True
+
+    @property
+    def end_ms(self) -> int:
+        return self.start_ms + self.duration_ms
+
+    def clone(self, *, new_id: bool = False) -> WaitAction:
+        return WaitAction(
+            start_ms=self.start_ms,
+            duration_ms=self.duration_ms,
+            jitter_ms=self.jitter_ms,
+            label=self.label,
+            id=_new_id("wt") if new_id else self.id,
+            editable=True,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "start_ms": self.start_ms,
+            "duration_ms": self.duration_ms,
+            "jitter_ms": self.jitter_ms,
+            "label": self.label,
+            "editable": True,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WaitAction:
+        if not isinstance(data, dict):
+            raise ValueError("WaitAction deve ser um objeto JSON.")
+        try:
+            start_ms = _require_int(data["start_ms"], "start_ms")
+            duration_ms = _require_int(data["duration_ms"], "duration_ms")
+            raw_jitter = data.get("jitter_ms", 0)
+            jitter_ms = _require_int(
+                0 if raw_jitter is None else raw_jitter, "jitter_ms"
+            )
+            raw_label = data.get("label")
+            if raw_label is None:
+                label = ""
+            elif isinstance(raw_label, str):
+                label = raw_label
+            else:
+                raise ValueError(f"label inválido: {raw_label!r}")
+            return cls(
+                id=str(data.get("id") or _new_id("wt")),
+                start_ms=start_ms,
+                duration_ms=duration_ms,
+                jitter_ms=jitter_ms,
+                label=label,
+                editable=True,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"WaitAction inválida: {exc}") from exc
+
+
+@dataclass
+class SubLoopBlock:
+    """Bloco visual de repetição local para um intervalo [start_ms, end_ms)."""
+
+    start_ms: int
+    end_ms: int
+    repeats: int = 2
+    label: str = ""
+    id: str = field(default_factory=lambda: _new_id("sl"))
+
+    def __post_init__(self) -> None:
+        self.start_ms = _require_int(self.start_ms, "start_ms")
+        self.end_ms = _require_int(self.end_ms, "end_ms")
+        if not (0 <= self.start_ms < self.end_ms <= MAX_EVENT_TIME_MS):
+            raise ValueError(
+                f"Intervalo inválido (esperado 0 <= start_ms < end_ms <= {MAX_EVENT_TIME_MS}): "
+                f"start_ms={self.start_ms}, end_ms={self.end_ms}"
+            )
+        self.repeats = _require_int(self.repeats, "repeats")
+        if not (1 <= self.repeats <= MAX_SUB_LOOP_REPEATS):
+            raise ValueError(
+                f"repeats fora do intervalo [1..{MAX_SUB_LOOP_REPEATS}]: {self.repeats}"
+            )
+        if not isinstance(self.label, str):
+            raise ValueError(f"label deve ser uma string: {self.label!r}")
+        cleaned_label = self.label.strip()
+        if len(cleaned_label) > MAX_MARKER_LABEL_LENGTH:
+            raise ValueError(
+                f"label excede o limite de {MAX_MARKER_LABEL_LENGTH} caracteres."
+            )
+        self.label = cleaned_label
+        self.id = str(self.id).strip() if self.id is not None else ""
+        if not self.id:
+            self.id = _new_id("sl")
+
+    @property
+    def duration_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+    def clone(self, *, new_id: bool = False) -> SubLoopBlock:
+        return SubLoopBlock(
+            start_ms=self.start_ms,
+            end_ms=self.end_ms,
+            repeats=self.repeats,
+            label=self.label,
+            id=_new_id("sl") if new_id else self.id,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "repeats": self.repeats,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SubLoopBlock:
+        if not isinstance(data, dict):
+            raise ValueError("SubLoopBlock deve ser um objeto JSON.")
+        try:
+            start_ms = _require_int(data["start_ms"], "start_ms")
+            end_ms = _require_int(data["end_ms"], "end_ms")
+            raw_repeats = data.get("repeats", 2)
+            repeats = _require_int(
+                2 if raw_repeats is None else raw_repeats, "repeats"
+            )
+            raw_label = data.get("label")
+            if raw_label is None:
+                label = ""
+            elif isinstance(raw_label, str):
+                label = raw_label
+            else:
+                raise ValueError(f"label inválido: {raw_label!r}")
+            return cls(
+                id=str(data.get("id") or _new_id("sl")),
+                start_ms=start_ms,
+                end_ms=end_ms,
+                repeats=repeats,
+                label=label,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"SubLoopBlock inválido: {exc}") from exc
+
+
+@dataclass
 class MacroDocument:
     """Documento completo de uma macro gravada pelo Macker."""
 
@@ -972,6 +1223,11 @@ class MacroDocument:
     text_actions: list[TextAction] = field(default_factory=list)
     pixel_wait_actions: list[PixelWaitAction] = field(default_factory=list)
     call_macro_actions: list[CallMacroAction] = field(default_factory=list)
+    markers: list[TimelineMarker] = field(default_factory=list)
+    notes: str = ""
+    locked: bool = False
+    sub_loops: list[SubLoopBlock] = field(default_factory=list)
+    wait_actions: list[WaitAction] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.name = str(self.name or "Nova Macro")
@@ -998,6 +1254,15 @@ class MacroDocument:
             raise ValueError(
                 f"playback_activation_mode inválido: {self.playback_activation_mode!r}"
             )
+        if not isinstance(self.notes, str):
+            raise ValueError(f"notes deve ser uma string: {type(self.notes).__name__}")
+        if len(self.notes) > MAX_NOTES_LENGTH:
+            raise ValueError(
+                f"notes excede o limite de {MAX_NOTES_LENGTH} caracteres."
+            )
+        if not isinstance(self.locked, bool):
+            raise ValueError(f"locked deve ser um booleano: {self.locked!r}")
+
         dedup_tags: list[str] = []
         seen_tags: set[str] = set()
         for raw_tag in self.tags or []:
@@ -1041,6 +1306,28 @@ class MacroDocument:
                 while cm.id in seen_ids:
                     cm.id = _new_id("cm")
             seen_ids.add(cm.id)
+        for mk in self.markers:
+            if not mk.id or mk.id in seen_ids:
+                mk.id = _new_id("mk")
+                while mk.id in seen_ids:
+                    mk.id = _new_id("mk")
+            seen_ids.add(mk.id)
+        for wt in self.wait_actions:
+            if not wt.id or wt.id in seen_ids:
+                wt.id = _new_id("wt")
+                while wt.id in seen_ids:
+                    wt.id = _new_id("wt")
+            seen_ids.add(wt.id)
+        for sl in self.sub_loops:
+            if not sl.id or sl.id in seen_ids:
+                sl.id = _new_id("sl")
+                while sl.id in seen_ids:
+                    sl.id = _new_id("sl")
+            seen_ids.add(sl.id)
+
+        self.markers.sort(key=lambda m: m.time_ms)
+        self.wait_actions.sort(key=lambda w: w.start_ms)
+        self.sub_loops.sort(key=lambda s: (s.start_ms, s.end_ms))
 
     @property
     def effective_cycles(self) -> int:
@@ -1057,7 +1344,10 @@ class MacroDocument:
         )
         max_px = max((p.timestamp_ms for p in self.pixel_wait_actions), default=0)
         max_cm = max((c.timestamp_ms for c in self.call_macro_actions), default=0)
-        return max(max_kb, max_ms, max_tx, max_px, max_cm)
+        max_wt = max((w.end_ms for w in self.wait_actions), default=0)
+        max_sl = max((s.end_ms for s in self.sub_loops), default=0)
+        max_mk = max((m.time_ms for m in self.markers), default=0)
+        return max(max_kb, max_ms, max_tx, max_px, max_cm, max_wt, max_sl, max_mk)
 
     @property
     def is_empty(self) -> bool:
@@ -1067,6 +1357,7 @@ class MacroDocument:
             and not self.text_actions
             and not self.pixel_wait_actions
             and not self.call_macro_actions
+            and not self.wait_actions
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1091,6 +1382,16 @@ class MacroDocument:
             payload["pixel_wait_actions"] = [p.to_dict() for p in self.pixel_wait_actions]
         if self.call_macro_actions:
             payload["call_macro_actions"] = [c.to_dict() for c in self.call_macro_actions]
+        if self.markers:
+            payload["markers"] = [m.to_dict() for m in self.markers]
+        if self.notes:
+            payload["notes"] = self.notes
+        if self.locked:
+            payload["locked"] = True
+        if self.sub_loops:
+            payload["sub_loops"] = [s.to_dict() for s in self.sub_loops]
+        if self.wait_actions:
+            payload["wait_actions"] = [w.to_dict() for w in self.wait_actions]
         return payload
 
     @classmethod
@@ -1146,6 +1447,46 @@ class MacroDocument:
         else:
             raise ValueError("call_macro_actions inválido: esperado lista JSON ou null.")
 
+        raw_markers = data.get("markers")
+        if raw_markers is None:
+            marker_list: list[Any] = []
+        elif isinstance(raw_markers, list):
+            marker_list = raw_markers
+        else:
+            raise ValueError("markers inválido: esperado lista JSON ou null.")
+
+        raw_notes = data.get("notes")
+        if raw_notes is None:
+            notes = ""
+        elif isinstance(raw_notes, str):
+            notes = raw_notes
+        else:
+            raise ValueError("notes inválido: esperado string ou null.")
+
+        raw_locked = data.get("locked")
+        if raw_locked is None:
+            locked = False
+        elif isinstance(raw_locked, bool):
+            locked = raw_locked
+        else:
+            raise ValueError("locked inválido: esperado booleano ou null.")
+
+        raw_sub_loops = data.get("sub_loops")
+        if raw_sub_loops is None:
+            sub_loop_list: list[Any] = []
+        elif isinstance(raw_sub_loops, list):
+            sub_loop_list = raw_sub_loops
+        else:
+            raise ValueError("sub_loops inválido: esperado lista JSON ou null.")
+
+        raw_waits = data.get("wait_actions")
+        if raw_waits is None:
+            wait_list: list[Any] = []
+        elif isinstance(raw_waits, list):
+            wait_list = raw_waits
+        else:
+            raise ValueError("wait_actions inválido: esperado lista JSON ou null.")
+
         raw_repeat_val = data.get("playback_repeat", 1)
         raw_repeat = _require_int(
             1 if raw_repeat_val is None else raw_repeat_val, "playback_repeat"
@@ -1192,4 +1533,9 @@ class MacroDocument:
             text_actions=[TextAction.from_dict(item) for item in tx_list],
             pixel_wait_actions=[PixelWaitAction.from_dict(item) for item in px_list],
             call_macro_actions=[CallMacroAction.from_dict(item) for item in cm_list],
+            markers=[TimelineMarker.from_dict(item) for item in marker_list],
+            notes=notes,
+            locked=locked,
+            sub_loops=[SubLoopBlock.from_dict(item) for item in sub_loop_list],
+            wait_actions=[WaitAction.from_dict(item) for item in wait_list],
         )

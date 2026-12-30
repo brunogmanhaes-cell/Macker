@@ -19,9 +19,18 @@ if TYPE_CHECKING:
         is_self_contained_portable,
     )
     from .autoclicker import AutoClickerService, ClickerState
+    from .backup_manager import (
+        MAX_BACKUPS_PER_FILE,
+        BackupEntry,
+        create_backup,
+        get_backups_dir,
+        list_backups,
+        restore_backup,
+    )
     from .diagnostics import create_diagnostic_bundle, redact_text
     from .editor import (
         EventNotFoundError,
+        LockedMacroError,
         MacroEditorService,
         ReadOnlyEventError,
         TimelineItem,
@@ -79,6 +88,22 @@ if TYPE_CHECKING:
     )
     from .logging_setup import get_default_log_path, setup_logging
     from .mouse_simplify import preview_simplify_mouse_movement, rdp_simplify_indices
+    from .pack_exporter import (
+        MAX_PACK_ENTRIES,
+        MAX_PACK_ENTRY_BYTES,
+        MAX_PACK_TOTAL_BYTES,
+        PACK_EXTENSION,
+        PACK_FORMAT,
+        PACK_FORMAT_VERSION,
+        PackEntryInfo,
+        PackManifest,
+        PackSecurityError,
+        RestoreResult,
+        export_pack,
+        inspect_pack,
+        restore_pack,
+        validate_archive_member_path,
+    )
     from .pixel_trigger import (
         PixelWaitResult,
         color_distance_rgb,
@@ -86,7 +111,13 @@ if TYPE_CHECKING:
         resolve_pixel_coords,
         wait_for_pixel,
     )
-    from .player import MacroPlayerService, PlaybackState, ScheduledInput, build_schedule
+    from .player import (
+        MAX_SCHEDULED_EVENTS,
+        MacroPlayerService,
+        PlaybackState,
+        ScheduledInput,
+        build_schedule,
+    )
     from .playlist_player import (
         MAX_CALL_DEPTH,
         MacroPlaylistPlayer,
@@ -96,6 +127,14 @@ if TYPE_CHECKING:
     )
     from .profile_watcher import ProfileWatcherService
     from .recorder import LiveKeyHold, LiveRecordingSnapshot, MacroRecorderService
+    from .share_codec import (
+        MAX_SHARE_DECOMPRESSED_BYTES,
+        MAX_SHARE_ENCODED_CHARS,
+        SHARE_PREFIX,
+        ShareCodecError,
+        decode_macro_share_code,
+        encode_macro_share_code,
+    )
     from .sleep_timer import SleepTimerService, SleepTriggerReason
     from .sound_feedback import SoundEvent, play_feedback_tone
     from .storage import (
@@ -116,6 +155,7 @@ if TYPE_CHECKING:
         TargetLostTransition,
         evaluate_target_lost_transition,
     )
+    from .templates import TemplateSpec, build_template_document, list_templates
     from .updater import (
         ALLOWED_UPDATE_HOSTS,
         ASSET_NAME_RE,
@@ -151,11 +191,19 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # autoclicker
     "AutoClickerService": ("autoclicker", "AutoClickerService"),
     "ClickerState": ("autoclicker", "ClickerState"),
+    # backup_manager
+    "BackupEntry": ("backup_manager", "BackupEntry"),
+    "MAX_BACKUPS_PER_FILE": ("backup_manager", "MAX_BACKUPS_PER_FILE"),
+    "create_backup": ("backup_manager", "create_backup"),
+    "get_backups_dir": ("backup_manager", "get_backups_dir"),
+    "list_backups": ("backup_manager", "list_backups"),
+    "restore_backup": ("backup_manager", "restore_backup"),
     # diagnostics
     "create_diagnostic_bundle": ("diagnostics", "create_diagnostic_bundle"),
     "redact_text": ("diagnostics", "redact_text"),
     # editor
     "EventNotFoundError": ("editor", "EventNotFoundError"),
+    "LockedMacroError": ("editor", "LockedMacroError"),
     "MacroEditorService": ("editor", "MacroEditorService"),
     "ReadOnlyEventError": ("editor", "ReadOnlyEventError"),
     "TimelineItem": ("editor", "TimelineItem"),
@@ -219,6 +267,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # mouse_simplify
     "preview_simplify_mouse_movement": ("mouse_simplify", "preview_simplify_mouse_movement"),
     "rdp_simplify_indices": ("mouse_simplify", "rdp_simplify_indices"),
+    # pack_exporter
+    "MAX_PACK_ENTRIES": ("pack_exporter", "MAX_PACK_ENTRIES"),
+    "MAX_PACK_ENTRY_BYTES": ("pack_exporter", "MAX_PACK_ENTRY_BYTES"),
+    "MAX_PACK_TOTAL_BYTES": ("pack_exporter", "MAX_PACK_TOTAL_BYTES"),
+    "PACK_EXTENSION": ("pack_exporter", "PACK_EXTENSION"),
+    "PACK_FORMAT": ("pack_exporter", "PACK_FORMAT"),
+    "PACK_FORMAT_VERSION": ("pack_exporter", "PACK_FORMAT_VERSION"),
+    "PackEntryInfo": ("pack_exporter", "PackEntryInfo"),
+    "PackManifest": ("pack_exporter", "PackManifest"),
+    "PackSecurityError": ("pack_exporter", "PackSecurityError"),
+    "RestoreResult": ("pack_exporter", "RestoreResult"),
+    "export_pack": ("pack_exporter", "export_pack"),
+    "inspect_pack": ("pack_exporter", "inspect_pack"),
+    "restore_pack": ("pack_exporter", "restore_pack"),
+    "validate_archive_member_path": ("pack_exporter", "validate_archive_member_path"),
     # pixel_trigger
     "PixelWaitResult": ("pixel_trigger", "PixelWaitResult"),
     "color_distance_rgb": ("pixel_trigger", "color_distance_rgb"),
@@ -226,6 +289,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_pixel_coords": ("pixel_trigger", "resolve_pixel_coords"),
     "wait_for_pixel": ("pixel_trigger", "wait_for_pixel"),
     # player
+    "MAX_SCHEDULED_EVENTS": ("player", "MAX_SCHEDULED_EVENTS"),
     "MacroPlayerService": ("player", "MacroPlayerService"),
     "PlaybackState": ("player", "PlaybackState"),
     "ScheduledInput": ("player", "ScheduledInput"),
@@ -242,6 +306,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "LiveKeyHold": ("recorder", "LiveKeyHold"),
     "LiveRecordingSnapshot": ("recorder", "LiveRecordingSnapshot"),
     "MacroRecorderService": ("recorder", "MacroRecorderService"),
+    # share_codec
+    "MAX_SHARE_DECOMPRESSED_BYTES": ("share_codec", "MAX_SHARE_DECOMPRESSED_BYTES"),
+    "MAX_SHARE_ENCODED_CHARS": ("share_codec", "MAX_SHARE_ENCODED_CHARS"),
+    "SHARE_PREFIX": ("share_codec", "SHARE_PREFIX"),
+    "ShareCodecError": ("share_codec", "ShareCodecError"),
+    "decode_macro_share_code": ("share_codec", "decode_macro_share_code"),
+    "encode_macro_share_code": ("share_codec", "encode_macro_share_code"),
     # sleep_timer
     "SleepTimerService": ("sleep_timer", "SleepTimerService"),
     "SleepTriggerReason": ("sleep_timer", "SleepTriggerReason"),
@@ -267,6 +338,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "target_safety",
         "evaluate_target_lost_transition",
     ),
+    # templates
+    "TemplateSpec": ("templates", "TemplateSpec"),
+    "build_template_document": ("templates", "build_template_document"),
+    "list_templates": ("templates", "list_templates"),
     # updater
     "ALLOWED_UPDATE_HOSTS": ("updater", "ALLOWED_UPDATE_HOSTS"),
     "ASSET_NAME_RE": ("updater", "ASSET_NAME_RE"),
@@ -293,6 +368,7 @@ __all__ = [
     "AntiAfkService",
     "AntiAfkState",
     "AutoClickerService",
+    "BackupEntry",
     "ClickerState",
     "DEFAULT_GITHUB_REPO",
     "DEFAULT_LANGUAGE",
@@ -312,26 +388,43 @@ __all__ = [
     "LibraryMetadata",
     "LiveKeyHold",
     "LiveRecordingSnapshot",
+    "LockedMacroError",
     "MACRO_FILE_EXTENSIONS",
+    "MAX_BACKUPS_PER_FILE",
     "MAX_CALL_DEPTH",
     "MAX_DOWNLOAD_BYTES",
     "MAX_MACRO_FILE_BYTES",
+    "MAX_PACK_ENTRIES",
+    "MAX_PACK_ENTRY_BYTES",
+    "MAX_PACK_TOTAL_BYTES",
+    "MAX_SCHEDULED_EVENTS",
+    "MAX_SHARE_DECOMPRESSED_BYTES",
+    "MAX_SHARE_ENCODED_CHARS",
     "MacroEditorService",
     "MacroMetaEntry",
     "MacroPlayerService",
     "MacroPlaylistPlayer",
     "MacroRecorderService",
+    "PACK_EXTENSION",
+    "PACK_FORMAT",
+    "PACK_FORMAT_VERSION",
     "PORTABLE_FLAG_NAME",
     "PT_BR",
+    "PackEntryInfo",
+    "PackManifest",
+    "PackSecurityError",
     "PixelWaitResult",
     "PlaybackState",
     "PlaylistState",
     "ProfileWatcherService",
     "ReadOnlyEventError",
     "ReleaseAsset",
+    "RestoreResult",
     "RuntimeMode",
+    "SHARE_PREFIX",
     "SLOT_LABELS",
     "ScheduledInput",
+    "ShareCodecError",
     "SleepTimerService",
     "SleepTriggerReason",
     "SlotRuntimeState",
@@ -339,25 +432,32 @@ __all__ = [
     "TargetLostReason",
     "TargetLostTracker",
     "TargetLostTransition",
+    "TemplateSpec",
     "TimelineItem",
     "UpdateCheckResult",
     "UpdateService",
     "UserInputGuard",
     "VALID_LANGUAGES",
     "build_schedule",
+    "build_template_document",
     "clear_default_macros_dir_cache",
     "color_distance_rgb",
     "compute_file_sha256",
+    "create_backup",
     "create_diagnostic_bundle",
     "create_library_category",
+    "decode_macro_share_code",
     "delete_library_macro",
     "detect_macro_cycles",
     "detect_runtime_mode",
     "display_name_from_path",
     "duplicate_library_macro",
+    "encode_macro_share_code",
     "ensure_macros_dir",
     "evaluate_target_lost_transition",
+    "export_pack",
     "get_app_base_dir",
+    "get_backups_dir",
     "get_catalog",
     "get_default_config_path",
     "get_default_library_meta_path",
@@ -369,11 +469,14 @@ __all__ = [
     "get_roaming_data_dir",
     "get_runtime_summary",
     "get_user_data_dir",
+    "inspect_pack",
     "is_newer_version",
     "is_self_contained_portable",
     "is_supported_macro_file",
+    "list_backups",
     "list_library_categories",
     "list_library_macros",
+    "list_templates",
     "load_config",
     "load_library_meta",
     "load_macro",
@@ -394,6 +497,8 @@ __all__ = [
     "rename_library_macro",
     "resolve_call_macro_path",
     "resolve_pixel_coords",
+    "restore_backup",
+    "restore_pack",
     "save_config",
     "save_library_meta",
     "save_macro",
@@ -402,6 +507,7 @@ __all__ = [
     "set_language",
     "setup_logging",
     "tr",
+    "validate_archive_member_path",
     "validate_dynamic_hotkey_binding",
     "validate_hotkey_binding",
     "validate_https_url",
