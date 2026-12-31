@@ -49,6 +49,7 @@ from macker.models import (
     HotkeyBinding,
     HotkeyConfig,
     HotkeyTriggerKind,
+    OverlayConfig,
     SleepTimerAction,
     SleepTimerConfig,
     SleepTimerMode,
@@ -60,9 +61,14 @@ from macker.models.config import (
     DEFAULT_DOUBLE_TAP_WINDOW_MS,
     DEFAULT_TARGET_LOST_TIMEOUT_S,
     VALID_ANTI_AFK_MODES,
+    VALID_OSD_ANCHORS,
+    VALID_PICKER_COLOR_FORMATS,
     VALID_SLEEP_TIMER_ACTIONS,
     VALID_SLEEP_TIMER_MODES,
     VALID_TARGET_LOST_ACTIONS,
+    OsdAnchor,
+    PickerColorFormat,
+    PickerLoupeZoom,
     TargetMode,
 )
 from macker.native.win32_startup import should_warn_portable_startup
@@ -392,6 +398,8 @@ class SettingsTab(QWidget):
     profile_delete_requested = Signal(str)
     profiles_changed = Signal()
     options_changed = Signal()
+    overlay_config_changed = Signal()
+    hud_unlock_toggled = Signal(bool)
     automation_settings_changed = Signal(bool, int, object, object)
     anti_afk_toggle_requested = Signal()
     sleep_timer_toggle_requested = Signal()
@@ -427,6 +435,12 @@ class SettingsTab(QWidget):
         self._sleep_timer_active: bool = False
         self._sleep_status_custom_text: str | None = None
         self._last_valid_sleep_clock: str = "02:00"
+        self._loading: bool = False
+        self._overlay_osd_x: int | None = None
+        self._overlay_osd_y: int | None = None
+        self._overlay_hud_x: int | None = None
+        self._overlay_hud_y: int | None = None
+        self._overlay_session_panel_collapsed: bool = True
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -541,6 +555,231 @@ class SettingsTab(QWidget):
             flags_host.addWidget(cb)
         look_layout.addWidget(flags_host)
         root.addWidget(look_card)
+
+        # --- 1b. Card Overlays & HUD (v3.8.0) ---
+        overlay_card = QFrame()
+        overlay_card.setObjectName("card")
+        overlay_layout = QVBoxLayout(overlay_card)
+        overlay_layout.setContentsMargins(14, 12, 14, 12)
+        overlay_layout.setSpacing(10)
+
+        self._overlay_title = QLabel(tr("overlay.card_title"))
+        self._overlay_title.setObjectName("sectionTitle")
+        overlay_layout.addWidget(self._overlay_title)
+
+        self._overlay_subtitle = QLabel(tr("overlay.card_subtitle"))
+        self._overlay_subtitle.setObjectName("mutedLabel")
+        self._overlay_subtitle.setWordWrap(True)
+        overlay_layout.addWidget(self._overlay_subtitle)
+
+        # 4.1 Keystroke & Mouse OSD
+        osd_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
+        self._cb_osd_enabled = QCheckBox(tr("overlay.osd_enabled"))
+        self._cb_osd_enabled.toggled.connect(self._on_overlay_control_changed)
+        self._cb_osd_show_mouse = QCheckBox(tr("overlay.osd_show_mouse"))
+        self._cb_osd_show_mouse.setChecked(True)
+        self._cb_osd_show_mouse.toggled.connect(self._on_overlay_control_changed)
+
+        osd_anchor_box = QWidget()
+        oa_lay = QHBoxLayout(osd_anchor_box)
+        oa_lay.setContentsMargins(0, 0, 0, 0)
+        oa_lay.setSpacing(6)
+        self._osd_anchor_lbl = QLabel(tr("overlay.osd_anchor"))
+        self._osd_anchor_lbl.setObjectName("mutedLabel")
+        self._osd_anchor_combo = StableComboBox()
+        self._populate_osd_anchor_combo("bottom_left")
+        self._osd_anchor_combo.currentIndexChanged.connect(
+            self._on_overlay_control_changed
+        )
+        oa_lay.addWidget(self._osd_anchor_lbl)
+        oa_lay.addWidget(self._osd_anchor_combo)
+
+        osd_opacity_box = QWidget()
+        oo_lay = QHBoxLayout(osd_opacity_box)
+        oo_lay.setContentsMargins(0, 0, 0, 0)
+        oo_lay.setSpacing(6)
+        self._osd_opacity_lbl = QLabel(tr("overlay.osd_opacity"))
+        self._osd_opacity_lbl.setObjectName("mutedLabel")
+        self._osd_opacity_spin = QSpinBox()
+        self._osd_opacity_spin.setRange(40, 100)
+        self._osd_opacity_spin.setValue(88)
+        self._osd_opacity_spin.setSuffix(" %")
+        self._osd_opacity_spin.setFixedWidth(74)
+        self._osd_opacity_spin.valueChanged.connect(self._on_overlay_control_changed)
+        oo_lay.addWidget(self._osd_opacity_lbl)
+        oo_lay.addWidget(self._osd_opacity_spin)
+
+        osd_fade_box = QWidget()
+        of_lay = QHBoxLayout(osd_fade_box)
+        of_lay.setContentsMargins(0, 0, 0, 0)
+        of_lay.setSpacing(6)
+        self._osd_fade_ms_lbl = QLabel(tr("overlay.osd_fade_ms"))
+        self._osd_fade_ms_lbl.setObjectName("mutedLabel")
+        self._osd_fade_ms_spin = QSpinBox()
+        self._osd_fade_ms_spin.setRange(300, 10000)
+        self._osd_fade_ms_spin.setSingleStep(100)
+        self._osd_fade_ms_spin.setValue(1500)
+        self._osd_fade_ms_spin.setSuffix(" ms")
+        self._osd_fade_ms_spin.setFixedWidth(92)
+        self._osd_fade_ms_spin.valueChanged.connect(self._on_overlay_control_changed)
+        of_lay.addWidget(self._osd_fade_ms_lbl)
+        of_lay.addWidget(self._osd_fade_ms_spin)
+
+        osd_max_box = QWidget()
+        om_lay = QHBoxLayout(osd_max_box)
+        om_lay.setContentsMargins(0, 0, 0, 0)
+        om_lay.setSpacing(6)
+        self._osd_max_items_lbl = QLabel(tr("overlay.osd_max_items"))
+        self._osd_max_items_lbl.setObjectName("mutedLabel")
+        self._osd_max_items_spin = QSpinBox()
+        self._osd_max_items_spin.setRange(1, 12)
+        self._osd_max_items_spin.setValue(5)
+        self._osd_max_items_spin.setFixedWidth(64)
+        self._osd_max_items_spin.valueChanged.connect(self._on_overlay_control_changed)
+        om_lay.addWidget(self._osd_max_items_lbl)
+        om_lay.addWidget(self._osd_max_items_spin)
+
+        osd_host.addWidget(self._cb_osd_enabled)
+        osd_host.addWidget(self._cb_osd_show_mouse)
+        osd_host.addWidget(osd_anchor_box)
+        osd_host.addWidget(osd_opacity_box)
+        osd_host.addWidget(osd_fade_box)
+        osd_host.addWidget(osd_max_box)
+        overlay_layout.addWidget(osd_host)
+
+        # 4.2 Click Points
+        cp_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
+        self._cb_click_points_enabled = QCheckBox(tr("overlay.click_points_enabled"))
+        self._cb_click_points_enabled.toggled.connect(self._on_overlay_control_changed)
+        self._cb_click_points_macro = QCheckBox(tr("overlay.click_points_macro"))
+        self._cb_click_points_macro.setChecked(True)
+        self._cb_click_points_macro.toggled.connect(self._on_overlay_control_changed)
+        self._cb_click_points_clicker = QCheckBox(tr("overlay.click_points_clicker"))
+        self._cb_click_points_clicker.setChecked(True)
+        self._cb_click_points_clicker.toggled.connect(self._on_overlay_control_changed)
+
+        cp_max_box = QWidget()
+        cm_lay = QHBoxLayout(cp_max_box)
+        cm_lay.setContentsMargins(0, 0, 0, 0)
+        cm_lay.setSpacing(6)
+        self._click_points_max_lbl = QLabel(tr("overlay.click_points_max_markers"))
+        self._click_points_max_lbl.setObjectName("mutedLabel")
+        self._click_points_max_spin = QSpinBox()
+        self._click_points_max_spin.setRange(10, 500)
+        self._click_points_max_spin.setSingleStep(10)
+        self._click_points_max_spin.setValue(120)
+        self._click_points_max_spin.setFixedWidth(74)
+        self._click_points_max_spin.valueChanged.connect(
+            self._on_overlay_control_changed
+        )
+        cm_lay.addWidget(self._click_points_max_lbl)
+        cm_lay.addWidget(self._click_points_max_spin)
+
+        cp_host.addWidget(self._cb_click_points_enabled)
+        cp_host.addWidget(self._cb_click_points_macro)
+        cp_host.addWidget(self._cb_click_points_clicker)
+        cp_host.addWidget(cp_max_box)
+        overlay_layout.addWidget(cp_host)
+
+        # 4.3 Picker Loupe & 4.4 Target Border
+        lp_host = FlowContainer(margin=0, h_spacing=12, v_spacing=6)
+        self._cb_picker_loupe_enabled = QCheckBox(tr("overlay.picker_loupe_enabled"))
+        self._cb_picker_loupe_enabled.setChecked(True)
+        self._cb_picker_loupe_enabled.toggled.connect(self._on_overlay_control_changed)
+
+        lp_zoom_box = QWidget()
+        lz_lay = QHBoxLayout(lp_zoom_box)
+        lz_lay.setContentsMargins(0, 0, 0, 0)
+        lz_lay.setSpacing(6)
+        self._picker_loupe_zoom_lbl = QLabel(tr("overlay.picker_loupe_zoom"))
+        self._picker_loupe_zoom_lbl.setObjectName("mutedLabel")
+        self._picker_loupe_zoom_combo = StableComboBox()
+        self._picker_loupe_zoom_combo.addItem("4x", 4)
+        self._picker_loupe_zoom_combo.addItem("8x", 8)
+        self._picker_loupe_zoom_combo.currentIndexChanged.connect(
+            self._on_overlay_control_changed
+        )
+        lz_lay.addWidget(self._picker_loupe_zoom_lbl)
+        lz_lay.addWidget(self._picker_loupe_zoom_combo)
+
+        lp_fmt_box = QWidget()
+        lf_lay = QHBoxLayout(lp_fmt_box)
+        lf_lay.setContentsMargins(0, 0, 0, 0)
+        lf_lay.setSpacing(6)
+        self._picker_color_format_lbl = QLabel(tr("overlay.picker_color_format"))
+        self._picker_color_format_lbl.setObjectName("mutedLabel")
+        self._picker_color_format_combo = StableComboBox()
+        self._picker_color_format_combo.addItem("HEX", "hex")
+        self._picker_color_format_combo.addItem("RGB", "rgb")
+        self._picker_color_format_combo.currentIndexChanged.connect(
+            self._on_overlay_control_changed
+        )
+        lf_lay.addWidget(self._picker_color_format_lbl)
+        lf_lay.addWidget(self._picker_color_format_combo)
+
+        self._cb_target_border_enabled = QCheckBox(tr("overlay.target_border_enabled"))
+        self._cb_target_border_enabled.toggled.connect(
+            self._on_overlay_control_changed
+        )
+
+        tb_thick_box = QWidget()
+        tt_lay = QHBoxLayout(tb_thick_box)
+        tt_lay.setContentsMargins(0, 0, 0, 0)
+        tt_lay.setSpacing(6)
+        self._target_border_thickness_lbl = QLabel(
+            tr("overlay.target_border_thickness")
+        )
+        self._target_border_thickness_lbl.setObjectName("mutedLabel")
+        self._target_border_thickness_spin = QSpinBox()
+        self._target_border_thickness_spin.setRange(1, 10)
+        self._target_border_thickness_spin.setValue(3)
+        self._target_border_thickness_spin.setSuffix(" px")
+        self._target_border_thickness_spin.setFixedWidth(70)
+        self._target_border_thickness_spin.valueChanged.connect(
+            self._on_overlay_control_changed
+        )
+        tt_lay.addWidget(self._target_border_thickness_lbl)
+        tt_lay.addWidget(self._target_border_thickness_spin)
+
+        lp_host.addWidget(self._cb_picker_loupe_enabled)
+        lp_host.addWidget(lp_zoom_box)
+        lp_host.addWidget(lp_fmt_box)
+        lp_host.addWidget(self._cb_target_border_enabled)
+        lp_host.addWidget(tb_thick_box)
+        overlay_layout.addWidget(lp_host)
+
+        # 4.5 Modular HUD & 4.6 Dry-Run
+        hud_dr_host = FlowContainer(margin=0, h_spacing=14, v_spacing=6)
+        self._cb_hud_unlocked = QCheckBox(tr("overlay.hud_unlocked"))
+        self._cb_hud_unlocked.toggled.connect(self._on_hud_unlocked_toggled)
+        self._cb_hud_show_progress = QCheckBox(tr("overlay.hud_show_progress"))
+        self._cb_hud_show_progress.setChecked(True)
+        self._cb_hud_show_progress.toggled.connect(self._on_overlay_control_changed)
+        self._cb_hud_show_eta = QCheckBox(tr("overlay.hud_show_eta"))
+        self._cb_hud_show_eta.setChecked(True)
+        self._cb_hud_show_eta.toggled.connect(self._on_overlay_control_changed)
+        self._cb_hud_show_cps = QCheckBox(tr("overlay.hud_show_cps"))
+        self._cb_hud_show_cps.setChecked(True)
+        self._cb_hud_show_cps.toggled.connect(self._on_overlay_control_changed)
+        self._cb_dry_run_trail = QCheckBox(tr("overlay.dry_run_trail"))
+        self._cb_dry_run_trail.setChecked(True)
+        self._cb_dry_run_trail.toggled.connect(self._on_overlay_control_changed)
+        self._cb_dry_run_ripples = QCheckBox(tr("overlay.dry_run_ripples"))
+        self._cb_dry_run_ripples.setChecked(True)
+        self._cb_dry_run_ripples.toggled.connect(self._on_overlay_control_changed)
+
+        for cb in (
+            self._cb_hud_unlocked,
+            self._cb_hud_show_progress,
+            self._cb_hud_show_eta,
+            self._cb_hud_show_cps,
+            self._cb_dry_run_trail,
+            self._cb_dry_run_ripples,
+        ):
+            hud_dr_host.addWidget(cb)
+        overlay_layout.addWidget(hud_dr_host)
+
+        root.addWidget(overlay_card)
 
         # --- 2. Card Atalhos Globais ---
         hk_card = QFrame()
@@ -1249,76 +1488,256 @@ class SettingsTab(QWidget):
         self._theme_combo.blockSignals(False)
 
     def load_from_config(self, config: AppConfig) -> None:
-        self._hotkeys = HotkeyConfig.from_dict(config.hotkeys.to_dict())
-        for fname, btn, _ in self._rows:
-            binding = getattr(self._hotkeys, fname)
-            btn.set_binding(binding)
-            self._sync_hk_opts_from_binding(fname, binding)
+        self._loading = True
+        try:
+            self._hotkeys = HotkeyConfig.from_dict(config.hotkeys.to_dict())
+            for fname, btn, _ in self._rows:
+                binding = getattr(self._hotkeys, fname)
+                btn.set_binding(binding)
+                self._sync_hk_opts_from_binding(fname, binding)
 
+            widgets = (
+                self._theme_combo,
+                self._language_combo,
+                self._pip_opacity_slider,
+                self._cb_pip_fade,
+                self._cb_pip_focus,
+                self._cb_beep,
+                self._cb_hud,
+                self._cb_tray,
+                self._countdown_combo,
+                self._cb_ignore_self,
+                self._cb_stop_on_user_input,
+                self._user_input_action_combo,
+                self._user_move_threshold_spin,
+                self._cb_check_updates,
+            )
+            for w in widgets:
+                w.blockSignals(True)
+
+            self.reload_themes(config.theme)
+            t_idx = self._theme_combo.findData(config.theme)
+            if t_idx >= 0:
+                self._theme_combo.setCurrentIndex(t_idx)
+            l_idx = self._language_combo.findData(normalize_language(config.language))
+            if l_idx >= 0:
+                self._language_combo.setCurrentIndex(l_idx)
+            self._pip_opacity_slider.setValue(config.pip_opacity)
+            self._pip_opacity_lbl.setText(f"{config.pip_opacity}%")
+            self._cb_pip_fade.setChecked(config.pip_auto_fade)
+            self._cb_pip_focus.setChecked(config.pip_focus_target_on_start)
+            self._cb_beep.setChecked(config.beep_feedback)
+            self._cb_hud.setChecked(config.show_hud)
+            self._cb_tray.setChecked(config.minimize_to_tray)
+
+            c_idx = self._countdown_combo.findData(config.countdown_s)
+            self._countdown_combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+            self._cb_ignore_self.setChecked(config.ignore_macker_window_on_record)
+            self._cb_stop_on_user_input.setChecked(config.stop_on_user_input)
+            ua_idx = self._user_input_action_combo.findData(config.user_input_action)
+            self._user_input_action_combo.setCurrentIndex(ua_idx if ua_idx >= 0 else 0)
+            self._user_move_threshold_spin.setValue(config.user_move_threshold_px)
+            self._user_input_action_combo.setEnabled(config.stop_on_user_input)
+            self._user_move_threshold_spin.setEnabled(config.stop_on_user_input)
+            self._cb_check_updates.setChecked(config.check_updates_on_startup)
+
+            for w in widgets:
+                w.blockSignals(False)
+            self.load_overlay_config(config.overlays)
+            self.set_target_lost_config(
+                config.target_window.on_target_lost_action,
+                config.target_window.target_lost_timeout_s,
+            )
+            self.set_automation_config(
+                config.auto_switch_profile_on_focus,
+                config.profile_switch_poll_ms,
+                config.anti_afk,
+                config.sleep_timer,
+            )
+            self.set_startup_config(
+                config.start_with_windows,
+                config.start_minimized,
+            )
+            self.set_dynamic_hotkeys(config.dynamic_hotkeys)
+            self._refresh_all_conflict_labels()
+            self.set_profiles(config.profiles, config.active_profile_id)
+        finally:
+            self._loading = False
+
+    def _populate_osd_anchor_combo(self, selected: str) -> None:
+        self._osd_anchor_combo.blockSignals(True)
+        self._osd_anchor_combo.clear()
+        self._osd_anchor_combo.addItem(tr("overlay.anchor_bottom_left"), "bottom_left")
+        self._osd_anchor_combo.addItem(tr("overlay.anchor_bottom_right"), "bottom_right")
+        self._osd_anchor_combo.addItem(tr("overlay.anchor_top_left"), "top_left")
+        self._osd_anchor_combo.addItem(tr("overlay.anchor_top_right"), "top_right")
+        self._osd_anchor_combo.addItem(tr("overlay.anchor_custom"), "custom")
+        idx = self._osd_anchor_combo.findData(selected)
+        self._osd_anchor_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._osd_anchor_combo.blockSignals(False)
+
+    def _sync_overlay_enabled_states(self) -> None:
+        editable = not self._busy
+        osd_on = self._cb_osd_enabled.isChecked()
+        self._cb_osd_enabled.setEnabled(editable)
+        self._cb_osd_show_mouse.setEnabled(editable and osd_on)
+        self._osd_anchor_combo.setEnabled(editable and osd_on)
+        self._osd_opacity_spin.setEnabled(editable and osd_on)
+        self._osd_fade_ms_spin.setEnabled(editable and osd_on)
+        self._osd_max_items_spin.setEnabled(editable and osd_on)
+
+        cp_on = self._cb_click_points_enabled.isChecked()
+        self._cb_click_points_enabled.setEnabled(editable)
+        self._cb_click_points_macro.setEnabled(editable and cp_on)
+        self._cb_click_points_clicker.setEnabled(editable and cp_on)
+        self._click_points_max_spin.setEnabled(editable and cp_on)
+
+        loupe_on = self._cb_picker_loupe_enabled.isChecked()
+        self._cb_picker_loupe_enabled.setEnabled(editable)
+        self._picker_loupe_zoom_combo.setEnabled(editable and loupe_on)
+        self._picker_color_format_combo.setEnabled(editable and loupe_on)
+
+        border_on = self._cb_target_border_enabled.isChecked()
+        self._cb_target_border_enabled.setEnabled(editable)
+        self._target_border_thickness_spin.setEnabled(editable and border_on)
+
+        self._cb_hud_unlocked.setEnabled(editable)
+        self._cb_hud_show_progress.setEnabled(editable)
+        self._cb_hud_show_eta.setEnabled(editable)
+        self._cb_hud_show_cps.setEnabled(editable)
+        self._cb_dry_run_trail.setEnabled(editable)
+        self._cb_dry_run_ripples.setEnabled(editable)
+
+    def _on_overlay_control_changed(self) -> None:
+        self._sync_overlay_enabled_states()
+        if not self._loading:
+            self.overlay_config_changed.emit()
+
+    def _on_hud_unlocked_toggled(self, checked: bool) -> None:
+        if not self._loading:
+            self.hud_unlock_toggled.emit(bool(checked))
+            self.overlay_config_changed.emit()
+
+    def load_overlay_config(self, cfg: OverlayConfig) -> None:
+        prev_loading = self._loading
+        self._loading = True
         widgets = (
-            self._theme_combo,
-            self._language_combo,
-            self._pip_opacity_slider,
-            self._cb_pip_fade,
-            self._cb_pip_focus,
-            self._cb_beep,
-            self._cb_hud,
-            self._cb_tray,
-            self._countdown_combo,
-            self._cb_ignore_self,
-            self._cb_stop_on_user_input,
-            self._user_input_action_combo,
-            self._user_move_threshold_spin,
-            self._cb_check_updates,
+            self._cb_osd_enabled,
+            self._cb_osd_show_mouse,
+            self._osd_anchor_combo,
+            self._osd_opacity_spin,
+            self._osd_fade_ms_spin,
+            self._osd_max_items_spin,
+            self._cb_click_points_enabled,
+            self._cb_click_points_macro,
+            self._cb_click_points_clicker,
+            self._click_points_max_spin,
+            self._cb_picker_loupe_enabled,
+            self._picker_loupe_zoom_combo,
+            self._picker_color_format_combo,
+            self._cb_target_border_enabled,
+            self._target_border_thickness_spin,
+            self._cb_hud_unlocked,
+            self._cb_hud_show_progress,
+            self._cb_hud_show_eta,
+            self._cb_hud_show_cps,
+            self._cb_dry_run_trail,
+            self._cb_dry_run_ripples,
         )
-        for w in widgets:
-            w.blockSignals(True)
+        try:
+            for w in widgets:
+                w.blockSignals(True)
 
-        self.reload_themes(config.theme)
-        t_idx = self._theme_combo.findData(config.theme)
-        if t_idx >= 0:
-            self._theme_combo.setCurrentIndex(t_idx)
-        l_idx = self._language_combo.findData(normalize_language(config.language))
-        if l_idx >= 0:
-            self._language_combo.setCurrentIndex(l_idx)
-        self._pip_opacity_slider.setValue(config.pip_opacity)
-        self._pip_opacity_lbl.setText(f"{config.pip_opacity}%")
-        self._cb_pip_fade.setChecked(config.pip_auto_fade)
-        self._cb_pip_focus.setChecked(config.pip_focus_target_on_start)
-        self._cb_beep.setChecked(config.beep_feedback)
-        self._cb_hud.setChecked(config.show_hud)
-        self._cb_tray.setChecked(config.minimize_to_tray)
+            self._overlay_osd_x = cfg.keystroke_osd_x
+            self._overlay_osd_y = cfg.keystroke_osd_y
+            self._overlay_hud_x = cfg.hud_x
+            self._overlay_hud_y = cfg.hud_y
+            self._overlay_session_panel_collapsed = bool(cfg.session_panel_collapsed)
 
-        c_idx = self._countdown_combo.findData(config.countdown_s)
-        self._countdown_combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
-        self._cb_ignore_self.setChecked(config.ignore_macker_window_on_record)
-        self._cb_stop_on_user_input.setChecked(config.stop_on_user_input)
-        ua_idx = self._user_input_action_combo.findData(config.user_input_action)
-        self._user_input_action_combo.setCurrentIndex(ua_idx if ua_idx >= 0 else 0)
-        self._user_move_threshold_spin.setValue(config.user_move_threshold_px)
-        self._user_input_action_combo.setEnabled(config.stop_on_user_input)
-        self._user_move_threshold_spin.setEnabled(config.stop_on_user_input)
-        self._cb_check_updates.setChecked(config.check_updates_on_startup)
+            self._cb_osd_enabled.setChecked(bool(cfg.keystroke_osd_enabled))
+            self._cb_osd_show_mouse.setChecked(bool(cfg.keystroke_osd_show_mouse))
+            a_idx = self._osd_anchor_combo.findData(cfg.keystroke_osd_anchor)
+            self._osd_anchor_combo.setCurrentIndex(a_idx if a_idx >= 0 else 0)
+            self._osd_opacity_spin.setValue(int(cfg.keystroke_osd_opacity))
+            self._osd_fade_ms_spin.setValue(int(cfg.keystroke_osd_fade_ms))
+            self._osd_max_items_spin.setValue(int(cfg.keystroke_osd_max_items))
 
-        for w in widgets:
-            w.blockSignals(False)
-        self.set_target_lost_config(
-            config.target_window.on_target_lost_action,
-            config.target_window.target_lost_timeout_s,
+            self._cb_click_points_enabled.setChecked(
+                bool(cfg.click_points_overlay_enabled)
+            )
+            self._cb_click_points_macro.setChecked(bool(cfg.click_points_show_macro))
+            self._cb_click_points_clicker.setChecked(
+                bool(cfg.click_points_show_autoclicker)
+            )
+            self._click_points_max_spin.setValue(int(cfg.click_points_max_macro_markers))
+
+            self._cb_picker_loupe_enabled.setChecked(bool(cfg.picker_loupe_enabled))
+            z_idx = self._picker_loupe_zoom_combo.findData(int(cfg.picker_loupe_zoom))
+            self._picker_loupe_zoom_combo.setCurrentIndex(z_idx if z_idx >= 0 else 0)
+            f_idx = self._picker_color_format_combo.findData(cfg.picker_color_format)
+            self._picker_color_format_combo.setCurrentIndex(f_idx if f_idx >= 0 else 0)
+
+            self._cb_target_border_enabled.setChecked(bool(cfg.target_border_enabled))
+            self._target_border_thickness_spin.setValue(
+                int(cfg.target_border_thickness_px)
+            )
+
+            self._cb_hud_unlocked.setChecked(bool(cfg.hud_unlocked))
+            self._cb_hud_show_progress.setChecked(bool(cfg.hud_show_progress))
+            self._cb_hud_show_eta.setChecked(bool(cfg.hud_show_eta))
+            self._cb_hud_show_cps.setChecked(bool(cfg.hud_show_cps))
+            self._cb_dry_run_trail.setChecked(bool(cfg.dry_run_show_trail))
+            self._cb_dry_run_ripples.setChecked(bool(cfg.dry_run_show_ripples))
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+            self._sync_overlay_enabled_states()
+            self._loading = prev_loading
+
+    def collect_overlay_config(self) -> OverlayConfig:
+        raw_anchor = str(self._osd_anchor_combo.currentData() or "bottom_left")
+        anchor: OsdAnchor = (
+            raw_anchor if raw_anchor in VALID_OSD_ANCHORS else "bottom_left"  # type: ignore[assignment]
         )
-        self.set_automation_config(
-            config.auto_switch_profile_on_focus,
-            config.profile_switch_poll_ms,
-            config.anti_afk,
-            config.sleep_timer,
+        raw_zoom = self._picker_loupe_zoom_combo.currentData()
+        zoom: PickerLoupeZoom = 8 if int(raw_zoom or 4) == 8 else 4
+        raw_fmt = str(self._picker_color_format_combo.currentData() or "hex")
+        color_fmt: PickerColorFormat = (
+            raw_fmt if raw_fmt in VALID_PICKER_COLOR_FORMATS else "hex"  # type: ignore[assignment]
         )
-        self.set_startup_config(
-            config.start_with_windows,
-            config.start_minimized,
+        return OverlayConfig(
+            keystroke_osd_enabled=self._cb_osd_enabled.isChecked(),
+            keystroke_osd_show_mouse=self._cb_osd_show_mouse.isChecked(),
+            keystroke_osd_anchor=anchor,
+            keystroke_osd_x=self._overlay_osd_x,
+            keystroke_osd_y=self._overlay_osd_y,
+            keystroke_osd_opacity=int(self._osd_opacity_spin.value()),
+            keystroke_osd_fade_ms=int(self._osd_fade_ms_spin.value()),
+            keystroke_osd_max_items=int(self._osd_max_items_spin.value()),
+            click_points_overlay_enabled=self._cb_click_points_enabled.isChecked(),
+            click_points_show_macro=self._cb_click_points_macro.isChecked(),
+            click_points_show_autoclicker=self._cb_click_points_clicker.isChecked(),
+            click_points_max_macro_markers=int(self._click_points_max_spin.value()),
+            picker_loupe_enabled=self._cb_picker_loupe_enabled.isChecked(),
+            picker_loupe_zoom=zoom,
+            picker_color_format=color_fmt,
+            target_border_enabled=self._cb_target_border_enabled.isChecked(),
+            target_border_thickness_px=int(self._target_border_thickness_spin.value()),
+            hud_unlocked=self._cb_hud_unlocked.isChecked(),
+            hud_x=self._overlay_hud_x,
+            hud_y=self._overlay_hud_y,
+            hud_show_progress=self._cb_hud_show_progress.isChecked(),
+            hud_show_eta=self._cb_hud_show_eta.isChecked(),
+            hud_show_cps=self._cb_hud_show_cps.isChecked(),
+            dry_run_show_trail=self._cb_dry_run_trail.isChecked(),
+            dry_run_show_ripples=self._cb_dry_run_ripples.isChecked(),
+            session_panel_collapsed=self._overlay_session_panel_collapsed,
         )
-        self.set_dynamic_hotkeys(config.dynamic_hotkeys)
-        self._refresh_all_conflict_labels()
-        self.set_profiles(config.profiles, config.active_profile_id)
+
+    def set_hud_unlocked_ui(self, unlocked: bool) -> None:
+        self._cb_hud_unlocked.blockSignals(True)
+        self._cb_hud_unlocked.setChecked(bool(unlocked))
+        self._cb_hud_unlocked.blockSignals(False)
 
     def _current_profile_id(self) -> str:
         return str(self._profile_combo.currentData() or DEFAULT_PROFILE_ID)
@@ -2114,6 +2533,35 @@ class SettingsTab(QWidget):
         self._cb_hud.setToolTip(tr("settings.hud_tooltip"))
         self._cb_tray.setText(tr("settings.tray"))
         self._cb_tray.setToolTip(tr("settings.tray_tooltip"))
+
+        self._overlay_title.setText(tr("overlay.card_title"))
+        self._overlay_subtitle.setText(tr("overlay.card_subtitle"))
+        self._cb_osd_enabled.setText(tr("overlay.osd_enabled"))
+        self._cb_osd_show_mouse.setText(tr("overlay.osd_show_mouse"))
+        self._osd_anchor_lbl.setText(tr("overlay.osd_anchor"))
+        cur_anchor = str(self._osd_anchor_combo.currentData() or "bottom_left")
+        self._populate_osd_anchor_combo(cur_anchor)
+        self._osd_opacity_lbl.setText(tr("overlay.osd_opacity"))
+        self._osd_fade_ms_lbl.setText(tr("overlay.osd_fade_ms"))
+        self._osd_max_items_lbl.setText(tr("overlay.osd_max_items"))
+        self._cb_click_points_enabled.setText(tr("overlay.click_points_enabled"))
+        self._cb_click_points_macro.setText(tr("overlay.click_points_macro"))
+        self._cb_click_points_clicker.setText(tr("overlay.click_points_clicker"))
+        self._click_points_max_lbl.setText(tr("overlay.click_points_max_markers"))
+        self._cb_picker_loupe_enabled.setText(tr("overlay.picker_loupe_enabled"))
+        self._picker_loupe_zoom_lbl.setText(tr("overlay.picker_loupe_zoom"))
+        self._picker_color_format_lbl.setText(tr("overlay.picker_color_format"))
+        self._cb_target_border_enabled.setText(tr("overlay.target_border_enabled"))
+        self._target_border_thickness_lbl.setText(
+            tr("overlay.target_border_thickness")
+        )
+        self._cb_hud_unlocked.setText(tr("overlay.hud_unlocked"))
+        self._cb_hud_show_progress.setText(tr("overlay.hud_show_progress"))
+        self._cb_hud_show_eta.setText(tr("overlay.hud_show_eta"))
+        self._cb_hud_show_cps.setText(tr("overlay.hud_show_cps"))
+        self._cb_dry_run_trail.setText(tr("overlay.dry_run_trail"))
+        self._cb_dry_run_ripples.setText(tr("overlay.dry_run_ripples"))
+
         self._clear_all_btn.setText(tr("settings.clear_all"))
         self._cb_ignore_self.setText(tr("settings.ignore_self"))
         self._cb_stop_on_user_input.setText(tr("settings.stop_on_user_input"))
@@ -2257,6 +2705,7 @@ class SettingsTab(QWidget):
             not self._busy and tl_action == "pause"
         )
         self._reinstall_hooks_btn.setEnabled(not self._busy)
+        self._sync_overlay_enabled_states()
         self._sync_automation_enabled_states()
         self._sync_profile_action_buttons(self._current_profile_id())
 

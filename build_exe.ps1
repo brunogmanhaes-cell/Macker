@@ -269,6 +269,8 @@ function Assert-NoPersonalMacrosInStage {
                 $n.EndsWith(".mackerpack.zip") -or
                 $n -eq "config.json" -or
                 $n -eq "library_meta.json" -or
+                $n -eq "stats.json" -or
+                $n.EndsWith(".corrupt.bak") -or
                 $n.EndsWith(".log") -or
                 $n -eq ".macker_initialized" -or
                 ($full -match '[\\/]backups([\\/]|$)')

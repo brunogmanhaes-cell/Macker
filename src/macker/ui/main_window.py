@@ -6,9 +6,10 @@ import logging
 import os
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PySide6.QtCore import (
     QFileSystemWatcher,
@@ -61,6 +62,7 @@ from macker.core import (
     AntiAfkService,
     AutoClickerService,
     ClickerState,
+    DryRunInputBackend,
     GlobalHotkeyManager,
     KeyHolderService,
     KeyHolderState,
@@ -74,6 +76,7 @@ from macker.core import (
     SleepTimerService,
     UpdateCheckResult,
     UpdateService,
+    UsageStatsService,
     UserInputGuard,
     create_diagnostic_bundle,
     create_library_category,
@@ -149,14 +152,19 @@ from macker.native import (
     panic_unstick_all,
     restart_as_admin,
 )
+from macker.native.win32_hooks import RawKeyboardEvent, RawMouseEvent
+from macker.native.win32_types import get_key_name, is_modifier_vk
 from macker.ui.autoclicker_tab import AutoClickerTab
+from macker.ui.click_points_overlay import ClickPointsOverlay
 from macker.ui.command_palette import (
     CommandItem,
     CommandPaletteDialog,
     CommandRegistry,
 )
+from macker.ui.dry_run_overlay import DryRunOverlay
 from macker.ui.flow_layout import FlowContainer
 from macker.ui.keyholder_tab import KeyHolderTab
+from macker.ui.keystroke_osd import KeystrokeOsdOverlay
 from macker.ui.live_hud import LiveHudOverlay
 from macker.ui.macro_tab import MacroTab
 from macker.ui.mini_pip_window import MiniPipWindow
@@ -164,6 +172,7 @@ from macker.ui.onboarding_dialog import OnboardingDialog
 from macker.ui.position_picker_overlay import PositionPickerOverlay
 from macker.ui.settings_tab import ProfileEditDialog, SettingsTab
 from macker.ui.stable_combo import StableComboBox
+from macker.ui.target_border_overlay import TargetBorderOverlay
 from macker.ui.update_dialog import UpdateDialog
 from macker.ui.theme import (
     ThemeName,
@@ -217,6 +226,10 @@ class _SignalBridge(QObject):
     anti_afk_state_changed = Signal(str)
     sleep_timer_triggered = Signal(str)
     ipc_request_queued = Signal(object)
+    osd_key_event = Signal(object)
+    osd_mouse_event = Signal(object)
+    dry_run_player_state_changed = Signal(str)
+    dry_run_clicker_state_changed = Signal(str)
 
 
 class MainWindow(QMainWindow):
@@ -261,8 +274,24 @@ class MainWindow(QMainWindow):
         self._current_macro_path: Path | None = None
         self._macros_dir: Path | None = None
         self._library_meta = load_library_meta()
+        self._usage_stats = UsageStatsService()
         self._pending_library_watcher_refresh = False
         self._force_quit = False
+        self._last_playback_progress_ms: int | None = None
+        self._player_run_start_mono: float | None = None
+        self._player_run_clicks_per_cycle = 0
+        self._player_run_keys_per_cycle = 0
+        self._player_run_cycles_seen = 0
+        self._clicker_run_start_mono: float | None = None
+        self._clicker_run_is_keyboard = False
+        self._last_clicker_clicks_recorded = 0
+        self._pixel_pick_callbacks: (
+            tuple[Callable[[int, int, int, int, int], None], Callable[[], None]] | None
+        ) = None
+        self._osd_listeners_attached = False
+        self._osd_active_modifiers: dict[int, str] = {}
+        self._dry_run_kind: Literal["none", "macro", "autoclicker"] = "none"
+        self._tray_menu: QMenu | None = None
 
         self._countdown_kind: str | None = None
         self._countdown_left = 0
@@ -351,6 +380,18 @@ class MainWindow(QMainWindow):
             on_target_lost=self._bridge.target_lost_occurred.emit,
             client_origin_fn=self._client_origin_fn,
         )
+        # Dry-Run: backend isolado com 0 chamadas a SendInput / Win32InputSimulator
+        self._dry_run_backend = DryRunInputBackend()
+        self._dry_run_player = MacroPlayerService(
+            input_backend=self._dry_run_backend,
+            on_state_changed=self._bridge.dry_run_player_state_changed.emit,
+            on_progress_ms=self._bridge.playback_progress_ms.emit,
+            macros_dir=self._macros_dir,
+        )
+        self._dry_run_clicker = AutoClickerService(
+            input_backend=self._dry_run_backend,
+            on_state_changed=self._bridge.dry_run_clicker_state_changed.emit,
+        )
         self._profile_watcher = ProfileWatcherService(
             profiles_provider=lambda: list(self._config.profiles),
             active_profile_provider=lambda: self._config.active_profile_id,
@@ -434,12 +475,21 @@ class MainWindow(QMainWindow):
         self._sleep_ui_timer.setInterval(1000)
         self._sleep_ui_timer.timeout.connect(self._refresh_sleep_timer_ui)
 
+        self._dry_run_poll_timer = QTimer(self)
+        self._dry_run_poll_timer.setInterval(33)
+        self._dry_run_poll_timer.timeout.connect(self._on_dry_run_poll_tick)
+
         # Overlays e PiP contextual
         self._hud = LiveHudOverlay(theme=self._theme)
         self._pip = MiniPipWindow(theme=self._theme)
         self._picker_overlay = PositionPickerOverlay()
         self._picker_overlay.position_picked.connect(self._on_position_picked)
+        self._picker_overlay.color_picked.connect(self._on_pixel_color_picked)
         self._picker_overlay.cancelled.connect(self._on_position_pick_cancelled)
+        self._keystroke_osd = KeystrokeOsdOverlay(theme=self._theme)
+        self._click_points_overlay = ClickPointsOverlay(theme=self._theme)
+        self._target_border_overlay = TargetBorderOverlay(theme=self._theme)
+        self._dry_run_overlay = DryRunOverlay(theme=self._theme)
 
         self._build_ui()
         self._register_command_palette_providers()
@@ -488,6 +538,8 @@ class MainWindow(QMainWindow):
         self._macro_tab.set_current_macro_path(self._current_macro_path)
         self._settings_tab.set_anti_afk_running(self._anti_afk.is_running)
         self._refresh_sleep_timer_ui()
+        self._apply_overlay_config()
+        self._refresh_usage_stats_ui()
 
         if self._enable_hooks and self._config.auto_switch_profile_on_focus:
             self._profile_watcher.start()
@@ -529,6 +581,13 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             _logger.debug("Falha ao ajustar suppress_physical_mouse_move: %s", exc)
 
+    def _is_dry_run_active(self) -> bool:
+        return (
+            self._dry_run_kind != "none"
+            or self._dry_run_player.is_playing
+            or self._dry_run_clicker.is_running
+        )
+
     def _is_any_operation_active(self) -> bool:
         return (
             self._recorder.is_recording
@@ -536,6 +595,7 @@ class MainWindow(QMainWindow):
             or self._playlist_player.is_running
             or self._autoclicker.is_running
             or self._keyholder.is_running
+            or self._is_dry_run_active()
             or self._countdown_kind is not None
             or self._picker_overlay.isVisible()
         )
@@ -564,20 +624,29 @@ class MainWindow(QMainWindow):
         )
         clicker_busy = self._autoclicker.is_running
         keyholder_busy = self._keyholder.is_running
+        dry_run_busy = self._is_dry_run_active()
         picker_busy = self._picker_overlay.isVisible()
-        any_busy = macro_busy or clicker_busy or picker_busy or keyholder_busy
+        any_busy = (
+            macro_busy
+            or clicker_busy
+            or picker_busy
+            or keyholder_busy
+            or dry_run_busy
+        )
 
         self._macro_tab.set_runtime_state(
             recording=self._recorder.is_recording,
             playback_state=self._player.state,
             countdown_kind=self._countdown_kind,
             countdown_left=self._countdown_left,
-            external_busy=(clicker_busy or picker_busy),
+            external_busy=(clicker_busy or picker_busy or dry_run_busy),
         )
         self._clicker_tab.set_runtime_state(
             self._autoclicker.state,
-            other_busy=(macro_busy or picker_busy),
+            other_busy=(macro_busy or picker_busy or dry_run_busy),
         )
+        self._macro_tab.set_dry_run_active(self._dry_run_kind == "macro")
+        self._clicker_tab.set_dry_run_active(self._dry_run_kind == "autoclicker")
         self._keyholder_tab.set_operations_busy(picker_busy)
         self._settings_tab.set_operations_busy(any_busy)
         if hasattr(self, "_profile_combo"):
@@ -591,6 +660,8 @@ class MainWindow(QMainWindow):
         if self._picker_overlay.isVisible():
             self._picker_overlay._finish_close()
             self._hotkeys.resume()
+        if self._is_dry_run_active():
+            self._stop_dry_run()
         if self._countdown_kind is not None:
             self._countdown_timer.stop()
             self._countdown_kind = None
@@ -880,7 +951,15 @@ class MainWindow(QMainWindow):
         self._bridge.anti_afk_state_changed.connect(self._on_anti_afk_state_changed)
         self._bridge.sleep_timer_triggered.connect(self._on_sleep_timer_triggered)
         self._bridge.ipc_request_queued.connect(self._on_ipc_request_queued)
-        self._bridge.playback_progress_ms.connect(self._macro_tab.set_playhead_ms)
+        self._bridge.playback_progress_ms.connect(self._on_playback_progress_ms)
+        self._bridge.osd_key_event.connect(self._on_osd_key_event)
+        self._bridge.osd_mouse_event.connect(self._on_osd_mouse_event)
+        self._bridge.dry_run_player_state_changed.connect(
+            self._on_dry_run_player_state_changed
+        )
+        self._bridge.dry_run_clicker_state_changed.connect(
+            self._on_dry_run_clicker_state_changed
+        )
 
         # MacroTab
         self._macro_tab.record_requested.connect(self._toggle_recording)
@@ -888,6 +967,12 @@ class MainWindow(QMainWindow):
             lambda: self._toggle_recording(append=True)
         )
         self._macro_tab.play_requested.connect(self._toggle_playback)
+        self._macro_tab.dry_run_requested.connect(self._on_toggle_macro_dry_run)
+        self._macro_tab.session_panel_toggled.connect(self._on_session_panel_toggled)
+        self._macro_tab.recent_macro_clicked.connect(self._on_open_recent_macro)
+        self._macro_tab.reset_stats_requested.connect(self._on_reset_stats_requested)
+        self._macro_tab.macro_points_changed.connect(self._on_macro_points_changed)
+        self._macro_tab.set_pixel_picker_handler(self._request_pixel_pick_from_dialog)
         self._macro_tab.new_macro_requested.connect(self._on_new_macro)
         self._macro_tab.open_macro_requested.connect(self._on_open_macro)
         self._macro_tab.save_macro_requested.connect(self._on_save_macro)
@@ -923,6 +1008,10 @@ class MainWindow(QMainWindow):
 
         # AutoClickerTab
         self._clicker_tab.toggle_requested.connect(self._toggle_autoclicker)
+        self._clicker_tab.dry_run_requested.connect(self._on_toggle_clicker_dry_run)
+        self._clicker_tab.overlay_points_changed.connect(
+            self._on_autoclicker_overlay_points_changed
+        )
         self._clicker_tab.pick_location_requested.connect(self._start_pick_location)
         self._clicker_tab.config_changed.connect(self._on_clicker_config_changed)
         self._clicker_tab.presets_changed.connect(self._on_clicker_presets_changed)
@@ -963,6 +1052,11 @@ class MainWindow(QMainWindow):
         self._settings_tab.profile_rename_requested.connect(self._on_rename_profile)
         self._settings_tab.profile_delete_requested.connect(self._on_delete_profile)
         self._settings_tab.options_changed.connect(self._on_settings_options_changed)
+        self._settings_tab.overlay_config_changed.connect(
+            self._on_overlay_config_changed
+        )
+        self._settings_tab.hud_unlock_toggled.connect(self._on_hud_unlock_toggled)
+        self._hud.position_changed.connect(self._on_hud_position_changed)
         self._settings_tab.automation_settings_changed.connect(
             self._on_automation_settings_changed
         )
@@ -1218,6 +1312,10 @@ class MainWindow(QMainWindow):
         self._settings_tab.apply_theme(theme)
         self._pip.apply_theme(theme)
         self._hud.apply_theme(theme)
+        self._keystroke_osd.apply_theme(theme)
+        self._click_points_overlay.apply_theme(theme)
+        self._target_border_overlay.apply_theme(theme)
+        self._dry_run_overlay.apply_theme(theme)
 
     def _apply_loaded_config(self) -> None:
         self._macro_tab.set_capture_filters(self._config.capture_filters)
@@ -1257,6 +1355,8 @@ class MainWindow(QMainWindow):
         )
         self._sync_profile_combos()
         self._update_header_icons()
+        if hasattr(self, "_keystroke_osd"):
+            self._apply_overlay_config()
 
     def _on_cards_collapsed_changed(self, collapsed: bool) -> None:
         self._config.macro_cards_collapsed = bool(collapsed)
@@ -1616,6 +1716,8 @@ class MainWindow(QMainWindow):
         self._config.last_macro_path = str(self._current_macro_path)
         self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._usage_stats.record_recent_macro(target_path, name=doc.name, save=True)
+        self._refresh_usage_stats_ui()
         self._update_window_title()
         self._refresh_macro_library()
         self._schedule_config_save()
@@ -1843,6 +1945,7 @@ class MainWindow(QMainWindow):
                 target_window=self._config.target_window,
             )
             self._clicker_tab.set_target_window(self._config.target_window)
+            self._sync_target_border()
             self._schedule_config_save()
             self._sync_pip_view()
 
@@ -2000,6 +2103,7 @@ class MainWindow(QMainWindow):
                 self._pip.set_macro_telemetry(
                     f"Alvo: {target_lbl}  •  Ciclo {cyc}/{tot_txt}"
                 )
+                self._update_hud_player_telemetry(cyc, tot, tot_txt)
                 if self._config.show_hud and not self._pip_active:
                     self._hud.show_status(
                         tr("hud.playing", cycle=cyc, total=tot_txt),
@@ -2012,6 +2116,7 @@ class MainWindow(QMainWindow):
             clicks = self._autoclicker.clicks_performed
             self._clicker_tab.set_click_count(clicks)
             self._pip.set_clicker_clicks(clicks)
+            self._update_hud_clicker_telemetry(clicks)
             if self._autoclicker.state == "paused_focus":
                 self.statusBar().showMessage(
                     f"Pausado — aguardando foco em {target_lbl}"
@@ -2327,11 +2432,22 @@ class MainWindow(QMainWindow):
         state: PlaybackState = state_str  # type: ignore[assignment]
         self._sync_user_input_guard(state)
         self._sync_busy_states()
+        self._sync_target_border()
         if state == "running":
+            if self._player_run_start_mono is None:
+                doc = self._editor.document
+                self._player_run_start_mono = time.monotonic()
+                self._player_run_clicks_per_cycle = sum(
+                    1 for ev in doc.mouse_events if ev.event_type in ("down", "click")
+                )
+                self._player_run_keys_per_cycle = len(doc.keyboard_actions)
+                self._player_run_cycles_seen = 0
             play_feedback_tone("play_start", enabled=self._config.beep_feedback)
             self._set_status_pill("REPRODUZINDO", "playing")
             self.statusBar().showMessage("Reproduzindo macro...")
         elif state == "paused_focus":
+            self._usage_stats.record_focus_pause(save=False)
+            self._refresh_usage_stats_ui()
             play_feedback_tone("pause_focus", enabled=self._config.beep_feedback)
             self._set_status_pill("PAUSADO: FOCO", "paused_focus")
             self.statusBar().showMessage(
@@ -2344,6 +2460,8 @@ class MainWindow(QMainWindow):
                 "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho."
             )
         elif not self._recorder.is_recording and not self._autoclicker.is_running:
+            self._finalize_player_stats()
+            self._hud.clear_telemetry()
             play_feedback_tone("play_stop", enabled=self._config.beep_feedback)
             self._set_status_pill("PRONTO", "idle")
             self.statusBar().showMessage("Reprodução finalizada.", 4000)
@@ -2398,13 +2516,23 @@ class MainWindow(QMainWindow):
     def _on_autoclicker_state_changed(self, state_str: str) -> None:
         state: ClickerState = state_str  # type: ignore[assignment]
         self._sync_user_input_guard(state)
-        self._clicker_tab.set_click_count(self._autoclicker.clicks_performed)
+        clicks = self._autoclicker.clicks_performed
+        self._clicker_tab.set_click_count(clicks)
         self._sync_busy_states()
+        self._sync_target_border()
         if state == "running":
+            if self._clicker_run_start_mono is None:
+                self._clicker_run_start_mono = time.monotonic()
+                self._clicker_run_is_keyboard = (
+                    self._clicker_tab.get_config().target_kind == "keyboard"
+                )
+                self._last_clicker_clicks_recorded = 0
             play_feedback_tone("play_start", enabled=self._config.beep_feedback)
             self._set_status_pill("AUTO CLICKER", "running")
             self.statusBar().showMessage("Auto Clicker ativo.")
         elif state == "paused_focus":
+            self._usage_stats.record_focus_pause(save=False)
+            self._refresh_usage_stats_ui()
             play_feedback_tone("pause_focus", enabled=self._config.beep_feedback)
             self._set_status_pill("PAUSADO: FOCO", "paused_focus")
             self.statusBar().showMessage(
@@ -2417,6 +2545,8 @@ class MainWindow(QMainWindow):
                 "Pausado por entrada do usuário — clique em Retomar ou pressione o atalho."
             )
         elif not self._recorder.is_recording and not self._player.is_playing:
+            self._finalize_clicker_stats(clicks)
+            self._hud.clear_telemetry()
             play_feedback_tone("play_stop", enabled=self._config.beep_feedback)
             self._set_status_pill("PRONTO", "idle")
             self.statusBar().showMessage("Auto Clicker parado.", 4000)
@@ -2426,8 +2556,22 @@ class MainWindow(QMainWindow):
     def _start_pick_location(self) -> None:
         if self._is_any_operation_active():
             return
+        self._pixel_pick_callbacks = None
         self._hotkeys.pause()
-        self._picker_overlay.open_fullscreen()
+        self._picker_overlay.open_fullscreen(mode="position")
+        self._sync_busy_states()
+
+    def _request_pixel_pick_from_dialog(
+        self,
+        on_picked: Callable[[int, int, int, int, int], None],
+        on_cancel: Callable[[], None],
+    ) -> None:
+        if self._is_any_operation_active():
+            on_cancel()
+            return
+        self._pixel_pick_callbacks = (on_picked, on_cancel)
+        self._hotkeys.pause()
+        self._picker_overlay.open_fullscreen(mode="pixel")
         self._sync_busy_states()
 
     def _on_position_picked(self, x: int, y: int) -> None:
@@ -2437,9 +2581,26 @@ class MainWindow(QMainWindow):
         self._sync_busy_states()
         self.statusBar().showMessage(f"Coordenada capturada: X={x}, Y={y}.", 4000)
 
+    def _on_pixel_color_picked(
+        self, x: int, y: int, r: int, g: int, b: int
+    ) -> None:
+        self._hotkeys.resume()
+        callbacks = self._pixel_pick_callbacks
+        self._pixel_pick_callbacks = None
+        self._sync_busy_states()
+        if callbacks is not None:
+            callbacks[0](x, y, r, g, b)
+        self.statusBar().showMessage(
+            f"Pixel capturado: X={x}, Y={y} RGB({r}, {g}, {b}).", 4000
+        )
+
     def _on_position_pick_cancelled(self) -> None:
         self._hotkeys.resume()
+        callbacks = self._pixel_pick_callbacks
+        self._pixel_pick_callbacks = None
         self._sync_busy_states()
+        if callbacks is not None:
+            callbacks[1]()
         self.statusBar().showMessage("Captura cancelada.", 3000)
 
     # --- Kill-Switch ---
@@ -2509,6 +2670,8 @@ class MainWindow(QMainWindow):
         if self._picker_overlay.isVisible():
             self._picker_overlay._finish_close()
             self._hotkeys.resume()
+        if self._is_dry_run_active():
+            self._stop_dry_run()
         if self._countdown_kind is not None:
             self._cancel_countdown()
         if self._recorder.is_recording:
@@ -2934,6 +3097,10 @@ class MainWindow(QMainWindow):
         self._config.last_macro_path = str(self._current_macro_path)
         self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._usage_stats.record_recent_macro(
+            self._current_macro_path, name=doc.name, save=True
+        )
+        self._refresh_usage_stats_ui()
         self._update_window_title()
         self._refresh_macro_library()
         self._schedule_config_save()
@@ -3679,6 +3846,77 @@ class MainWindow(QMainWindow):
                 action=self._macro_tab_action(self._macro_tab.toggle_lock),
             ),
             CommandItem(
+                id="action.toggle_keystroke_osd",
+                title=tr("palette.cmd_toggle_keystroke_osd"),
+                category=act_lbl,
+                keywords=("osd", "keystroke", "teclas", "overlay", "mouse"),
+                icon_name="command",
+                enabled=True,
+                priority=4,
+                action=self._toggle_keystroke_osd_from_palette,
+            ),
+            CommandItem(
+                id="action.toggle_click_points",
+                title=tr("palette.cmd_toggle_click_points"),
+                category=act_lbl,
+                keywords=("points", "pontos", "jitter", "overlay", "fixo"),
+                icon_name="clicker",
+                enabled=True,
+                priority=4,
+                action=self._toggle_click_points_from_palette,
+            ),
+            CommandItem(
+                id="action.toggle_target_border",
+                title=tr("palette.cmd_toggle_target_border"),
+                category=act_lbl,
+                keywords=("border", "moldura", "target", "alvo", "overlay"),
+                icon_name="pin",
+                enabled=True,
+                priority=4,
+                action=self._toggle_target_border_from_palette,
+            ),
+            CommandItem(
+                id="action.toggle_hud_lock",
+                title=tr("palette.cmd_toggle_hud_lock"),
+                category=act_lbl,
+                keywords=("hud", "lock", "unlock", "travar", "destravar", "drag"),
+                icon_name="pin",
+                enabled=True,
+                priority=4,
+                action=self._toggle_hud_lock_from_palette,
+            ),
+            CommandItem(
+                id="action.start_dry_run",
+                title=tr("palette.cmd_start_dry_run"),
+                category=act_lbl,
+                keywords=("dry", "run", "dry-run", "ensaio", "simulacao", "preview"),
+                icon_name="play",
+                enabled=(not busy) and (not self._editor.document.is_empty)
+                or self._is_dry_run_active(),
+                priority=5,
+                action=self._on_toggle_macro_dry_run,
+            ),
+            CommandItem(
+                id="action.toggle_stats_panel",
+                title=tr("palette.cmd_toggle_stats_panel"),
+                category=act_lbl,
+                keywords=("stats", "estatisticas", "recentes", "sessao", "recents"),
+                icon_name="sidebar",
+                enabled=True,
+                priority=3,
+                action=self._macro_tab_action(self._macro_tab.toggle_session_panel),
+            ),
+            CommandItem(
+                id="action.reset_stats",
+                title=tr("palette.cmd_reset_stats"),
+                category=act_lbl,
+                keywords=("stats", "reset", "limpar", "estatisticas", "clear"),
+                icon_name="trash",
+                enabled=True,
+                priority=2,
+                action=self._on_reset_stats_requested,
+            ),
+            CommandItem(
                 id="nav.macro",
                 title=tr("palette.cmd_go_macro"),
                 category=nav_lbl,
@@ -4104,13 +4342,10 @@ class MainWindow(QMainWindow):
         self._pip_btn.setText(tr("header.pip"))
         self._pip_btn.setToolTip(tr("header.pip_tooltip"))
         if hasattr(self, "_tray") and self._tray is not None:
-            if hasattr(self, "_tray_show_action"):
+            if self._tray_menu is not None:
+                self._populate_tray_menu(self._tray_menu)
+            elif hasattr(self, "_tray_show_action"):
                 self._tray_show_action.setText(tr("tray.open"))
-                self._tray_pip_macro_action.setText(tr("tray.pip_macro"))
-                self._tray_pip_clicker_action.setText(tr("tray.pip_clicker"))
-                self._tray_pip_keyholder_action.setText(tr("tray.pip_keyholder"))
-                self._tray_stop_action.setText(tr("tray.stop_all"))
-                self._tray_quit_action.setText(tr("tray.quit"))
         self._macro_tab.retranslate_ui()
         self._clicker_tab.retranslate_ui()
         self._keyholder_tab.retranslate_ui()
@@ -4728,6 +4963,8 @@ class MainWindow(QMainWindow):
         self._config.last_macro_path = str(target)
         self._macro_tab.set_capture_filters(doc.capture_filters)
         self._macro_tab.load_document_into_ui(doc, dirty=False)
+        self._usage_stats.record_recent_macro(target, name=doc.name, save=True)
+        self._refresh_usage_stats_ui()
         self._update_window_title()
         self._refresh_macro_library()
         self._schedule_config_save()
@@ -4763,29 +5000,475 @@ class MainWindow(QMainWindow):
             self._recover_after_cancelled_restart()
             self.statusBar().showMessage("Elevação UAC cancelada.", 3000)
 
+    # --- Overlays, Dry-Run & Estatísticas Locais (v3.8.0) ---
+
+    def _on_playback_progress_ms(self, ms: object) -> None:
+        val = int(ms) if isinstance(ms, int) and not isinstance(ms, bool) else None
+        self._last_playback_progress_ms = val
+        self._macro_tab.set_playhead_ms(val)
+
+    def _apply_overlay_config(self) -> None:
+        ov = self._config.overlays
+        self._keystroke_osd.configure(
+            anchor=ov.keystroke_osd_anchor,
+            custom_x=ov.keystroke_osd_x,
+            custom_y=ov.keystroke_osd_y,
+            opacity=ov.keystroke_osd_opacity,
+            fade_ms=ov.keystroke_osd_fade_ms,
+            max_items=ov.keystroke_osd_max_items,
+            show_mouse=ov.keystroke_osd_show_mouse,
+        )
+        if not ov.keystroke_osd_enabled:
+            self._keystroke_osd.clear()
+            self._osd_active_modifiers.clear()
+        self._sync_osd_hook_listeners()
+
+        self._click_points_overlay.set_visible_layers(
+            ov.click_points_show_autoclicker,
+            ov.click_points_show_macro,
+        )
+        self._click_points_overlay.set_macro_points(
+            self._macro_tab.extract_click_points(
+                max_markers=ov.click_points_max_macro_markers
+            ),
+            max_markers=ov.click_points_max_macro_markers,
+        )
+        ac_enabled, ac_x, ac_y, ac_jitter = self._clicker_tab.get_overlay_point_state()
+        self._click_points_overlay.set_autoclicker_point(
+            ac_enabled, ac_x, ac_y, ac_jitter
+        )
+        self._click_points_overlay.set_overlay_enabled(
+            ov.click_points_overlay_enabled
+        )
+
+        self._picker_overlay.configure_loupe(
+            enabled=ov.picker_loupe_enabled,
+            zoom=ov.picker_loupe_zoom,
+            color_format=ov.picker_color_format,
+        )
+        self._target_border_overlay.set_thickness(ov.target_border_thickness_px)
+        self._sync_target_border()
+
+        self._hud.set_modules(
+            show_progress=ov.hud_show_progress,
+            show_eta=ov.hud_show_eta,
+            show_cps=ov.hud_show_cps,
+        )
+        self._hud.set_saved_position(ov.hud_x, ov.hud_y)
+        self._hud.set_unlocked(ov.hud_unlocked)
+        self._dry_run_overlay.configure(
+            show_trail=ov.dry_run_show_trail,
+            show_ripples=ov.dry_run_show_ripples,
+        )
+        self._macro_tab.set_session_panel_collapsed(ov.session_panel_collapsed)
+
+    def _on_overlay_config_changed(self) -> None:
+        self._config.overlays = self._settings_tab.collect_overlay_config()
+        self._apply_overlay_config()
+        self._schedule_config_save()
+
+    def _on_hud_unlock_toggled(self, unlocked: bool) -> None:
+        self._config.overlays.hud_unlocked = bool(unlocked)
+        self._hud.set_unlocked(bool(unlocked))
+        self._schedule_config_save()
+
+    def _on_hud_position_changed(self, x: int, y: int) -> None:
+        self._config.overlays.hud_x = int(x)
+        self._config.overlays.hud_y = int(y)
+        self._schedule_config_save()
+
+    def _on_macro_points_changed(self, points: object) -> None:
+        ov = self._config.overlays
+        if isinstance(points, list):
+            self._click_points_overlay.set_macro_points(
+                points, max_markers=ov.click_points_max_macro_markers
+            )
+
+    def _on_autoclicker_overlay_points_changed(
+        self, enabled: bool, x: int, y: int, jitter_px: int
+    ) -> None:
+        self._click_points_overlay.set_autoclicker_point(
+            bool(enabled), int(x), int(y), int(jitter_px)
+        )
+
+    def _sync_target_border(self) -> None:
+        ov = self._config.overlays
+        target = self._config.target_window
+        if (
+            not ov.target_border_enabled
+            or not target.is_window_targeted
+            or target.hwnd <= 0
+        ):
+            self._target_border_overlay.set_target_state(0, "hidden")
+            return
+        if self._player.is_playing:
+            state: Literal["hidden", "running", "paused"] = (
+                "paused"
+                if self._player.state in ("paused_focus", "paused_user")
+                else "running"
+            )
+        elif self._autoclicker.is_running:
+            state = (
+                "paused"
+                if self._autoclicker.state in ("paused_focus", "paused_user")
+                else "running"
+            )
+        elif self._is_dry_run_active():
+            state = "running"
+        else:
+            state = "hidden"
+        self._target_border_overlay.set_target_state(int(target.hwnd), state)
+
+    def _sync_osd_hook_listeners(self) -> None:
+        want = bool(self._config.overlays.keystroke_osd_enabled and self._enable_hooks)
+        if want and not self._osd_listeners_attached:
+            self._hook_manager.add_keyboard_listener(self._on_raw_osd_key_hook)
+            self._hook_manager.add_mouse_listener(self._on_raw_osd_mouse_hook)
+            self._osd_listeners_attached = True
+        elif not want and self._osd_listeners_attached:
+            self._hook_manager.remove_keyboard_listener(self._on_raw_osd_key_hook)
+            self._hook_manager.remove_mouse_listener(self._on_raw_osd_mouse_hook)
+            self._osd_listeners_attached = False
+        if self._enable_hooks:
+            self._hook_manager.set_mouse_requirement(
+                "keystroke_osd",
+                buttons=bool(
+                    want and self._config.overlays.keystroke_osd_show_mouse
+                ),
+                movement=False,
+                wheel=bool(
+                    want and self._config.overlays.keystroke_osd_show_mouse
+                ),
+            )
+
+    def _on_raw_osd_key_hook(self, ev: RawKeyboardEvent) -> None:
+        self._bridge.osd_key_event.emit(ev)
+
+    def _on_raw_osd_mouse_hook(self, ev: RawMouseEvent) -> None:
+        if ev.event_type in ("down", "wheel"):
+            self._bridge.osd_mouse_event.emit(ev)
+
+    def _on_osd_key_event(self, ev: object) -> None:
+        if not self._config.overlays.keystroke_osd_enabled:
+            return
+        if not isinstance(ev, RawKeyboardEvent):
+            return
+        vk = int(ev.vk_code)
+        mod_map = {
+            0x11: "Ctrl",
+            0xA2: "Ctrl",
+            0xA3: "Ctrl",
+            0x10: "Shift",
+            0xA0: "Shift",
+            0xA1: "Shift",
+            0x12: "Alt",
+            0xA4: "Alt",
+            0xA5: "Alt",
+            0x5B: "Win",
+            0x5C: "Win",
+        }
+        if not ev.is_down:
+            self._osd_active_modifiers.pop(vk, None)
+            return
+        if is_modifier_vk(vk):
+            label = mod_map.get(vk) or get_key_name(vk, extended=ev.extended)
+            self._osd_active_modifiers[vk] = label
+            self._keystroke_osd.push_key(label, is_modifier=True)
+            return
+        label = get_key_name(vk, extended=ev.extended)
+        mods: list[str] = []
+        for mod_name in self._osd_active_modifiers.values():
+            if mod_name not in mods:
+                mods.append(mod_name)
+        self._keystroke_osd.push_key(label, is_modifier=False, modifiers=mods)
+
+    def _on_osd_mouse_event(self, ev: object) -> None:
+        if not self._config.overlays.keystroke_osd_enabled:
+            return
+        if not self._config.overlays.keystroke_osd_show_mouse:
+            return
+        if not isinstance(ev, RawMouseEvent):
+            return
+        if ev.event_type == "wheel":
+            self._keystroke_osd.push_mouse("", wheel_delta=int(ev.wheel_delta))
+        elif ev.event_type == "down" and ev.button:
+            self._keystroke_osd.push_mouse(ev.button)
+
+    def _update_hud_player_telemetry(
+        self, cyc: int, tot: int, tot_txt: str
+    ) -> None:
+        doc_dur = max(0, int(self._editor.document.total_duration_ms))
+        cur_ms = self._last_playback_progress_ms or 0
+        progress_pct: float | None = None
+        eta_s: float | None = None
+        if doc_dur > 0:
+            if tot > 0:
+                total_all = doc_dur * tot
+                done_all = max(0, (max(1, cyc) - 1) * doc_dur + cur_ms)
+                progress_pct = min(100.0, (done_all / total_all) * 100.0)
+                spd = max(0.01, float(self._editor.document.playback_speed or 1.0))
+                eta_s = max(0.0, (total_all - done_all) / (1000.0 * spd))
+            else:
+                progress_pct = min(100.0, (cur_ms / doc_dur) * 100.0)
+        self._hud.update_telemetry(
+            progress_pct=progress_pct,
+            eta_s=eta_s,
+            cps=None,
+            cycle_text=f"{cyc}/{tot_txt}",
+        )
+
+    def _update_hud_clicker_telemetry(self, clicks: int) -> None:
+        cps: float | None = None
+        if self._clicker_run_start_mono is not None:
+            elapsed = max(0.001, time.monotonic() - self._clicker_run_start_mono)
+            cps = clicks / elapsed
+        cfg = self._clicker_tab.get_config()
+        progress_pct: float | None = None
+        eta_s: float | None = None
+        cycle_text: str | None = None
+        if cfg.repeat_mode == "count" and cfg.repeat_count > 0:
+            progress_pct = min(100.0, (clicks / cfg.repeat_count) * 100.0)
+            cycle_text = f"{clicks}/{cfg.repeat_count}"
+            if cps and cps > 0.0:
+                eta_s = max(0.0, (cfg.repeat_count - clicks) / cps)
+        self._hud.update_telemetry(
+            progress_pct=progress_pct,
+            eta_s=eta_s,
+            cps=cps,
+            cycle_text=cycle_text,
+        )
+
+    def _finalize_player_stats(self) -> None:
+        if self._player_run_start_mono is None:
+            return
+        elapsed_ms = max(0, int((time.monotonic() - self._player_run_start_mono) * 1000.0))
+        cycles = max(self._player_run_cycles_seen, self._player.current_cycle)
+        self._usage_stats.add_run_sample(
+            clicks_sent=self._player_run_clicks_per_cycle * cycles,
+            key_presses=self._player_run_keys_per_cycle * cycles,
+            cycles_completed=cycles,
+            automation_ms=elapsed_ms,
+            save=True,
+        )
+        self._player_run_start_mono = None
+        self._player_run_cycles_seen = 0
+        self._refresh_usage_stats_ui()
+
+    def _finalize_clicker_stats(self, total_clicks: int) -> None:
+        if self._clicker_run_start_mono is None:
+            return
+        elapsed_ms = max(
+            0, int((time.monotonic() - self._clicker_run_start_mono) * 1000.0)
+        )
+        delta = max(0, total_clicks - self._last_clicker_clicks_recorded)
+        self._last_clicker_clicks_recorded = total_clicks
+        self._usage_stats.add_run_sample(
+            clicks_sent=0 if self._clicker_run_is_keyboard else delta,
+            key_presses=delta if self._clicker_run_is_keyboard else 0,
+            cycles_completed=1 if delta > 0 else 0,
+            automation_ms=elapsed_ms,
+            save=True,
+        )
+        self._clicker_run_start_mono = None
+        self._refresh_usage_stats_ui()
+
+    def _refresh_usage_stats_ui(self) -> None:
+        self._macro_tab.update_usage_stats(
+            self._usage_stats.recent_macros,
+            self._usage_stats.session,
+            self._usage_stats.totals,
+        )
+
+    def _on_session_panel_toggled(self, collapsed: bool) -> None:
+        self._config.overlays.session_panel_collapsed = bool(collapsed)
+        self._schedule_config_save()
+
+    def _on_open_recent_macro(self, path_str: str) -> None:
+        if not path_str:
+            return
+        if not Path(path_str).is_file():
+            self._usage_stats.remove_missing_or_path(path_str, save=True)
+            self._refresh_usage_stats_ui()
+            self.statusBar().showMessage("Arquivo de macro não encontrado.", 4000)
+            return
+        self._on_load_from_library(path_str)
+
+    def _on_reset_stats_requested(self) -> None:
+        self._usage_stats.reset_all(save=True)
+        self._refresh_usage_stats_ui()
+        self.statusBar().showMessage(tr("stats.reset_done"), 3000)
+
+    def _on_toggle_macro_dry_run(self) -> None:
+        if self._is_dry_run_active():
+            self._stop_dry_run()
+            return
+        if self._is_any_operation_active() or self._editor.document.is_empty:
+            return
+        self._dry_run_backend.reset()
+        self._dry_run_overlay.clear()
+        self._dry_run_overlay.set_active(True)
+        self._dry_run_kind = "macro"
+        self._dry_run_poll_timer.start()
+        self._set_status_pill(tr("dry_run.hud_label"), "running")
+        self.statusBar().showMessage(tr("dry_run.running_status"))
+        self._sync_busy_states()
+        self._sync_target_border()
+        ok = self._dry_run_player.play(
+            self._editor.document,
+            target_window=TargetWindowConfig(mode="any"),
+        )
+        if not ok:
+            self._finish_dry_run(completed=False)
+
+    def _on_toggle_clicker_dry_run(self) -> None:
+        if self._is_dry_run_active():
+            self._stop_dry_run()
+            return
+        if self._is_any_operation_active():
+            return
+        self._dry_run_backend.reset()
+        self._dry_run_overlay.clear()
+        self._dry_run_overlay.set_active(True)
+        self._dry_run_kind = "autoclicker"
+        self._dry_run_poll_timer.start()
+        self._set_status_pill(tr("dry_run.hud_label"), "running")
+        self.statusBar().showMessage(tr("dry_run.running_status"))
+        self._sync_busy_states()
+        self._sync_target_border()
+        ok = self._dry_run_clicker.start(
+            self._clicker_tab.get_config(),
+            target_window=TargetWindowConfig(mode="any"),
+        )
+        if not ok:
+            self._finish_dry_run(completed=False)
+
+    def _on_dry_run_poll_tick(self) -> None:
+        events = self._dry_run_backend.drain_events()
+        if events:
+            self._dry_run_overlay.ingest_events(events)
+        if self._config.show_hud and not self._pip_active:
+            self._hud.show_status(
+                tr("dry_run.hud_label"),
+                "running",
+                anchor_point=self._hud_anchor_point(),
+            )
+        if (
+            self._dry_run_kind != "none"
+            and not self._dry_run_player.is_playing
+            and not self._dry_run_clicker.is_running
+        ):
+            self._finish_dry_run(completed=True)
+
+    def _on_dry_run_player_state_changed(self, state_str: str) -> None:
+        if self._dry_run_kind == "macro" and state_str == "idle":
+            self._finish_dry_run(completed=True)
+
+    def _on_dry_run_clicker_state_changed(self, state_str: str) -> None:
+        if self._dry_run_kind == "autoclicker" and state_str == "idle":
+            self._finish_dry_run(completed=True)
+
+    def _stop_dry_run(self) -> None:
+        self._dry_run_poll_timer.stop()
+        was_active = self._dry_run_kind != "none"
+        self._dry_run_kind = "none"
+        if self._dry_run_player.is_playing:
+            self._dry_run_player.stop(wait=False)
+        if self._dry_run_clicker.is_running:
+            self._dry_run_clicker.stop(wait=False)
+        if was_active:
+            self._finish_dry_run(completed=False)
+
+    def _finish_dry_run(self, *, completed: bool) -> None:
+        self._dry_run_poll_timer.stop()
+        if self._dry_run_kind == "none" and not completed:
+            self._dry_run_overlay.set_active(False)
+            self._sync_busy_states()
+            self._sync_target_border()
+            return
+        self._dry_run_kind = "none"
+        remaining = self._dry_run_backend.drain_events()
+        if remaining:
+            self._dry_run_overlay.ingest_events(remaining)
+        self._dry_run_overlay.set_active(False)
+        self._macro_tab.set_dry_run_active(False)
+        self._clicker_tab.set_dry_run_active(False)
+        if (
+            not self._recorder.is_recording
+            and not self._player.is_playing
+            and not self._autoclicker.is_running
+            and self._countdown_kind is None
+        ):
+            self._hud.hide()
+            self._set_status_pill("PRONTO", "idle")
+        if completed:
+            self._usage_stats.record_dry_run_completed(save=True)
+            self._refresh_usage_stats_ui()
+            self.statusBar().showMessage(tr("dry_run.finished_status"), 4000)
+        self._sync_busy_states()
+        self._sync_target_border()
+
+    def _toggle_keystroke_osd_from_palette(self) -> None:
+        self._config.overlays.keystroke_osd_enabled = (
+            not self._config.overlays.keystroke_osd_enabled
+        )
+        self._settings_tab.load_overlay_config(self._config.overlays)
+        self._apply_overlay_config()
+        self._schedule_config_save()
+
+    def _toggle_click_points_from_palette(self) -> None:
+        self._config.overlays.click_points_overlay_enabled = (
+            not self._config.overlays.click_points_overlay_enabled
+        )
+        self._settings_tab.load_overlay_config(self._config.overlays)
+        self._apply_overlay_config()
+        self._schedule_config_save()
+
+    def _toggle_target_border_from_palette(self) -> None:
+        self._config.overlays.target_border_enabled = (
+            not self._config.overlays.target_border_enabled
+        )
+        self._settings_tab.load_overlay_config(self._config.overlays)
+        self._apply_overlay_config()
+        self._schedule_config_save()
+
+    def _toggle_hud_lock_from_palette(self) -> None:
+        new_unlocked = not self._config.overlays.hud_unlocked
+        self._config.overlays.hud_unlocked = new_unlocked
+        self._settings_tab.set_hud_unlocked_ui(new_unlocked)
+        self._hud.set_unlocked(new_unlocked)
+        self._schedule_config_save()
+
     # --- Bandeja & Encerramento ---
 
-    def _setup_tray(self) -> None:
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            self._tray: QSystemTrayIcon | None = None
+    def _apply_clicker_preset_from_tray(self, preset_name: str) -> None:
+        if self._is_any_operation_active():
             return
+        self._clicker_tab.apply_preset_by_name(preset_name)
+        self._sync_pip_view()
+        self._schedule_config_save()
 
-        self._tray = QSystemTrayIcon(self._icon, self)
-        self._tray.setToolTip("Macker")
+    def _populate_tray_menu(self, menu: QMenu) -> None:
+        """Reconstrói o menu da bandeja dinamicamente (testável em offscreen)."""
+        menu.clear()
+        busy = self._is_any_operation_active()
 
-        menu = QMenu(self)
-        show_action = QAction(tr("tray.open"), self)
+        show_action = QAction(tr("tray.open"), menu)
         show_action.triggered.connect(self._restore_from_tray)
-        pip_macro_action = QAction(tr("tray.pip_macro"), self)
+        pip_macro_action = QAction(tr("tray.pip_macro"), menu)
         pip_macro_action.triggered.connect(lambda: self.enter_pip_mode("macro"))
-        pip_clicker_action = QAction(tr("tray.pip_clicker"), self)
-        pip_clicker_action.triggered.connect(lambda: self.enter_pip_mode("autoclicker"))
-        pip_keyholder_action = QAction(tr("tray.pip_keyholder"), self)
-        pip_keyholder_action.triggered.connect(lambda: self.enter_pip_mode("keyholder"))
-        stop_action = QAction(tr("tray.stop_all"), self)
+        pip_clicker_action = QAction(tr("tray.pip_clicker"), menu)
+        pip_clicker_action.triggered.connect(
+            lambda: self.enter_pip_mode("autoclicker")
+        )
+        pip_keyholder_action = QAction(tr("tray.pip_keyholder"), menu)
+        pip_keyholder_action.triggered.connect(
+            lambda: self.enter_pip_mode("keyholder")
+        )
+        stop_action = QAction(tr("tray.stop_all"), menu)
         stop_action.triggered.connect(self._emergency_stop_all)
-        quit_action = QAction(tr("tray.quit"), self)
+        quit_action = QAction(tr("tray.quit"), menu)
         quit_action.triggered.connect(self._quit_application)
+
         self._tray_show_action = show_action
         self._tray_pip_macro_action = pip_macro_action
         self._tray_pip_clicker_action = pip_clicker_action
@@ -4798,9 +5481,85 @@ class MainWindow(QMainWindow):
         menu.addAction(pip_clicker_action)
         menu.addAction(pip_keyholder_action)
         menu.addSeparator()
+
+        # Submenu ★ Favoritas (5.7)
+        fav_menu = menu.addMenu(tr("tray.favorites"))
+        try:
+            favorites = list_library_macros(
+                directory=self._macros_dir,
+                recursive=True,
+                meta=self._library_meta,
+                favorites_only=True,
+            )
+        except Exception:
+            favorites = []
+        if not favorites:
+            empty_fav = QAction(tr("tray.favorites_empty"), fav_menu)
+            empty_fav.setEnabled(False)
+            fav_menu.addAction(empty_fav)
+        else:
+            for entry in favorites:
+                act = QAction(entry.name, fav_menu)
+                p_str = str(entry.path)
+                act.triggered.connect(
+                    lambda _checked=False, path_val=p_str: self._on_load_from_library(
+                        path_val
+                    )
+                )
+                fav_menu.addAction(act)
+
+        # Submenu Perfis (5.7)
+        prof_menu = menu.addMenu(tr("tray.profiles"))
+        active_pid = self._config.active_profile_id.strip().lower()
+        for prof in self._config.profiles:
+            p_act = QAction(prof.name, prof_menu)
+            p_act.setCheckable(True)
+            p_act.setChecked(prof.id.strip().lower() == active_pid)
+            p_act.setEnabled(not busy)
+            pid = prof.id
+            p_act.triggered.connect(
+                lambda _checked=False, profile_id=pid: self.apply_profile(
+                    profile_id, interactive=True
+                )
+            )
+            prof_menu.addAction(p_act)
+
+        # Submenu Presets Auto Clicker (5.7)
+        preset_menu = menu.addMenu(tr("tray.presets"))
+        if not self._config.autoclicker_presets:
+            empty_preset = QAction(tr("tray.presets_empty"), preset_menu)
+            empty_preset.setEnabled(False)
+            preset_menu.addAction(empty_preset)
+        else:
+            for preset in self._config.autoclicker_presets:
+                pr_act = QAction(preset.name, preset_menu)
+                pr_act.setEnabled(not busy)
+                pr_name = preset.name
+                pr_act.triggered.connect(
+                    lambda _checked=False, name_val=pr_name: self._apply_clicker_preset_from_tray(
+                        name_val
+                    )
+                )
+                preset_menu.addAction(pr_act)
+
+        menu.addSeparator()
         menu.addAction(stop_action)
         menu.addSeparator()
         menu.addAction(quit_action)
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray: QSystemTrayIcon | None = None
+            self._tray_menu = None
+            return
+
+        self._tray = QSystemTrayIcon(self._icon, self)
+        self._tray.setToolTip("Macker")
+
+        menu = QMenu(self)
+        self._tray_menu = menu
+        self._populate_tray_menu(menu)
+        menu.aboutToShow.connect(lambda: self._populate_tray_menu(menu))
 
         self._tray.setContextMenu(menu)
         self._tray.activated.connect(self._on_tray_activated)
@@ -4831,6 +5590,10 @@ class MainWindow(QMainWindow):
         self._hud.deleteLater()
         self._pip.deleteLater()
         self._picker_overlay.deleteLater()
+        self._keystroke_osd.deleteLater()
+        self._click_points_overlay.deleteLater()
+        self._target_border_overlay.deleteLater()
+        self._dry_run_overlay.deleteLater()
 
     def shutdown(self, *, destroy_aux: bool = False) -> None:
         """Encerra com segurança todos os serviços, hooks, timers e overlays."""
@@ -4845,6 +5608,7 @@ class MainWindow(QMainWindow):
         self._watchdog_timer.stop()
         self._sleep_ui_timer.stop()
         self._ui_poll_timer.stop()
+        self._dry_run_poll_timer.stop()
         self._rec_pulse_timer.stop()
         self._countdown_timer.stop()
         self._macros_watch_debounce.stop()
@@ -4854,10 +5618,21 @@ class MainWindow(QMainWindow):
         self._hud.hide()
         self._pip.hide()
         self._pip_active = False
+        self._keystroke_osd.clear()
+        self._click_points_overlay.hide()
+        self._target_border_overlay.set_target_state(0, "hidden")
+        self._dry_run_overlay.clear()
         if self._picker_overlay.isVisible():
             self._picker_overlay._finish_close()
+        if self._osd_listeners_attached:
+            self._hook_manager.remove_keyboard_listener(self._on_raw_osd_key_hook)
+            self._hook_manager.remove_mouse_listener(self._on_raw_osd_mouse_hook)
+            self._osd_listeners_attached = False
         if self._recorder.is_recording:
             self._recorder.stop()
+        self._dry_run_player.stop(wait=True)
+        self._dry_run_clicker.stop(wait=True)
+        self._dry_run_kind = "none"
         self._user_input_guard.disarm()
         self._cursor_lock.unlock()
         self._profile_watcher.stop(wait=True)
@@ -4871,6 +5646,7 @@ class MainWindow(QMainWindow):
         self._hook_manager.stop()
         if self._tray is not None:
             self._tray.hide()
+        self._usage_stats.save()
         self._flush_config_to_disk()
         if destroy_aux:
             self._destroy_aux_windows()

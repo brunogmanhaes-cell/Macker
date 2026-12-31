@@ -85,6 +85,18 @@ SleepTimerMode = Literal["off", "duration", "clock_time"]
 VALID_SLEEP_TIMER_MODES: tuple[SleepTimerMode, ...] = ("off", "duration", "clock_time")
 SleepTimerAction = Literal["stop_all", "pause_all"]
 VALID_SLEEP_TIMER_ACTIONS: tuple[SleepTimerAction, ...] = ("stop_all", "pause_all")
+OsdAnchor = Literal["bottom_left", "bottom_right", "top_left", "top_right", "custom"]
+VALID_OSD_ANCHORS: tuple[OsdAnchor, ...] = (
+    "bottom_left",
+    "bottom_right",
+    "top_left",
+    "top_right",
+    "custom",
+)
+PickerLoupeZoom = Literal[4, 8]
+VALID_PICKER_LOUPE_ZOOMS: tuple[PickerLoupeZoom, ...] = (4, 8)
+PickerColorFormat = Literal["hex", "rgb"]
+VALID_PICKER_COLOR_FORMATS: tuple[PickerColorFormat, ...] = ("hex", "rgb")
 _CLOCK_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 DEFAULT_PROFILE_ID = "default"
@@ -1294,6 +1306,203 @@ class SleepTimerConfig:
         )
 
 
+def _normalize_loupe_zoom(value: Any) -> PickerLoupeZoom:
+    if isinstance(value, bool) or value is None:
+        return 4
+    if isinstance(value, float) and (not math.isfinite(value) or value not in (4.0, 8.0)):
+        return 4
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 4
+    if num == 8:
+        return 8
+    return 4
+
+
+def _bool_with_default(data: dict[str, Any], key: str, default: bool) -> bool:
+    raw = data.get(key, default)
+    return default if raw is None else bool(raw)
+
+
+def _optional_pair(
+    raw_x: Any, raw_y: Any, min_val: int, max_val: int
+) -> tuple[int | None, int | None]:
+    x = _optional_int(raw_x, min_val, max_val)
+    y = _optional_int(raw_y, min_val, max_val)
+    if (x is None) != (y is None):
+        return (None, None)
+    return (x, y)
+
+
+@dataclass
+class OverlayConfig:
+    """Configuração dos overlays visuais, lupa, moldura da janela alvo, HUD e dry-run."""
+
+    keystroke_osd_enabled: bool = False
+    keystroke_osd_show_mouse: bool = True
+    keystroke_osd_anchor: OsdAnchor = "bottom_left"
+    keystroke_osd_x: int | None = None
+    keystroke_osd_y: int | None = None
+    keystroke_osd_opacity: int = 88
+    keystroke_osd_fade_ms: int = 1500
+    keystroke_osd_max_items: int = 5
+    click_points_overlay_enabled: bool = False
+    click_points_show_macro: bool = True
+    click_points_show_autoclicker: bool = True
+    click_points_max_macro_markers: int = 120
+    picker_loupe_enabled: bool = True
+    picker_loupe_zoom: PickerLoupeZoom = 4
+    picker_color_format: PickerColorFormat = "hex"
+    target_border_enabled: bool = False
+    target_border_thickness_px: int = 3
+    hud_unlocked: bool = False
+    hud_x: int | None = None
+    hud_y: int | None = None
+    hud_show_progress: bool = True
+    hud_show_eta: bool = True
+    hud_show_cps: bool = True
+    dry_run_show_trail: bool = True
+    dry_run_show_ripples: bool = True
+    session_panel_collapsed: bool = True
+
+    def __post_init__(self) -> None:
+        self.keystroke_osd_enabled = bool(self.keystroke_osd_enabled)
+        self.keystroke_osd_show_mouse = bool(self.keystroke_osd_show_mouse)
+        if self.keystroke_osd_anchor not in VALID_OSD_ANCHORS:
+            self.keystroke_osd_anchor = "bottom_left"
+        self.keystroke_osd_x, self.keystroke_osd_y = _optional_pair(
+            self.keystroke_osd_x, self.keystroke_osd_y, -32_768, 32_767
+        )
+        self.keystroke_osd_opacity = _safe_int(self.keystroke_osd_opacity, 88, 40, 100)
+        self.keystroke_osd_fade_ms = _safe_int(self.keystroke_osd_fade_ms, 1500, 300, 10_000)
+        self.keystroke_osd_max_items = _safe_int(self.keystroke_osd_max_items, 5, 1, 12)
+
+        self.click_points_overlay_enabled = bool(self.click_points_overlay_enabled)
+        self.click_points_show_macro = bool(self.click_points_show_macro)
+        self.click_points_show_autoclicker = bool(self.click_points_show_autoclicker)
+        self.click_points_max_macro_markers = _safe_int(
+            self.click_points_max_macro_markers, 120, 10, 500
+        )
+
+        self.picker_loupe_enabled = bool(self.picker_loupe_enabled)
+        self.picker_loupe_zoom = _normalize_loupe_zoom(self.picker_loupe_zoom)
+        if self.picker_color_format not in VALID_PICKER_COLOR_FORMATS:
+            self.picker_color_format = "hex"
+
+        self.target_border_enabled = bool(self.target_border_enabled)
+        self.target_border_thickness_px = _safe_int(
+            self.target_border_thickness_px, 3, 1, 10
+        )
+
+        self.hud_unlocked = bool(self.hud_unlocked)
+        self.hud_x, self.hud_y = _optional_pair(self.hud_x, self.hud_y, -32_768, 32_767)
+        self.hud_show_progress = bool(self.hud_show_progress)
+        self.hud_show_eta = bool(self.hud_show_eta)
+        self.hud_show_cps = bool(self.hud_show_cps)
+
+        self.dry_run_show_trail = bool(self.dry_run_show_trail)
+        self.dry_run_show_ripples = bool(self.dry_run_show_ripples)
+        self.session_panel_collapsed = bool(self.session_panel_collapsed)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "keystroke_osd_enabled": self.keystroke_osd_enabled,
+            "keystroke_osd_show_mouse": self.keystroke_osd_show_mouse,
+            "keystroke_osd_anchor": self.keystroke_osd_anchor,
+            "keystroke_osd_x": self.keystroke_osd_x,
+            "keystroke_osd_y": self.keystroke_osd_y,
+            "keystroke_osd_opacity": self.keystroke_osd_opacity,
+            "keystroke_osd_fade_ms": self.keystroke_osd_fade_ms,
+            "keystroke_osd_max_items": self.keystroke_osd_max_items,
+            "click_points_overlay_enabled": self.click_points_overlay_enabled,
+            "click_points_show_macro": self.click_points_show_macro,
+            "click_points_show_autoclicker": self.click_points_show_autoclicker,
+            "click_points_max_macro_markers": self.click_points_max_macro_markers,
+            "picker_loupe_enabled": self.picker_loupe_enabled,
+            "picker_loupe_zoom": self.picker_loupe_zoom,
+            "picker_color_format": self.picker_color_format,
+            "target_border_enabled": self.target_border_enabled,
+            "target_border_thickness_px": self.target_border_thickness_px,
+            "hud_unlocked": self.hud_unlocked,
+            "hud_x": self.hud_x,
+            "hud_y": self.hud_y,
+            "hud_show_progress": self.hud_show_progress,
+            "hud_show_eta": self.hud_show_eta,
+            "hud_show_cps": self.hud_show_cps,
+            "dry_run_show_trail": self.dry_run_show_trail,
+            "dry_run_show_ripples": self.dry_run_show_ripples,
+            "session_panel_collapsed": self.session_panel_collapsed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> OverlayConfig:
+        if not isinstance(data, dict):
+            return cls()
+        raw_anchor = data.get("keystroke_osd_anchor", "bottom_left")
+        anchor: OsdAnchor = (
+            raw_anchor
+            if isinstance(raw_anchor, str) and raw_anchor in VALID_OSD_ANCHORS
+            else "bottom_left"  # type: ignore[assignment]
+        )
+        raw_color_fmt = data.get("picker_color_format", "hex")
+        color_fmt: PickerColorFormat = (
+            raw_color_fmt
+            if isinstance(raw_color_fmt, str) and raw_color_fmt in VALID_PICKER_COLOR_FORMATS
+            else "hex"  # type: ignore[assignment]
+        )
+        osd_x, osd_y = _optional_pair(
+            data.get("keystroke_osd_x"),
+            data.get("keystroke_osd_y"),
+            -32_768,
+            32_767,
+        )
+        hud_x, hud_y = _optional_pair(
+            data.get("hud_x"),
+            data.get("hud_y"),
+            -32_768,
+            32_767,
+        )
+        return cls(
+            keystroke_osd_enabled=_bool_with_default(data, "keystroke_osd_enabled", False),
+            keystroke_osd_show_mouse=_bool_with_default(data, "keystroke_osd_show_mouse", True),
+            keystroke_osd_anchor=anchor,
+            keystroke_osd_x=osd_x,
+            keystroke_osd_y=osd_y,
+            keystroke_osd_opacity=_safe_int(data.get("keystroke_osd_opacity", 88), 88, 40, 100),
+            keystroke_osd_fade_ms=_safe_int(
+                data.get("keystroke_osd_fade_ms", 1500), 1500, 300, 10_000
+            ),
+            keystroke_osd_max_items=_safe_int(data.get("keystroke_osd_max_items", 5), 5, 1, 12),
+            click_points_overlay_enabled=_bool_with_default(
+                data, "click_points_overlay_enabled", False
+            ),
+            click_points_show_macro=_bool_with_default(data, "click_points_show_macro", True),
+            click_points_show_autoclicker=_bool_with_default(
+                data, "click_points_show_autoclicker", True
+            ),
+            click_points_max_macro_markers=_safe_int(
+                data.get("click_points_max_macro_markers", 120), 120, 10, 500
+            ),
+            picker_loupe_enabled=_bool_with_default(data, "picker_loupe_enabled", True),
+            picker_loupe_zoom=_normalize_loupe_zoom(data.get("picker_loupe_zoom", 4)),
+            picker_color_format=color_fmt,
+            target_border_enabled=_bool_with_default(data, "target_border_enabled", False),
+            target_border_thickness_px=_safe_int(
+                data.get("target_border_thickness_px", 3), 3, 1, 10
+            ),
+            hud_unlocked=_bool_with_default(data, "hud_unlocked", False),
+            hud_x=hud_x,
+            hud_y=hud_y,
+            hud_show_progress=_bool_with_default(data, "hud_show_progress", True),
+            hud_show_eta=_bool_with_default(data, "hud_show_eta", True),
+            hud_show_cps=_bool_with_default(data, "hud_show_cps", True),
+            dry_run_show_trail=_bool_with_default(data, "dry_run_show_trail", True),
+            dry_run_show_ripples=_bool_with_default(data, "dry_run_show_ripples", True),
+            session_panel_collapsed=_bool_with_default(data, "session_panel_collapsed", True),
+        )
+
+
 @dataclass
 class AppConfig:
     """Configurações persistentes da aplicação Macker v2.3."""
@@ -1341,6 +1550,7 @@ class AppConfig:
     start_with_windows: bool = False
     start_minimized: bool = False
     inspector_visible: bool = False
+    overlays: OverlayConfig = field(default_factory=OverlayConfig)
 
     def __post_init__(self) -> None:
         dedup_themes: list[CustomThemeSpec] = []
@@ -1414,6 +1624,8 @@ class AppConfig:
         self.start_with_windows = bool(self.start_with_windows)
         self.start_minimized = bool(self.start_minimized)
         self.inspector_visible = bool(self.inspector_visible)
+        if not isinstance(self.overlays, OverlayConfig):
+            self.overlays = OverlayConfig()
 
     def ensure_default_profile(self) -> None:
         deduped: list[AppProfile] = []
@@ -1502,6 +1714,7 @@ class AppConfig:
             "start_with_windows": bool(self.start_with_windows),
             "start_minimized": bool(self.start_minimized),
             "inspector_visible": bool(self.inspector_visible),
+            "overlays": self.overlays.to_dict(),
         }
 
     @classmethod
@@ -1687,4 +1900,5 @@ class AppConfig:
             start_with_windows=bool(data.get("start_with_windows", False)),
             start_minimized=bool(data.get("start_minimized", False)),
             inspector_visible=bool(data.get("inspector_visible", False)),
+            overlays=OverlayConfig.from_dict(data.get("overlays")),
         )

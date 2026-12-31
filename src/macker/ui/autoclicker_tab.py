@@ -81,6 +81,8 @@ class AutoClickerTab(QWidget):
     """Interface responsiva do Auto Clicker / Auto Key Presser com botão único e Presets."""
 
     toggle_requested = Signal()
+    dry_run_requested = Signal()
+    overlay_points_changed = Signal(bool, int, int, int)
     pick_location_requested = Signal()
     config_changed = Signal()
     presets_changed = Signal()
@@ -115,6 +117,8 @@ class AutoClickerTab(QWidget):
         self._last_click_count = 0
         self._state: ClickerState = "idle"
         self._other_busy = False
+        self._dry_run_active = False
+        self._last_overlay_points: tuple[bool, int, int, int] | None = None
         self._hotkeys = HotkeyConfig()
         self._presets: list[AutoClickerPreset] = []
         self._pending_presets: tuple[list[AutoClickerPreset], str] | None = None
@@ -555,10 +559,18 @@ class AutoClickerTab(QWidget):
         self._toggle_btn.setMinimumHeight(40)
         self._toggle_btn.clicked.connect(self.toggle_requested.emit)
 
+        self._dry_run_btn = QPushButton(tr("dry_run.btn"))
+        self._dry_run_btn.setObjectName("ghostBtn")
+        self._dry_run_btn.setIconSize(QSize(14, 14))
+        self._dry_run_btn.setMinimumHeight(40)
+        self._dry_run_btn.setToolTip(tr("dry_run.tooltip"))
+        self._dry_run_btn.clicked.connect(self.dry_run_requested.emit)
+
         self._clicks_label = QLabel(tr("clicker.count_clicks", count=0))
         self._clicks_label.setObjectName("counterBadge")
 
         action_row.addWidget(self._toggle_btn, 1)
+        action_row.addWidget(self._dry_run_btn)
         action_row.addWidget(self._clicks_label)
         root.addLayout(action_row)
         root.addStretch(1)
@@ -597,6 +609,7 @@ class AutoClickerTab(QWidget):
         self._apply_responsive_grids(compact=False)
         self.apply_theme(theme)
         self._update_dynamic_controls()
+        self._update_dry_run_enabled()
 
     # --- Responsividade ---
 
@@ -751,6 +764,7 @@ class AutoClickerTab(QWidget):
         self._save_preset_btn.setIcon(make_icon("save", t["text"], 14))
         self._del_preset_btn.setIcon(make_icon("trash", t["text"], 14))
         self._refresh_toggle_button()
+        self._refresh_dry_run_button()
         self._update_dynamic_controls()
 
     def set_hotkey_labels(self, hotkeys: HotkeyConfig) -> None:
@@ -846,7 +860,46 @@ class AutoClickerTab(QWidget):
 
         self.set_click_count(self._last_click_count)
         self._refresh_toggle_button()
+        self._refresh_dry_run_button()
         self._update_dynamic_controls()
+
+    def _refresh_dry_run_button(self) -> None:
+        t = get_tokens(self._theme)
+        if self._dry_run_active:
+            self._dry_run_btn.setText(tr("dry_run.btn_stop"))
+            self._dry_run_btn.setIcon(make_icon("stop", t["warning"], 14))
+        else:
+            self._dry_run_btn.setText(tr("dry_run.btn"))
+            self._dry_run_btn.setIcon(make_icon("command", t["text"], 14))
+        self._dry_run_btn.setToolTip(tr("dry_run.tooltip"))
+
+    def _update_dry_run_enabled(self) -> None:
+        self._dry_run_btn.setEnabled(
+            self._dry_run_active or (self._state == "idle" and not self._other_busy)
+        )
+
+    def set_dry_run_active(self, active: bool) -> None:
+        self._dry_run_active = bool(active)
+        self._refresh_dry_run_button()
+        self._update_dry_run_enabled()
+
+    def get_overlay_point_state(self) -> tuple[bool, int, int, int]:
+        is_fixed_mouse = (
+            self._target_combo.currentData() != "keyboard"
+            and self._rb_fixed_pos.isChecked()
+        )
+        return (
+            is_fixed_mouse,
+            int(self._x_spin.value()),
+            int(self._y_spin.value()),
+            int(self._pos_jitter_spin.value()),
+        )
+
+    def _emit_overlay_points_if_changed(self) -> None:
+        state = self.get_overlay_point_state()
+        if state != self._last_overlay_points:
+            self._last_overlay_points = state
+            self.overlay_points_changed.emit(*state)
 
     def _refresh_toggle_button(self) -> None:
         t = get_tokens(self._theme)
@@ -1256,6 +1309,7 @@ class AutoClickerTab(QWidget):
         self._rebuild_seq_list(select_row=0 if self._key_sequence else -1)
         self.set_click_count(self._last_click_count)
         self._update_dynamic_controls()
+        self._emit_overlay_points_if_changed()
 
     def set_operations_busy(self, busy: bool) -> None:
         self.set_runtime_state(self._state, other_busy=bool(busy))
@@ -1365,6 +1419,7 @@ class AutoClickerTab(QWidget):
 
         if not active:
             self._update_dynamic_controls()
+        self._update_dry_run_enabled()
         self._refresh_toggle_button()
 
     def set_click_count(self, count: int) -> None:
@@ -1389,6 +1444,7 @@ class AutoClickerTab(QWidget):
                 self._preset_combo.blockSignals(False)
                 self._del_preset_btn.setEnabled(False)
         self._update_dynamic_controls()
+        self._emit_overlay_points_if_changed()
         self.config_changed.emit()
 
     def _update_dynamic_controls(self) -> None:

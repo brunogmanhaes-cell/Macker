@@ -409,7 +409,7 @@ class PackDialog(QDialog):
             kind_item = QTableWidgetItem(entry.kind)
             size_item = QTableWidgetItem(_format_size(entry.size_bytes))
             size_item.setTextAlignment(
-                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
             sha_item = QTableWidgetItem(f"{entry.sha256[:12]}…")
             sha_item.setToolTip(entry.sha256)

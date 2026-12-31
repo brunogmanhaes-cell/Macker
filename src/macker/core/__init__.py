@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         restore_backup,
     )
     from .diagnostics import create_diagnostic_bundle, redact_text
+    from .dry_run import DryRunEvent, DryRunEventKind, DryRunInputBackend
     from .editor import (
         EventNotFoundError,
         LockedMacroError,
@@ -172,6 +173,14 @@ if TYPE_CHECKING:
         validate_https_url,
         verify_file_sha256,
     )
+    from .usage_stats import (
+        MAX_RECENT_MACROS,
+        STATS_SCHEMA_VERSION,
+        RecentMacroEntry,
+        UsageCounters,
+        UsageStatsService,
+        get_default_stats_path,
+    )
     from .user_input_guard import GUARD_MOUSE_OWNER, UserInputGuard
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -201,6 +210,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # diagnostics
     "create_diagnostic_bundle": ("diagnostics", "create_diagnostic_bundle"),
     "redact_text": ("diagnostics", "redact_text"),
+    # dry_run
+    "DryRunEvent": ("dry_run", "DryRunEvent"),
+    "DryRunEventKind": ("dry_run", "DryRunEventKind"),
+    "DryRunInputBackend": ("dry_run", "DryRunInputBackend"),
     # editor
     "EventNotFoundError": ("editor", "EventNotFoundError"),
     "LockedMacroError": ("editor", "LockedMacroError"),
@@ -357,6 +370,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "parse_sha256_sidecar": ("updater", "parse_sha256_sidecar"),
     "validate_https_url": ("updater", "validate_https_url"),
     "verify_file_sha256": ("updater", "verify_file_sha256"),
+    # usage_stats
+    "MAX_RECENT_MACROS": ("usage_stats", "MAX_RECENT_MACROS"),
+    "RecentMacroEntry": ("usage_stats", "RecentMacroEntry"),
+    "STATS_SCHEMA_VERSION": ("usage_stats", "STATS_SCHEMA_VERSION"),
+    "UsageCounters": ("usage_stats", "UsageCounters"),
+    "UsageStatsService": ("usage_stats", "UsageStatsService"),
+    "get_default_stats_path": ("usage_stats", "get_default_stats_path"),
     # user_input_guard
     "GUARD_MOUSE_OWNER": ("user_input_guard", "GUARD_MOUSE_OWNER"),
     "UserInputGuard": ("user_input_guard", "UserInputGuard"),
@@ -372,6 +392,9 @@ __all__ = [
     "ClickerState",
     "DEFAULT_GITHUB_REPO",
     "DEFAULT_LANGUAGE",
+    "DryRunEvent",
+    "DryRunEventKind",
+    "DryRunInputBackend",
     "EN_US",
     "EventNotFoundError",
     "GITHUB_API_LATEST_TEMPLATE",
@@ -397,6 +420,7 @@ __all__ = [
     "MAX_PACK_ENTRIES",
     "MAX_PACK_ENTRY_BYTES",
     "MAX_PACK_TOTAL_BYTES",
+    "MAX_RECENT_MACROS",
     "MAX_SCHEDULED_EVENTS",
     "MAX_SHARE_DECOMPRESSED_BYTES",
     "MAX_SHARE_ENCODED_CHARS",
@@ -418,6 +442,7 @@ __all__ = [
     "PlaylistState",
     "ProfileWatcherService",
     "ReadOnlyEventError",
+    "RecentMacroEntry",
     "ReleaseAsset",
     "RestoreResult",
     "RuntimeMode",
@@ -429,6 +454,7 @@ __all__ = [
     "SleepTriggerReason",
     "SlotRuntimeState",
     "SoundEvent",
+    "STATS_SCHEMA_VERSION",
     "TargetLostReason",
     "TargetLostTracker",
     "TargetLostTransition",
@@ -436,6 +462,8 @@ __all__ = [
     "TimelineItem",
     "UpdateCheckResult",
     "UpdateService",
+    "UsageCounters",
+    "UsageStatsService",
     "UserInputGuard",
     "VALID_LANGUAGES",
     "build_schedule",
@@ -464,6 +492,7 @@ __all__ = [
     "get_default_log_path",
     "get_default_macros_dir",
     "get_default_macros_dir_for_mode",
+    "get_default_stats_path",
     "get_language",
     "get_legacy_macros_dir",
     "get_roaming_data_dir",

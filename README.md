@@ -22,7 +22,7 @@ Macro Recorder e Auto Clicker nativo para Windows 10/11 com timeline visual, tec
 
 ---
 
-**Macker** (`v3.7.0`) é um **Macro Recorder** e **Auto Clicker** desktop nativo para Windows 10/11 escrito em Python (`PySide6` + API Win32 via `ctypes`), projetado para automação de tarefas repetitivas e jogos de farm com precisão sub-milissegundo, proteção contra teclas presas e interface adaptativa.
+**Macker** (`v3.8.0`) é um **Macro Recorder** e **Auto Clicker** desktop nativo para Windows 10/11 escrito em Python (`PySide6` + API Win32 via `ctypes`), projetado para automação de tarefas repetitivas e jogos de farm com precisão sub-milissegundo, proteção contra teclas presas e interface adaptativa.
 
 > **Transparência de desenvolvimento:** este projeto foi escrito **100% com IA** sob direção arquitetural humana e validação rigorosa — incluindo **auditoria técnica dupla independente**, **476+ testes automatizados (`pytest`)**, checagem estática (`ruff` + `mypy`) e integração contínua no GitHub Actions.
 
@@ -100,7 +100,7 @@ Capturas reais da interface em **Português (BR)** (geradas automaticamente em e
 
 ## Macker vs. Gravadores Comuns
 
-| Critério Técnico | Macker (`v3.7.0`) | Gravadores Comuns |
+| Critério Técnico | Macker (`v3.8.0`) | Gravadores Comuns |
 | :--- | :---: | :---: |
 | Teclas simultâneas reais por Hardware Scan Code | Sim (`KeyDown`/`KeyUp` físicos) | Geralmente sequencial ou sem scan code |
 | Timeline visual editável (Gantt / Piano Roll + `Undo`/`Redo`) | Sim (com Snap `10 ms` e multi-drag) | Raramente ou lista simples em texto |
@@ -122,13 +122,13 @@ Baixe a versão mais recente na [página de Releases](https://github.com/brunogm
 winget install Macker.Macker
 ```
 
-### 1. Instalador Nativo (Recomendado) — `Macker-Setup-v3.7.0-win64.exe` (+ `.sha256`)
+### 1. Instalador Nativo (Recomendado) — `Macker-Setup-v3.8.0-win64.exe` (+ `.sha256`)
 
 - Instala por usuário sem exigir senha de Administrador (`%LOCALAPPDATA%\Programs\Macker`), com opção no assistente para instalar para todos os usuários (`C:\Program Files\Macker`).
 - Abertura rápida (`--onedir` interno), atalhos no Menu Iniciar/Área de Trabalho, associação de duplo clique para `.macker` e menu de contexto *"Abrir com Macker"* em `.json` (sem alterar seu editor padrão).
 - **Onde ficam suas macros (Modo Instalado):** `%APPDATA%\Macker\macros\` (acessível pelo botão *"Abrir pasta"* nas abas **Macro** e **Configurações**), preservadas em atualizações, elevações UAC e desinstalações.
 
-### 2. Versão Portátil — `Macker-Portable-v3.7.0-win64.zip` (+ `.sha256`)
+### 2. Versão Portátil — `Macker-Portable-v3.8.0-win64.zip` (+ `.sha256`)
 
 - Não requer instalação. Descompacte em qualquer pasta ou pendrive e execute `Macker.exe`.
 - Com `portable.flag` presente, suas macros (`macros\`), configurações e logs (`data\`) ficam 100% autocontidos na própria pasta portátil.
@@ -138,7 +138,7 @@ winget install Macker.Macker
 Baixe o instalador (ou ZIP portátil) e o arquivo `.sha256` correspondente na mesma pasta e execute:
 
 ```powershell
-$file = "Macker-Setup-v3.7.0-win64.exe"
+$file = "Macker-Setup-v3.8.0-win64.exe"
 $expected = (Get-Content "$file.sha256").Split()[0].ToLower()
 $actual = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
 if ($actual -eq $expected) { "SHA-256 OK: $actual" } else { throw "HASH DIVERGENTE: $actual != $expected" }
@@ -183,10 +183,10 @@ python -m venv .venv
 # Release completa: Instalador Inno Setup + ZIP Portátil (+ .sha256)
 .\build_exe.ps1 -ReleaseAll
 
-# Apenas Instalador (dist\Macker-Setup-v3.7.0-win64.exe)
+# Apenas Instalador (dist\Macker-Setup-v3.8.0-win64.exe)
 .\build_exe.ps1 -Installer
 
-# Apenas Portátil autocontido (dist\Macker-Portable-v3.7.0-win64.zip)
+# Apenas Portátil autocontido (dist\Macker-Portable-v3.8.0-win64.zip)
 .\build_exe.ps1 -Portable
 
 # Build local rápido em app\Macker.exe preservando app\macros\

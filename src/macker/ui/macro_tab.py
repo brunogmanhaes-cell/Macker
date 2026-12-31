@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -79,6 +79,7 @@ from macker.core.share_codec import (
     encode_macro_share_code,
 )
 from macker.core.storage import load_macro, load_playlist, save_macro, save_playlist
+from macker.core.usage_stats import RecentMacroEntry, UsageCounters
 from macker.models import (
     MAX_COORD,
     MAX_EVENT_TIME_MS,
@@ -121,6 +122,17 @@ def _repolish(widget: QWidget) -> None:
     widget.style().unpolish(widget)
     widget.style().polish(widget)
     widget.update()
+
+
+def _format_duration_ms(ms: int) -> str:
+    total_s = max(0, int(ms)) // 1000
+    if total_s < 60:
+        return f"{total_s}s"
+    mins, secs = divmod(total_s, 60)
+    if mins < 60:
+        return f"{mins}m {secs:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins:02d}m"
 
 
 class HumanizationDialog(QDialog):
@@ -362,11 +374,19 @@ class PixelWaitDialog(QDialog):
         pixel_reader: PixelBackend | None = None,
         default_coord_mode: CoordMode = "absolute",
         default_timestamp_ms: int = 0,
+        on_request_pixel_pick: (
+            Callable[
+                [Callable[[int, int, int, int, int], None], Callable[[], None]],
+                None,
+            ]
+            | None
+        ) = None,
         theme: ThemeName = "dark",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._pixel_reader: PixelBackend = pixel_reader or Win32PixelReader()
+        self._on_request_pixel_pick = on_request_pixel_pick
         self.setWindowTitle(tr("pixel.dialog_title"))
         self.setModal(True)
         self.setMinimumWidth(400)
@@ -500,7 +520,32 @@ class PixelWaitDialog(QDialog):
                 "background-color: transparent; border: 1px dashed #888888; border-radius: 4px;"
             )
 
+    def apply_picked_pixel(self, x: int, y: int, r: int, g: int, b: int) -> None:
+        self._x_spin.setValue(int(x))
+        self._y_spin.setValue(int(y))
+        self._color_edit.blockSignals(True)
+        self._color_edit.setText(rgb_to_hex(int(r), int(g), int(b)))
+        self._color_edit.blockSignals(False)
+        self._update_swatch()
+
     def _on_eyedropper(self) -> None:
+        if self._on_request_pixel_pick is not None:
+
+            def _restore() -> None:
+                self.show()
+                self.raise_()
+                self.activateWindow()
+
+            def _on_picked(x: int, y: int, r: int, g: int, b: int) -> None:
+                self.apply_picked_pixel(x, y, r, g, b)
+                _restore()
+
+            self.hide()
+            try:
+                self._on_request_pixel_pick(_on_picked, _restore)
+            except Exception:
+                _restore()
+            return
         try:
             rgb = self._pixel_reader.get_pixel_rgb(
                 int(self._x_spin.value()), int(self._y_spin.value())
@@ -1572,6 +1617,11 @@ class MacroTab(QWidget):
     record_requested = Signal()
     append_record_requested = Signal()
     play_requested = Signal()
+    dry_run_requested = Signal()
+    session_panel_toggled = Signal(bool)
+    recent_macro_clicked = Signal(str)
+    reset_stats_requested = Signal()
+    macro_points_changed = Signal(object)
     new_macro_requested = Signal()
     open_macro_requested = Signal()
     save_macro_requested = Signal()
@@ -1637,6 +1687,20 @@ class MacroTab(QWidget):
         self._range_selection: tuple[int, int] | None = None
         self._selected_marker_id: str | None = None
         self._selected_sub_loop_id: str | None = None
+        self._dry_run_active = False
+        self._session_panel_collapsed = True
+        self._recent_macros: list[RecentMacroEntry] = []
+        self._recent_macro_buttons: list[QPushButton] = []
+        self._session_counters = UsageCounters()
+        self._total_counters = UsageCounters()
+        self._last_emitted_macro_points: list[tuple[int, int, str]] = []
+        self._pixel_picker_handler: (
+            Callable[
+                [Callable[[int, int, int, int, int], None], Callable[[], None]],
+                None,
+            ]
+            | None
+        ) = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1687,6 +1751,16 @@ class MacroTab(QWidget):
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
         )
         self._play_btn.clicked.connect(self.play_requested.emit)
+
+        self._dry_run_btn = QPushButton(tr("dry_run.btn"))
+        self._dry_run_btn.setObjectName("ghostBtn")
+        self._dry_run_btn.setIconSize(QSize(14, 14))
+        self._dry_run_btn.setMinimumHeight(30)
+        self._dry_run_btn.setToolTip(tr("dry_run.tooltip"))
+        self._dry_run_btn.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        self._dry_run_btn.clicked.connect(self.dry_run_requested.emit)
 
         # Seletor da pasta macros/ + gestão rápida [S2]/[S3]/[S5]
         self._library_combo = StableComboBox()
@@ -1778,6 +1852,7 @@ class MacroTab(QWidget):
             self._record_btn,
             self._append_record_btn,
             self._play_btn,
+            self._dry_run_btn,
             library_group,
             self._new_btn,
             self._open_btn,
@@ -2381,6 +2456,50 @@ class MacroTab(QWidget):
 
         root.addWidget(timeline_card, 1)
 
+        # --- Painel colapsável "Recentes & Sessão" (5.8) ---
+        self._session_panel = QFrame()
+        self._session_panel.setObjectName("card")
+        sp_layout = QVBoxLayout(self._session_panel)
+        sp_layout.setContentsMargins(10, 8, 10, 8)
+        sp_layout.setSpacing(6)
+
+        sp_header = QHBoxLayout()
+        sp_header.setContentsMargins(0, 0, 0, 0)
+        sp_header.setSpacing(6)
+
+        self._session_toggle_btn = QPushButton()
+        self._session_toggle_btn.setObjectName("ghostBtn")
+        self._session_toggle_btn.setCheckable(True)
+        self._session_toggle_btn.setChecked(not self._session_panel_collapsed)
+        self._session_toggle_btn.clicked.connect(self.toggle_session_panel)
+
+        self._stats_reset_btn = QPushButton(tr("stats.reset_btn"))
+        self._stats_reset_btn.setObjectName("ghostBtn")
+        self._stats_reset_btn.setVisible(not self._session_panel_collapsed)
+        self._stats_reset_btn.clicked.connect(self.reset_stats_requested.emit)
+
+        sp_header.addWidget(self._session_toggle_btn)
+        sp_header.addStretch(1)
+        sp_header.addWidget(self._stats_reset_btn)
+        sp_layout.addLayout(sp_header)
+
+        self._session_body = QWidget()
+        sb_layout = QVBoxLayout(self._session_body)
+        sb_layout.setContentsMargins(0, 2, 0, 0)
+        sb_layout.setSpacing(6)
+
+        self._recent_macros_host = FlowContainer(margin=0, h_spacing=6, v_spacing=4)
+        sb_layout.addWidget(self._recent_macros_host)
+
+        self._stats_metrics_lbl = QLabel()
+        self._stats_metrics_lbl.setObjectName("mutedLabel")
+        self._stats_metrics_lbl.setWordWrap(True)
+        sb_layout.addWidget(self._stats_metrics_lbl)
+
+        self._session_body.setVisible(not self._session_panel_collapsed)
+        sp_layout.addWidget(self._session_body)
+        root.addWidget(self._session_panel)
+
         # Atalhos locais do editor (escopo restrito à MacroTab / tabela)
         self._undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
         self._undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -2401,6 +2520,10 @@ class MacroTab(QWidget):
         self.apply_theme(theme)
         self._refresh_action_buttons()
         self._update_edit_buttons()
+        self._refresh_session_panel_header()
+        self._rebuild_recent_macro_buttons()
+        self._refresh_usage_stats_labels()
+        self._update_dry_run_enabled()
 
     # --- Layout Responsivo ---
 
@@ -2430,6 +2553,8 @@ class MacroTab(QWidget):
             self._toolbar_host,
         ):
             host.sync_height()
+        if not self._session_panel_collapsed:
+            self._recent_macros_host.sync_height()
 
     def set_cards_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
         state = bool(collapsed)
@@ -2510,6 +2635,7 @@ class MacroTab(QWidget):
         self._update_cards_toggle_visuals()
         self._update_infinity_icon()
         self._refresh_action_buttons()
+        self._refresh_dry_run_button()
 
     def _update_infinity_icon(self) -> None:
         t = get_tokens(self._theme)
@@ -2781,7 +2907,166 @@ class MacroTab(QWidget):
             self._play_btn.setToolTip(tip)
             self._play_btn.setIcon(make_icon("play", t["accent_fg"], 14))
         _repolish(self._play_btn)
+        self._refresh_dry_run_button()
         self._top_bar_host.sync_height()
+
+    def _refresh_dry_run_button(self) -> None:
+        t = get_tokens(self._theme)
+        if self._dry_run_active:
+            self._dry_run_btn.setText(tr("dry_run.btn_stop"))
+            self._dry_run_btn.setIcon(make_icon("stop", t["warning"], 14))
+        else:
+            self._dry_run_btn.setText(tr("dry_run.btn"))
+            self._dry_run_btn.setIcon(make_icon("command", t["text"], 14))
+        self._dry_run_btn.setToolTip(tr("dry_run.tooltip"))
+
+    def _update_dry_run_enabled(self) -> None:
+        can_start = (
+            (not self._recording)
+            and (self._playback_state == "idle")
+            and (self._countdown_kind is None)
+            and (not self._external_busy)
+            and (not self._editor.document.is_empty)
+        )
+        self._dry_run_btn.setEnabled(self._dry_run_active or can_start)
+
+    def set_dry_run_active(self, active: bool) -> None:
+        self._dry_run_active = bool(active)
+        self._refresh_dry_run_button()
+        self._update_dry_run_enabled()
+
+    # --- Painel colapsável "Recentes & Sessão" (5.8) ---
+
+    @property
+    def session_panel_collapsed(self) -> bool:
+        return self._session_panel_collapsed
+
+    def set_session_panel_collapsed(self, collapsed: bool) -> None:
+        state = bool(collapsed)
+        self._session_panel_collapsed = state
+        self._session_body.setVisible(not state)
+        self._stats_reset_btn.setVisible(not state)
+        self._session_toggle_btn.blockSignals(True)
+        self._session_toggle_btn.setChecked(not state)
+        self._session_toggle_btn.blockSignals(False)
+        self._refresh_session_panel_header()
+        if not state:
+            self._recent_macros_host.sync_height()
+
+    def toggle_session_panel(self) -> None:
+        new_state = not self._session_panel_collapsed
+        self.set_session_panel_collapsed(new_state)
+        self.session_panel_toggled.emit(new_state)
+
+    def update_usage_stats(
+        self,
+        recent: Sequence[RecentMacroEntry],
+        session: UsageCounters,
+        totals: UsageCounters,
+    ) -> None:
+        self._recent_macros = list(recent)[:5]
+        self._session_counters = session.copy()
+        self._total_counters = totals.copy()
+        self._rebuild_recent_macro_buttons()
+        self._refresh_usage_stats_labels()
+        if not self._session_panel_collapsed:
+            self._recent_macros_host.sync_height()
+
+    def _refresh_session_panel_header(self) -> None:
+        chevron = "▸" if self._session_panel_collapsed else "▾"
+        self._session_toggle_btn.setText(f"{chevron}  {tr('stats.panel_title')}")
+
+    def _rebuild_recent_macro_buttons(self) -> None:
+        layout = self._recent_macros_host.flow_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        self._recent_macro_buttons.clear()
+
+        if not self._recent_macros:
+            empty_lbl = QLabel(tr("stats.recents_empty"))
+            empty_lbl.setObjectName("mutedLabel")
+            self._recent_macros_host.addWidget(empty_lbl)
+            return
+
+        for entry in self._recent_macros[:5]:
+            btn = QPushButton(entry.name)
+            btn.setObjectName("ghostBtn")
+            btn.setToolTip(entry.path)
+            btn.setEnabled(not self._is_busy)
+            macro_path = entry.path
+            btn.clicked.connect(
+                lambda _checked=False, p=macro_path: self.recent_macro_clicked.emit(p)
+            )
+            self._recent_macro_buttons.append(btn)
+            self._recent_macros_host.addWidget(btn)
+
+    def _refresh_usage_stats_labels(self) -> None:
+        s = self._session_counters
+        tot = self._total_counters
+        metrics = [
+            tr("stats.clicks_fmt", count=s.clicks_sent),
+            tr("stats.keys_fmt", count=s.key_presses),
+            tr("stats.cycles_fmt", count=s.cycles_completed),
+            tr("stats.time_fmt", time=_format_duration_ms(s.automation_ms)),
+            tr("stats.cps_fmt", cps=f"{s.avg_cps:.1f}"),
+            tr("stats.pauses_fmt", count=s.focus_pauses),
+            tr("stats.dry_runs_fmt", count=s.dry_runs_completed),
+        ]
+        self._stats_metrics_lbl.setText("  •  ".join(metrics))
+        self._stats_metrics_lbl.setToolTip(
+            tr(
+                "stats.totals_tooltip",
+                clicks=tot.clicks_sent,
+                keys=tot.key_presses,
+                cycles=tot.cycles_completed,
+                time=_format_duration_ms(tot.automation_ms),
+                pauses=tot.focus_pauses,
+                dry_runs=tot.dry_runs_completed,
+                cps=f"{tot.avg_cps:.1f}",
+            )
+        )
+
+    # --- Pontos de clique da macro para Overlay (4.2) ---
+
+    def extract_click_points(
+        self, max_markers: int = 120
+    ) -> list[tuple[int, int, str]]:
+        limit = max(0, int(max_markers))
+        if limit == 0:
+            return []
+        points: list[tuple[int, int, str]] = []
+        for ev in self._editor.document.mouse_events:
+            if str(ev.event_type) not in ("down", "click"):
+                continue
+            if getattr(ev, "coord_mode", "absolute") != "absolute":
+                continue
+            points.append((int(ev.x), int(ev.y), str(ev.button or "left")))
+            if len(points) >= limit:
+                break
+        return points
+
+    def _emit_macro_points(self) -> None:
+        points = self.extract_click_points()
+        if points != self._last_emitted_macro_points:
+            self._last_emitted_macro_points = points
+            self.macro_points_changed.emit(list(points))
+
+    def set_pixel_picker_handler(
+        self,
+        handler: (
+            Callable[
+                [Callable[[int, int, int, int, int], None], Callable[[], None]],
+                None,
+            ]
+            | None
+        ),
+    ) -> None:
+        self._pixel_picker_handler = handler
 
     def retranslate_ui(self) -> None:
         self._append_record_btn.setText(tr("macro.append_record"))
@@ -2910,6 +3195,11 @@ class MacroTab(QWidget):
         self._tl_play_from_btn.setToolTip(tr("macro.play_from_tooltip"))
         self._inspector_panel.retranslate_ui()
         self._refresh_action_buttons()
+        self._stats_reset_btn.setText(tr("stats.reset_btn"))
+        self._refresh_session_panel_header()
+        if not self._recent_macros:
+            self._rebuild_recent_macro_buttons()
+        self._refresh_usage_stats_labels()
         if not self._recording:
             self.refresh_timeline()
         self._sync_flow_containers()
@@ -3124,10 +3414,14 @@ class MacroTab(QWidget):
 
         self._update_library_action_buttons()
         self._sync_favorite_button_state()
+        for btn in self._recent_macro_buttons:
+            btn.setEnabled(not busy)
+        self._stats_reset_btn.setEnabled(not busy)
         self._throttle_spin.setEnabled(can_edit and self._cb_mouse_move.isChecked())
         self._repeat_spin.setEnabled(can_edit and not self._infinity_btn.isChecked())
         self._sync_lock_state()
         self._refresh_action_buttons()
+        self._update_dry_run_enabled()
         self._update_edit_buttons()
         self._timeline_canvas.set_busy(busy)
         self._sync_flow_containers()
@@ -3339,6 +3633,8 @@ class MacroTab(QWidget):
 
         self._update_edit_buttons()
         self._sync_inspector_from_selection()
+        self._update_dry_run_enabled()
+        self._emit_macro_points()
 
     # --- Seleção & Botões do Editor ---
 
@@ -3545,6 +3841,7 @@ class MacroTab(QWidget):
         dlg = PixelWaitDialog(
             default_coord_mode=self._coord_mode,
             default_timestamp_ms=self._editor.document.total_duration_ms,
+            on_request_pixel_pick=self._pixel_picker_handler,
             theme=self._theme,
             parent=self,
         )

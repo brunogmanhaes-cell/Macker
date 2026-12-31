@@ -128,11 +128,11 @@ class BackupRestoreDialog(QDialog):
             size_kb = entry.size_bytes / 1024.0
             size_item = QTableWidgetItem(f"{size_kb:.1f} KB")
             size_item.setTextAlignment(
-                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
             events_item = QTableWidgetItem(str(entry.event_count))
             events_item.setTextAlignment(
-                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
             self._table.setItem(row, 0, ts_item)
             self._table.setItem(row, 1, size_item)

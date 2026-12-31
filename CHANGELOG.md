@@ -2,6 +2,21 @@
 
 Todas as mudanças notáveis do **Macker** estão documentadas neste arquivo.
 
+## [3.8.0] — 2026-12-31
+
+### Adicionado
+- **Keystroke & Mouse OSD (`4.1`):** overlay *click-through* (`KeystrokeOsdOverlay`) exibindo teclas/combinações e cliques/scroll em tempo real exclusivamente em RAM efêmera (nunca grava teclas em disco), com agrupamento `×N` (450 ms), fade-out configurável, âncora multi-monitor e suporte a temas.
+- **Overlay Persistente de Pontos Fixos & Raio de Jitter (`4.2`):** camada *click-through* (`ClickPointsOverlay`) destacando o ponto fixo do Auto Clicker, o raio `position_jitter_px` e os marcadores numerados (`#1..#N`) da macro carregada, com espelhos por monitor.
+- **Lupa Pixel-Precisa + Conta-Gotas RGB/HEX + Ajuste Fino `1 px` (`4.3`):** evolução do `PositionPickerOverlay` preservando `position_picked`/`cancelled`, adicionando lupa `4x`/`8x`, swatch e cópia rápida (`C`), alternância `Z`/`Tab`, ajuste fino por setas (`1 px`, `Shift` = `10 px`), confirmação por `Enter` e modo `"pixel"` emitindo `color_picked(x, y, r, g, b)` integrado ao `PixelWaitDialog` (`2.1`).
+- **Moldura de Status na Janela Alvo (`4.4`):** borda fina *click-through* (`TargetBorderOverlay`) acompanhando `DWMWA_EXTENDED_FRAME_BOUNDS` (fallback `GetWindowRect`): verde em execução, âmbar em pausa e oculta quando minimizada, fechada ou em modo `"any"`.
+- **HUD Modular Arrastável (`4.5`):** evolução do `LiveHudOverlay` com barra de progresso, ETA, CPS real e ciclo configuráveis, além de modo travado (*click-through*) / destravado (arraste livre multi-monitor com clamping em `virtualGeometry()` e persistência de `(hud_x, hud_y)`).
+- **Modo Dry-Run — Ensaio Visual Sem Input Real (`4.6`):** `DryRunInputBackend` satisfazendo `InputBackend` com **zero** imports ou chamadas a `SendInput`/`user32` (auditado via AST e monkeypatch), além de `DryRunOverlay` com cursor fantasma, badge `DRY-RUN`, trilha curta e ripples por botão sincronizados ao Playhead da timeline (`v3.7.0`).
+- **Submenus Dinâmicos na Bandeja (`5.7`):** reconstrução sob demanda em `aboutToShow` via `_populate_tray_menu(menu)` expondo `★ Favoritas`, `Perfis` (check no ativo, bloqueado durante operações ativas) e `Presets Auto Clicker`.
+- **Painel Recolhível de Recentes & Estatísticas Locais (`5.8`):** `UsageStatsService` 100% offline/local (persistência atômica em `stats.json`, fora de `macros/`, sem imports de rede) com últimas **5** macros recentes, contadores de sessão/totais, isolamento de `dry_runs_completed` e painel recolhido por padrão na aba **Macro**.
+
+### Fora de Escopo (Intencionalmente Excluído)
+- **`4.7` Menu Radial / Pie Menu** e **`4.8` Dock Compacto na Borda da Tela** foram mantidos fora desta release para evitar redundância visual com a Paleta `Ctrl+K`, o Modo PiP contextual, o HUD Modular e a bandeja dinâmica.
+
 ## [3.7.0] — 2026-12-30
 
 ### Adicionado

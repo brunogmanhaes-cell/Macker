@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable
 from ctypes import wintypes
@@ -21,11 +22,18 @@ logger = logging.getLogger(__name__)
 TargetWindowStatus = Literal["any", "focused", "unfocused", "minimized", "closed"]
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+LONG_PTR = ctypes.c_ssize_t
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
 GW_OWNER = 4
+GWL_EXSTYLE = -20
 SW_RESTORE = 9
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
 WINEVENT_OUTOFCONTEXT = 0x0000
@@ -103,6 +111,17 @@ user32.WindowFromPoint.restype = wintypes.HWND
 
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetClientRect.restype = wintypes.BOOL
+
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+
+_get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+_get_window_long_ptr.restype = LONG_PTR
+
+_set_window_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+_set_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+_set_window_long_ptr.restype = LONG_PTR
 
 user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.ClientToScreen.restype = wintypes.BOOL
@@ -532,6 +551,91 @@ def apply_titlebar_theme(hwnd: int, *, dark: bool) -> None:
                 return
         except OSError:
             continue
+
+
+def _is_qt_offscreen() -> bool:
+    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+        return True
+    qt_widgets = sys.modules.get("PySide6.QtWidgets")
+    if qt_widgets is not None:
+        qapp_cls = getattr(qt_widgets, "QApplication", None)
+        if qapp_cls is not None:
+            inst = qapp_cls.instance()
+            if inst is not None:
+                return str(inst.platformName()).strip().lower() == "offscreen"
+    return False
+
+
+def apply_click_through_window_styles(
+    hwnd: int,
+    *,
+    tool_window: bool = True,
+    enabled: bool = True,
+) -> bool:
+    """Aplica ou remove estilos click-through/no-activate em uma janela overlay Win32."""
+    if sys.platform != "win32":
+        return False
+    try:
+        handle = int(hwnd)
+    except (TypeError, ValueError):
+        return False
+    if handle <= 0 or _is_qt_offscreen():
+        return False
+    try:
+        style = int(_get_window_long_ptr(handle, GWL_EXSTYLE))
+        tool_flag = WS_EX_TOOLWINDOW if tool_window else 0
+        if enabled:
+            new_style = (
+                style
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | tool_flag
+            )
+        else:
+            new_style = (style & ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) | tool_flag
+        _set_window_long_ptr(handle, GWL_EXSTYLE, new_style)
+        return True
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Retorna ``(left, top, right, bottom)`` da janela em tela via DWM ou GetWindowRect."""
+    try:
+        handle = int(hwnd)
+    except (TypeError, ValueError):
+        return None
+    if (
+        sys.platform != "win32"
+        or handle <= 0
+        or not is_window_valid(handle)
+        or is_window_minimized(handle)
+    ):
+        return None
+    rect = wintypes.RECT()
+    got_rect = False
+    if dwmapi is not None:
+        try:
+            hr = dwmapi.DwmGetWindowAttribute(
+                handle,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                ctypes.byref(rect),
+                ctypes.sizeof(rect),
+            )
+            if hr == 0:
+                got_rect = True
+        except (AttributeError, OSError):
+            got_rect = False
+    if not got_rect:
+        try:
+            if not user32.GetWindowRect(handle, ctypes.byref(rect)):
+                return None
+        except (AttributeError, OSError):
+            return None
+    if rect.right > rect.left and rect.bottom > rect.top:
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    return None
 
 
 def get_client_origin_and_size(hwnd: int) -> tuple[int, int, int, int] | None:
